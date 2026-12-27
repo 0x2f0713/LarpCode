@@ -245,17 +245,28 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   2. rotates egress only when `autoRotate` is enabled, a WARP or Tor tunnel is
      live and proven, and the routing gate says the triggering URL uses that
      mode. If Direct is selected, the snapshot and mode disagree, the tunnel is
-     not ready, or rotation fails, the wave still completes the counters-only
-     reset and continues to step 3;
+     not ready, or rotation is unavailable, the wave still completes the
+     counters-only reset and continues to step 3. Otherwise it burns the
+     current exit IP and runs a bounded disconnect/connect loop (at most 5
+     attempts, 1 second apart): each attempt registers a fresh WARP identity
+     or Tor circuit, stops the current tunnel, starts the new one, and probes
+     the new exit IP with a fresh archived chat. A probe answer of `ok` stops
+     the loop; `limit` burns that IP, drops the used probe chat, and rotates
+     again; `same_ip` counts as still limited; `unknown`, `failed`, `retry`,
+     `stopped`, or a rotation failure stops the loop. The wave still sends
+     `"continue"` even when the limit remains after the last attempt;
   3. prompts `"continue"` into the triggering session and each active root
      session (walking `parentID` to the root, never prompting probe sessions)
      after waiting up to 5 seconds for the triggering sessions to settle.
-  Wave guards: one in-flight wave at a time, per-session cooldown 30 seconds
-  (marked at prompt time), wave cooldown 5 seconds, at most 5 waves per
-  10-minute rolling window, at most 32 participants per wave, and parent-walk
-  depth capped at 16. Because the hook returns immediately, the failed request
-  can settle before `"continue"` is sent. While `autoReset` is active the
-  `retry` hook abandons legacy waiters and never mutates the provider retry
+  Wave guards: one in-flight wave at a time, wave cooldown 5 seconds, at most
+  120 waves per 10-minute rolling window, at most 32 participants per wave,
+  and parent-walk depth capped at 16. There is no per-session time cooldown:
+  each queued limit carries its arrival time, a trigger is skipped only when it
+  arrived at or before that session's last `"continue"` prompt (the same failed
+  request), and any limit arriving after the prompt schedules another wave with
+  another `"continue"`. Because the hook returns immediately, the failed
+  request can settle before `"continue"` is sent. While `autoReset` is active
+  the `retry` hook abandons legacy waiters and never mutates the provider retry
   decision; `autoReset: false` restores the legacy probe/waiter flow below.
 - Auto-rotate (`autoRotate: true`; disable with `LARPCODE_AUTO_ROTATE=0` or in
   settings) is the legacy path when auto reset is off, and remains the

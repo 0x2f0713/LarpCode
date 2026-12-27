@@ -43,6 +43,13 @@ const dbRuns: string[] = []
 let dbFail = false
 let rotateWarpCalls = 0
 let rotateWarpOverride: ((options: any) => Promise<any>) | undefined
+let probeReplies: Array<"ok" | "limit"> = []
+let probeSeq = 0
+let probeMessageSeq = 0
+const probeOutcomes = new Map<string, "ok" | "limit">()
+const probeMessages = new Map<string, Array<Record<string, unknown>>>()
+const probeCreated: string[] = []
+const probeRemoved: string[] = []
 
 const rotatedTunnel = {
   dir: root,
@@ -88,13 +95,50 @@ const fakeContext = {
       if (!info) return Effect.fail(new Error(`session not found: ${sessionID}`))
       return Effect.succeed({ id: sessionID, ...(info.parentID ? { parentID: info.parentID } : {}) })
     },
+    create: (_input: unknown) => {
+      const id = `ses_probe_${++probeSeq}`
+      probeOutcomes.set(id, probeReplies.shift() ?? "ok")
+      probeMessages.set(id, [])
+      probeCreated.push(id)
+      return Effect.succeed({ id })
+    },
     prompt: (input: { sessionID: string; text: string }) => {
       const sessionID = String(input.sessionID)
+      if (probeOutcomes.has(sessionID) || sessionID.startsWith("ses_probe")) {
+        if (probeOutcomes.has(sessionID)) {
+          const outcome = probeOutcomes.get(sessionID)
+          const message =
+            outcome === "limit"
+              ? {
+                  id: `msg_probe_${++probeMessageSeq}`,
+                  type: "assistant",
+                  error: { type: "provider.free-limit", retryAfterMs: 60_000 },
+                  time: { created: Date.now() },
+                }
+              : {
+                  id: `msg_probe_${++probeMessageSeq}`,
+                  type: "assistant",
+                  content: [{ type: "text", text: "pong" }],
+                  time: { created: Date.now() },
+                }
+          probeMessages.get(sessionID)?.push(message)
+        }
+        return Effect.succeed({})
+      }
       promptCalls.push({ sessionID, text: input.text })
       const gate = promptHook?.(sessionID, input.text)
       if (gate) return Effect.promise(() => gate).pipe(Effect.as({}))
       if (promptFailures.has(sessionID)) return Effect.fail(new Error(`prompt refused: ${sessionID}`))
       return Effect.succeed({})
+    },
+    context: (input: { sessionID: string }) => Effect.succeed(probeMessages.get(String(input.sessionID)) ?? []),
+    update: (_input: unknown) => Effect.succeed(undefined),
+    remove: (input: { sessionID: string }) => {
+      const sessionID = String(input.sessionID)
+      probeRemoved.push(sessionID)
+      probeOutcomes.delete(sessionID)
+      probeMessages.delete(sessionID)
+      return Effect.succeed(undefined)
     },
   },
 }
@@ -138,15 +182,31 @@ function warpReady(exitIp = "203.0.113.5") {
 const QUOTA = '{"error":"FreeUsageLimitError"}'
 
 const FAST_RESET = {
-  autoSessionCooldownMs: 60_000,
   autoWaveCooldownMs: 0,
   autoSettleWaitMs: 0,
   autoSettlePollMs: 1,
   autoWindowMs: 600_000,
-  autoMaxWavesPerWindow: 5,
+  autoMaxWavesPerWindow: 120,
+  autoRotateMaxAttempts: 3,
+  autoRotateRetryDelayMs: 0,
+  probePollMs: 1,
+  probeMaxPolls: 5,
+  probeRetryDelayMs: 0,
+  probeDeleteRetryMs: 1,
   autoParticipantCap: 32,
   autoParentMaxDepth: 16,
 } as const
+
+async function registerPlugin() {
+  await Effect.runPromise(
+    Effect.scoped(plugin.Plugin.effect(fakeContext as never)).pipe(
+      Effect.provideService(Database.Service, { db: fakeDb as never }),
+      Effect.provideService(SessionExecution.Service, {
+        active: Effect.sync(() => new Set(activeSessions)),
+      } as never),
+    ),
+  )
+}
 
 afterAll(() => {
   for (const key of envKeys) {
@@ -167,6 +227,13 @@ beforeEach(async () => {
   dbFail = false
   rotateWarpCalls = 0
   rotateWarpOverride = undefined
+  probeReplies = []
+  probeSeq = 0
+  probeMessageSeq = 0
+  probeOutcomes.clear()
+  probeMessages.clear()
+  probeCreated.length = 0
+  probeRemoved.length = 0
   plugin._resetAutoRotateForTests({ timing: FAST_RESET })
   for (const key of envKeys.slice(1)) delete process.env[key]
   process.env.XDG_DATA_HOME = root
@@ -186,14 +253,7 @@ beforeEach(async () => {
       }
     },
   })
-  await Effect.runPromise(
-    Effect.scoped(plugin.Plugin.effect(fakeContext as never)).pipe(
-      Effect.provideService(Database.Service, { db: fakeDb as never }),
-      Effect.provideService(SessionExecution.Service, {
-        active: Effect.sync(() => new Set(activeSessions)),
-      } as never),
-    ),
-  )
+  await registerPlugin()
 })
 
 afterEach(async () => {
@@ -308,6 +368,102 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
       step: "rate-limit",
     })
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+  })
+
+  test("rotates again when the probe still sees the limit, then stops once the new IP answers ok", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    probeReplies = ["limit", "ok"]
+    const ips = ["203.0.113.9", "203.0.113.10", "203.0.113.11"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "auto reset prompt after retry")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
+    expect(history.isBurnedIp("203.0.113.9")).toBe(true)
+    expect(history.isBurnedIp("203.0.113.10")).toBe(false)
+    expect(probeCreated).toHaveLength(2)
+    expect(probeRemoved).toEqual(["ses_probe_1"])
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+    expect(rotation.rotationTimestamps()).toHaveLength(2)
+  })
+
+  test("stops after the max rotation attempts if the limit never clears and still prompts continue", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateMaxAttempts: 3 } })
+    await registerPlugin()
+    probeReplies = ["limit", "limit", "limit"]
+    const ips = ["203.0.113.9", "203.0.113.10", "203.0.113.11", "203.0.113.12"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after max rotation attempts")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(3)
+    expect(probeCreated).toHaveLength(3)
+    expect(probeRemoved).toEqual(["ses_probe_1", "ses_probe_2"])
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(history.isBurnedIp("203.0.113.11")).toBe(true)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
+    expect(rotation.rotationTimestamps()).toHaveLength(3)
+  })
+
+  test("treats a same_ip rotation as still limited and rotates again", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    rotateWarpOverride = async (options: any) => {
+      if (rotateWarpCalls === 1) {
+        return {
+          status: "same_ip",
+          ip_before: "203.0.113.5",
+          ip_after: "203.0.113.5",
+          steps: ["register fresh wgcf identity"],
+          tunnel: { ...rotatedTunnel, exitIp: "203.0.113.5" },
+        }
+      }
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: "203.0.113.10",
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.10" },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after same_ip retry")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
   })
 
   test("autoReset=false leaves the auto path off", async () => {
@@ -543,7 +699,7 @@ describe("autoReset participants", () => {
 })
 
 describe("autoReset loop guards", () => {
-  test("skips triggers for a session still inside its per-session cooldown", async () => {
+  test("sends another continue when a limit repeats after the previous prompt", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })
     sessions.set("ses_chat", {})
@@ -554,10 +710,14 @@ describe("autoReset loop guards", () => {
     expect(dbRuns).toHaveLength(2)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await sleep(60)
+    await waitFor(() => promptCalls.length === 2, "repeat prompt")
+    await sleep(20)
 
-    expect(promptCalls).toHaveLength(1)
-    expect(dbRuns).toHaveLength(2)
+    expect(promptCalls).toEqual([
+      { sessionID: "ses_chat", text: "continue" },
+      { sessionID: "ses_chat", text: "continue" },
+    ])
+    expect(dbRuns).toHaveLength(4)
   })
 
   test("a trigger during an in-flight wave is drained by one follow-up pass after the wave cooldown", async () => {

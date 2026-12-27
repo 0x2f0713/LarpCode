@@ -92,10 +92,11 @@ export const MAX_ROTATION_STREAK = 10
 export const STREAK_PAUSE_MS = 180_000
 export const STREAK_RESET_MS = 180_000
 export const RESUME_DELAY_MS = 250
-export const AUTO_SESSION_COOLDOWN_MS = 30_000
 export const AUTO_WAVE_COOLDOWN_MS = 5_000
 export const AUTO_WINDOW_MS = 10 * 60_000
-export const AUTO_MAX_WAVES_PER_WINDOW = 5
+export const AUTO_MAX_WAVES_PER_WINDOW = 120
+export const AUTO_ROTATE_MAX_ATTEMPTS = 5
+export const AUTO_ROTATE_RETRY_DELAY_MS = 1_000
 export const AUTO_SETTLE_WAIT_MS = 5_000
 export const AUTO_SETTLE_POLL_MS = 100
 export const AUTO_PARTICIPANT_CAP = 32
@@ -145,10 +146,11 @@ export type AutoRotateTiming = {
   readonly shortResetMarginMs: number
   readonly pendingMaxAgeMs: number
   readonly waiterWaitMs: number
-  readonly autoSessionCooldownMs: number
   readonly autoWaveCooldownMs: number
   readonly autoWindowMs: number
   readonly autoMaxWavesPerWindow: number
+  readonly autoRotateMaxAttempts: number
+  readonly autoRotateRetryDelayMs: number
   readonly autoSettleWaitMs: number
   readonly autoSettlePollMs: number
   readonly autoParticipantCap: number
@@ -182,10 +184,11 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   shortResetMarginMs: SHORT_RESET_MARGIN_MS,
   pendingMaxAgeMs: PENDING_MAX_AGE_MS,
   waiterWaitMs: LIMIT_RETRY_MS,
-  autoSessionCooldownMs: AUTO_SESSION_COOLDOWN_MS,
   autoWaveCooldownMs: AUTO_WAVE_COOLDOWN_MS,
   autoWindowMs: AUTO_WINDOW_MS,
   autoMaxWavesPerWindow: AUTO_MAX_WAVES_PER_WINDOW,
+  autoRotateMaxAttempts: AUTO_ROTATE_MAX_ATTEMPTS,
+  autoRotateRetryDelayMs: AUTO_ROTATE_RETRY_DELAY_MS,
   autoSettleWaitMs: AUTO_SETTLE_WAIT_MS,
   autoSettlePollMs: AUTO_SETTLE_POLL_MS,
   autoParticipantCap: AUTO_PARTICIPANT_CAP,
@@ -275,14 +278,30 @@ type AutoResetServices = {
   readonly execution: SessionExecution.Interface
 }
 
+type AutoResetTrigger = {
+  readonly sessionID: string
+  readonly url: string
+  readonly at: number
+}
+
+type AutoResetRotationResult = {
+  readonly egress?: RotationOutcome
+  readonly probe?: ProbeState
+  readonly rounds: number
+  readonly stopped?: boolean
+}
+
 // Kept separate from the legacy waiter/controller state so
 // resetAutoRotateState() (called by the reset helper during a wave) never
 // clears the wave's own guards or generation.
 const autoState = {
   generation: 0,
   running: false,
-  pending: new Map<string, string>(),
-  sessionCooldown: new Map<string, number>(),
+  pending: new Map<string, AutoResetTrigger>(),
+  // Last time each session was sent "continue". A trigger that arrived before
+  // that prompt is stale (same failed request); any limit that arrives after it
+  // is a real repeat and must schedule another wave.
+  lastPromptAt: new Map<string, number>(),
   waveCooldownUntil: 0,
   waveWindow: [] as number[],
 }
@@ -291,7 +310,7 @@ function clearAutoResetState(): void {
   autoState.generation += 1
   autoState.running = false
   autoState.pending.clear()
-  autoState.sessionCooldown.clear()
+  autoState.lastPromptAt.clear()
   autoState.waveCooldownUntil = 0
   autoState.waveWindow.length = 0
 }
@@ -1518,11 +1537,6 @@ async function readBody(response: Response): Promise<string> {
 
 const QUOTA_BODY = /FreeUsageLimitError/
 
-type AutoResetTrigger = {
-  readonly sessionID: string
-  readonly url: string
-}
-
 function autoResetRotationMode(url: string): RotationMode | undefined {
   const settings = LarpcodeSettings.resolved()
   if (!settings.autoRotate) return undefined
@@ -1535,10 +1549,10 @@ function autoResetRotationMode(url: string): RotationMode | undefined {
 }
 
 function pruneAutoResetState(now: number): void {
-  for (const [id, until] of autoState.sessionCooldown) {
-    if (until <= now) autoState.sessionCooldown.delete(id)
-  }
   const cutoff = now - Math.max(0, timing.autoWindowMs)
+  for (const [id, at] of autoState.lastPromptAt) {
+    if (at <= cutoff) autoState.lastPromptAt.delete(id)
+  }
   while (autoState.waveWindow.length > 0 && autoState.waveWindow[0]! <= cutoff) autoState.waveWindow.shift()
 }
 
@@ -1549,8 +1563,10 @@ function autoResetWindowExhausted(now: number): boolean {
 
 /**
  * Entry point from the http.response hook. Admission is deliberately cheap:
- * a session in cooldown or a spent rolling window is ignored; anything else is
- * queued and picked up by the single in-flight wave loop.
+ * a spent rolling window is logged and ignored; anything else is queued with
+ * its arrival time and picked up by the single in-flight wave loop. A limit
+ * that arrives after this session's last "continue" prompt is a real repeat
+ * and always schedules another wave.
  */
 function scheduleAutoReset(
   ctx: ProbeContext,
@@ -1560,9 +1576,16 @@ function scheduleAutoReset(
 ): void {
   const now = Date.now()
   pruneAutoResetState(now)
-  if (autoState.sessionCooldown.has(sessionID)) return
-  if (autoState.waveWindow.length >= Math.max(1, timing.autoMaxWavesPerWindow)) return
-  autoState.pending.set(sessionID, url)
+  if (autoResetWindowExhausted(now)) {
+    writeDiag(
+      `[auto-reset] wave window exhausted max=${Math.max(1, timing.autoMaxWavesPerWindow)} window_ms=${Math.max(0, timing.autoWindowMs)} session=${sessionID}`,
+    )
+    return
+  }
+  const existing = autoState.pending.get(sessionID)
+  if (!existing || now >= existing.at) {
+    autoState.pending.set(sessionID, { sessionID, url, at: now })
+  }
   if (autoState.running) return
   autoState.running = true
   const gen = autoState.generation
@@ -1571,12 +1594,12 @@ function scheduleAutoReset(
   })
 }
 
-function autoResetReset(services: AutoResetServices, rotate: boolean) {
+function autoResetReset(services: AutoResetServices) {
   return resetUsageAndRotate({
     db: services.db,
     afterCounters: resetAutoRotateState,
-    burnCurrent: rotate,
-    rotate,
+    burnCurrent: false,
+    rotate: false,
     manual: false,
   })
 }
@@ -1594,14 +1617,20 @@ async function runAutoResetLoop(ctx: ProbeContext, services: AutoResetServices, 
       }
       const at = Date.now()
       if (autoResetWindowExhausted(at)) {
+        writeDiag(
+          `[auto-reset] wave window exhausted max=${Math.max(1, timing.autoMaxWavesPerWindow)} window_ms=${Math.max(0, timing.autoWindowMs)}`,
+        )
         autoState.pending.clear()
         return
       }
       const batch: AutoResetTrigger[] = []
-      for (const [sessionID, url] of [...autoState.pending.entries()]) {
+      for (const [sessionID, trigger] of [...autoState.pending.entries()]) {
         autoState.pending.delete(sessionID)
-        if (autoState.sessionCooldown.has(sessionID)) continue
-        batch.push({ sessionID, url })
+        // A trigger that arrived before this session's last "continue" prompt
+        // belongs to the same failed request; any newer arrival is a repeat
+        // limit and must schedule another wave.
+        if (trigger.at <= (autoState.lastPromptAt.get(sessionID) ?? 0)) continue
+        batch.push(trigger)
       }
       if (batch.length === 0) continue
       autoState.waveCooldownUntil = at + Math.max(0, timing.autoWaveCooldownMs)
@@ -1615,6 +1644,91 @@ async function runAutoResetLoop(ctx: ProbeContext, services: AutoResetServices, 
   }
 }
 
+async function autoResetRotateUntilClear(
+  ctx: ProbeContext,
+  url: string,
+  mode: RotationMode,
+  gen: number,
+): Promise<AutoResetRotationResult> {
+  const maxAttempts = Math.max(1, Math.floor(timing.autoRotateMaxAttempts))
+  const model = state.probeModel ?? Model.Ref.parse(PROBE_MODEL)
+  const retryDelayMs = Math.max(0, timing.autoRotateRetryDelayMs)
+  let egress: RotationOutcome | undefined
+  let probe: ProbeState | undefined
+  let rounds = 0
+  const seen = new Set<string>()
+  const initial = canonicalEgressIdentity(getEgressSnapshot().exitIp)
+  if (initial) seen.add(initial)
+
+  // The address that hit the limit is spent before the first disconnect/connect.
+  burnCurrentEgressIp("quota limit")
+
+  const waitRetry = async (): Promise<boolean> => {
+    if (retryDelayMs <= 0) return gen === autoState.generation
+    const cancelled = await cancellableSleep(retryDelayMs)
+    return !cancelled && gen === autoState.generation
+  }
+
+  while (rounds < maxAttempts) {
+    if (gen !== autoState.generation) return { egress, probe, rounds, stopped: true }
+    const settings = LarpcodeSettings.resolved()
+    const live = getEgressSnapshot()
+    if (settings.egress !== mode || live.mode !== mode || autoResetRotationMode(url) !== mode) {
+      return { egress, probe, rounds, stopped: true }
+    }
+    rounds += 1
+    // rotateEgress registers a fresh identity, stops the current WARP/Tor
+    // tunnel, then starts the new one: one disconnect/connect cycle per round.
+    const outcome = await safeRotate(mode)
+    if (gen !== autoState.generation) return { egress: outcome, probe, rounds, stopped: true }
+    egress = outcome
+    if (outcome.status === "failed") {
+      if (outcome.step === "rate-limit" || outcome.retryAfterMs !== undefined) {
+        return { egress, probe, rounds }
+      }
+      if (outcome.step === "mode" || outcome.step === "cancelled") {
+        return { egress, probe, rounds, stopped: true }
+      }
+      probe = "failed"
+      return { egress, probe, rounds }
+    }
+    if (outcome.status === "same_ip") {
+      // No new address to test; the exit IP is still the spent one, so treat
+      // this round as still limited and rotate again when budget remains.
+      probe = "limit"
+      if (rounds >= maxAttempts) return { egress, probe, rounds }
+      if (!(await waitRetry())) return { egress, probe, rounds, stopped: true }
+      continue
+    }
+    const ip = outcome.ip_after ?? getEgressSnapshot().exitIp ?? ""
+    const identity = canonicalEgressIdentity(ip)
+    if (identity && (seen.has(identity) || isBurnedIp(identity))) {
+      probe = "limit"
+      if (rounds >= maxAttempts) return { egress, probe, rounds }
+      if (!(await waitRetry())) return { egress, probe, rounds, stopped: true }
+      continue
+    }
+    if (identity) seen.add(identity)
+    const result = await probeState(ctx, model, state.generation, ip)
+    if (gen !== autoState.generation) return { egress, probe: result.state, rounds, stopped: true }
+    if (result.state === "stopped") return { egress, probe: "stopped", rounds, stopped: true }
+    probe = result.state
+    if (result.state === "ok") return { egress, probe: "ok", rounds }
+    if (result.state !== "limit") return { egress, probe: result.state, rounds }
+
+    // Still limited on the fresh address: burn it and retest on a clean probe
+    // chat after the next disconnect/connect cycle.
+    burnEgressIp(ip, "quota limit", mode)
+    if (rounds >= maxAttempts) return { egress, probe: "limit", rounds }
+    const previousProbe = loadProbeStore().sid
+    resetProbeStore()
+    if (previousProbe) await deleteProbeSession(ctx, previousProbe, state.generation)
+    if (gen !== autoState.generation) return { egress, probe: "limit", rounds, stopped: true }
+    if (!(await waitRetry())) return { egress, probe: "limit", rounds, stopped: true }
+  }
+  return { egress, probe, rounds }
+}
+
 async function runAutoResetPass(
   ctx: ProbeContext,
   services: AutoResetServices,
@@ -1626,8 +1740,10 @@ async function runAutoResetPass(
   const mode = autoResetRotationMode(url)
   const rotate = mode !== undefined
   let egress: RotationOutcome | undefined
+  let probe: ProbeState | undefined
+  let rounds = 0
   try {
-    const result = await Effect.runPromise(autoResetReset(services, rotate))
+    const result = await Effect.runPromise(autoResetReset(services))
     egress = result.egress
   } catch (error) {
     // A failed local reset or rotation must not strand the sessions that hit
@@ -1636,23 +1752,29 @@ async function runAutoResetPass(
   }
   if (gen !== autoState.generation) return
 
+  if (rotate) {
+    const rotated = await autoResetRotateUntilClear(ctx, url, mode, gen)
+    egress = rotated.egress ?? egress
+    probe = rotated.probe
+    rounds = rotated.rounds
+    if (gen !== autoState.generation) return
+  }
+
   const triggerIDs = triggers.map((trigger) => trigger.sessionID)
   const active = await waitForAutoResetSettle(services, gen, triggerIDs)
   if (gen !== autoState.generation) return
-  const participants = await collectAutoResetParticipants(ctx, gen, triggers, active, Date.now())
+  const participants = await collectAutoResetParticipants(ctx, gen, triggers, active)
   if (gen !== autoState.generation) return
   writeDiag(
-    `[auto-reset] triggers=${triggerIDs.join(",")} rotate=${rotate ? mode : "none"} egress=${egress?.status ?? "skipped"} participants=${participants.join(",") || "none"}`,
+    `[auto-reset] triggers=${triggerIDs.join(",")} rotate=${rotate ? mode : "none"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} participants=${participants.join(",") || "none"}`,
   )
 
   for (const sessionID of participants) {
     if (gen !== autoState.generation) return
+    // Mark at prompt time (not admission): a limit that arrives after this
+    // prompt is a real repeat and will schedule the next wave.
     const now = Date.now()
-    const until = autoState.sessionCooldown.get(sessionID)
-    if (until !== undefined && until > now) continue
-    // Mark at prompt time (not admission) so coalesced waves cannot prompt
-    // the same chat twice inside the cooldown.
-    autoState.sessionCooldown.set(sessionID, now + Math.max(0, timing.autoSessionCooldownMs))
+    autoState.lastPromptAt.set(sessionID, now)
     try {
       await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
     } catch (error) {
@@ -1722,17 +1844,12 @@ async function collectAutoResetParticipants(
   gen: number,
   triggers: ReadonlyArray<AutoResetTrigger>,
   active: ReadonlySet<string>,
-  now: number,
 ): Promise<string[]> {
   const cap = Math.max(1, timing.autoParticipantCap)
   const participants: string[] = []
   const seen = new Set<string>()
-  const coolingDown = (id: string): boolean => {
-    const until = autoState.sessionCooldown.get(id)
-    return until !== undefined && until > now
-  }
   const add = (id: string): void => {
-    if (participants.length >= cap || seen.has(id) || coolingDown(id)) return
+    if (participants.length >= cap || seen.has(id)) return
     seen.add(id)
     participants.push(id)
   }
@@ -1742,7 +1859,7 @@ async function collectAutoResetParticipants(
   for (const trigger of triggers) {
     if (participants.length >= cap) break
     const sessionID = trigger.sessionID
-    if (isProbeSessionID(sessionID) || seen.has(sessionID) || coolingDown(sessionID)) continue
+    if (isProbeSessionID(sessionID) || seen.has(sessionID)) continue
     const existing = await runSessionEffect(() => ctx.session.get({ sessionID: Session.ID.make(sessionID) }))
     if (gen !== autoState.generation) return participants
     if (!existing.ok) continue
