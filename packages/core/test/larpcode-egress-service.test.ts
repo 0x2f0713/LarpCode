@@ -71,6 +71,15 @@ function writeFullRotationCap(count: number) {
   fs.writeFileSync(rotationsFile(), JSON.stringify({ timestamps }), "utf8")
 }
 
+async function waitForTest(fn: () => boolean, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (fn()) return
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  throw new Error("timed out waiting for test condition")
+}
+
 describe("egress service ownership and modes", () => {
   test("owner prefers env, then --service, then the CLI pid", () => {
     expect(service.egressOwner()).toBe(`cli-${process.pid}`)
@@ -1192,5 +1201,611 @@ describe("egress watchdog", () => {
       warp: { exitIp: "203.0.113.77" },
     })
     expect(state.getEgressSnapshot().verifiedAt).toBeNumber()
+  })
+})
+
+describe("egress rotation not-running guard", () => {
+  const warpEndpoint = { httpUrl: "http://u:p@127.0.0.1:41001", socksUrl: "socks5://u:p@127.0.0.1:41002" }
+
+  test("refuses to rotate a stopped WARP snapshot without touching cap, history, or state", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let rotateCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      rotateWarp: async () => {
+        rotateCalls += 1
+        throw new Error("must not rotate a stopped WARP tunnel")
+      },
+    })
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "failed",
+      step: "Stopped",
+      error: "WARP is stopped. Open Network settings to start it or switch to Direct.",
+      retryable: true,
+      exitIp: "203.0.113.5",
+      warp: warpEndpoint,
+      lastRotation: { status: "rotated", ipBefore: "203.0.113.4", ipAfter: "203.0.113.5", at: 123 },
+    })
+    const before = state.getEgressSnapshot()
+
+    for (const options of [{}, { manual: true }]) {
+      const outcome = await service.rotateEgress(undefined, options)
+      expect(outcome).toMatchObject({
+        status: "failed",
+        mode: "warp",
+        step: "not-running",
+        error: "WARP is not running. Start WARP before rotating its identity.",
+        ip_before: "203.0.113.5",
+        ip_after: null,
+        steps: [],
+      })
+      expect(state.getEgressSnapshot()).toEqual(before)
+      expect(rotation.rotationTimestamps()).toHaveLength(0)
+      expect(fs.existsSync(rotationsFile())).toBe(false)
+    }
+    expect(rotateCalls).toBe(0)
+  })
+
+  test("refuses settings-selected WARP while the snapshot is Direct and leaves Direct untouched", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let rotateCalls = 0
+    service._resetEgressServiceForTests({
+      rotateWarp: async () => {
+        rotateCalls += 1
+        throw new Error("must not rotate when Direct is active")
+      },
+    })
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    const outcome = await service.rotateEgress()
+    expect(outcome).toMatchObject({
+      status: "failed",
+      mode: "warp",
+      step: "not-running",
+      error: "WARP is not running. Start WARP before rotating its identity.",
+      ip_before: null,
+      ip_after: null,
+      steps: [],
+    })
+    expect(rotateCalls).toBe(0)
+    expect(state.getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    expect(rotation.rotationTimestamps()).toHaveLength(0)
+    expect(fs.existsSync(rotationsFile())).toBe(false)
+  })
+})
+
+describe("cancelled tunnel startup cleanup", () => {
+  test("cancelled MASQUE startup stops partial children when setup later reports failure", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    let releaseSetup!: (result: { ok: false; step: string; error: string }) => void
+    const gate = new Promise<{ ok: false; step: string; error: string }>((resolve) => {
+      releaseSetup = resolve
+    })
+    let startedSetup!: () => void
+    const setupStarted = new Promise<void>((resolve) => {
+      startedSetup = resolve
+    })
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+      setupMasque: (async () => {
+        startedSetup()
+        return await gate
+      }) as never,
+      setupWarp: async () => {
+        throw new Error("must use MASQUE")
+      },
+    })
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    try {
+      const pending = service.applyEgressMode("warp")
+      await setupStarted
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "starting" })
+      expect(stops.masque).toBe(1)
+
+      const direct = await service.applyEgressMode("direct")
+      expect(direct).toEqual({ ok: true, state: { mode: "direct", phase: "off" } })
+      expect(stops.masque).toBe(2)
+      const cancelled = await pending
+      expect(cancelled.ok).toBe(false)
+      expect(cancelled.error).toContain("cancelled")
+
+      releaseSetup({ ok: false, step: "setup", error: "partial masque sidecar failure" })
+      await waitForTest(() => stops.masque >= 3)
+      expect(stops).toEqual({ warp: 2, masque: 3, tor: 2 })
+      expect(state.getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    } finally {
+      releaseSetup({ ok: false, step: "setup", error: "released" })
+    }
+  })
+
+  test("cancelled WireGuard startup stops partial children when setup later throws", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let rejectSetup!: (error: Error) => void
+    const gate = new Promise<never>((_, reject) => {
+      rejectSetup = reject
+    })
+    let startedSetup!: () => void
+    const setupStarted = new Promise<void>((resolve) => {
+      startedSetup = resolve
+    })
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+      setupWarp: (async () => {
+        startedSetup()
+        return await gate
+      }) as never,
+      setupMasque: async () => {
+        throw new Error("must use WireGuard")
+      },
+    })
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    try {
+      const pending = service.applyEgressMode("warp")
+      await setupStarted
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "starting" })
+      expect(stops.warp).toBe(1)
+
+      const direct = await service.applyEgressMode("direct")
+      expect(direct).toEqual({ ok: true, state: { mode: "direct", phase: "off" } })
+      expect(stops.warp).toBe(2)
+      const cancelled = await pending
+      expect(cancelled.ok).toBe(false)
+      expect(cancelled.error).toContain("cancelled")
+
+      rejectSetup(new Error("partial wireproxy crashed"))
+      await waitForTest(() => stops.warp >= 3)
+      expect(stops).toEqual({ warp: 3, masque: 2, tor: 2 })
+      expect(state.getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    } finally {
+      rejectSetup(new Error("released"))
+    }
+  })
+
+  test("cancelled Tor startup stops partial children when setup later reports failure", async () => {
+    process.env.LARPCODE_EGRESS = "tor"
+    let releaseSetup!: (result: { ok: false; step: string; error: string }) => void
+    const gate = new Promise<{ ok: false; step: string; error: string }>((resolve) => {
+      releaseSetup = resolve
+    })
+    let startedSetup!: () => void
+    const setupStarted = new Promise<void>((resolve) => {
+      startedSetup = resolve
+    })
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+      setupTor: (async () => {
+        startedSetup()
+        return await gate
+      }) as never,
+    })
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    try {
+      const pending = service.applyEgressMode("tor")
+      await setupStarted
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "tor", phase: "starting" })
+      expect(stops.tor).toBe(1)
+
+      const direct = await service.applyEgressMode("direct")
+      expect(direct).toEqual({ ok: true, state: { mode: "direct", phase: "off" } })
+      expect(stops.tor).toBe(2)
+      const cancelled = await pending
+      expect(cancelled.ok).toBe(false)
+      expect(cancelled.error).toContain("cancelled")
+
+      releaseSetup({ ok: false, step: "setup", error: "partial tor process failure" })
+      await waitForTest(() => stops.tor >= 3)
+      expect(stops).toEqual({ warp: 2, masque: 2, tor: 3 })
+      expect(state.getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    } finally {
+      releaseSetup({ ok: false, step: "setup", error: "released" })
+    }
+  })
+
+  test("cancelled Tor startup stops partial children when setup later throws", async () => {
+    process.env.LARPCODE_EGRESS = "tor"
+    let rejectSetup!: (error: Error) => void
+    const gate = new Promise<never>((_, reject) => {
+      rejectSetup = reject
+    })
+    let startedSetup!: () => void
+    const setupStarted = new Promise<void>((resolve) => {
+      startedSetup = resolve
+    })
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+      setupTor: (async () => {
+        startedSetup()
+        return await gate
+      }) as never,
+    })
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+
+    try {
+      const pending = service.applyEgressMode("tor")
+      await setupStarted
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "tor", phase: "starting" })
+      expect(stops.tor).toBe(1)
+
+      const direct = await service.applyEgressMode("direct")
+      expect(direct).toEqual({ ok: true, state: { mode: "direct", phase: "off" } })
+      expect(stops.tor).toBe(2)
+      const cancelled = await pending
+      expect(cancelled.ok).toBe(false)
+      expect(cancelled.error).toContain("cancelled")
+
+      rejectSetup(new Error("partial tor startup threw"))
+      await waitForTest(() => stops.tor >= 3)
+      expect(stops).toEqual({ warp: 2, masque: 2, tor: 3 })
+      expect(state.getEgressSnapshot()).toEqual({ mode: "direct", phase: "off" })
+    } finally {
+      rejectSetup(new Error("released"))
+    }
+  })
+})
+
+describe("stopEgress preemption", () => {
+  test("stopEgress preempts a hung WARP rotation and keeps the stopped state", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    const tunnel = {
+      dir: root,
+      configPath: path.join(root, "wireproxy.conf"),
+      pidFile: path.join(root, "wireproxy.pid"),
+      logPath: path.join(root, "wireproxy.log"),
+      httpPort: 41001,
+      socksPort: 41002,
+      healthPort: 41003,
+      username: "u:p",
+      password: "p",
+      httpUrl: "http://u:p@127.0.0.1:41001",
+      socksUrl: "socks5://u:p@127.0.0.1:41002",
+      exitIp: "203.0.113.9",
+    }
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { httpUrl: tunnel.httpUrl, socksUrl: tunnel.socksUrl },
+    })
+    let releaseRotate!: (outcome: any) => void
+    const rotateGate = new Promise<any>((resolve) => {
+      releaseRotate = resolve
+    })
+    let captured: any
+    let startedRotate!: () => void
+    const rotateStarted = new Promise<void>((resolve) => {
+      startedRotate = resolve
+    })
+    let stopWarpCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stopWarpCalls += 1
+      },
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      rotateWarp: (async (options: any) => {
+        captured = options
+        startedRotate()
+        return await rotateGate
+      }) as never,
+    })
+
+    try {
+      const rotating = service.rotateEgress(undefined, { manual: true })
+      await rotateStarted
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "rotating" })
+      expect(captured?.cancelled?.()).toBe(false)
+
+      const began = Date.now()
+      const stopped = await service.stopEgress()
+      expect(Date.now() - began).toBeLessThan(1_000)
+      expect(stopped).toMatchObject({
+        ok: true,
+        state: {
+          mode: "warp",
+          phase: "failed",
+          step: "Stopped",
+          error: "WARP is stopped. Open Network settings to start it or switch to Direct.",
+          retryable: true,
+        },
+      })
+      expect(captured?.cancelled?.()).toBe(true)
+      expect(stopWarpCalls).toBe(1)
+
+      const outcome = await rotating
+      expect(outcome).toMatchObject({
+        status: "failed",
+        mode: "warp",
+        step: "cancelled",
+        ip_before: "203.0.113.5",
+        ip_after: null,
+      })
+
+      releaseRotate({
+        status: "rotated",
+        ip_before: "203.0.113.5",
+        ip_after: "203.0.113.9",
+        steps: [],
+        tunnel,
+      })
+      await waitForTest(() => stopWarpCalls >= 2)
+      expect(stopWarpCalls).toBe(2)
+      expect(state.getEgressSnapshot()).toMatchObject({
+        mode: "warp",
+        phase: "failed",
+        step: "Stopped",
+        error: "WARP is stopped. Open Network settings to start it or switch to Direct.",
+      })
+    } finally {
+      releaseRotate({ status: "failed", step: "setup", error: "released", steps: [] })
+    }
+  })
+})
+
+describe("egress watchdog generation guards", () => {
+  const proxy = "http://u:p@127.0.0.1:41001"
+  const warpSnapshot = {
+    mode: "warp" as const,
+    phase: "ready" as const,
+    exitIp: "203.0.113.5",
+    warp: { httpUrl: proxy, socksUrl: "socks5://u:p@127.0.0.1:41002" },
+    lastRotation: { status: "rotated", ipBefore: "203.0.113.1", ipAfter: "203.0.113.5", at: 10 },
+  }
+  const warpTunnel = {
+    dir: root,
+    configPath: path.join(root, "wireproxy.conf"),
+    pidFile: path.join(root, "wireproxy.pid"),
+    logPath: path.join(root, "wireproxy.log"),
+    httpPort: 41001,
+    socksPort: 41002,
+    healthPort: 41003,
+    username: "u:p",
+    password: "p",
+    httpUrl: proxy,
+    socksUrl: "socks5://u:p@127.0.0.1:41002",
+    exitIp: "203.0.113.5",
+  }
+
+  test("ignores a stale probe result after switching to Direct", async () => {
+    let resolveProbe!: (response: Response) => void
+    let probeStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      probeStarted = resolve
+    })
+    state.setRawFetch((() => {
+      probeStarted()
+      return new Promise<Response>((resolve) => {
+        resolveProbe = resolve
+      })
+    }) as unknown as typeof fetch)
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    const tick = service.watchdogTick()
+    await started
+    const direct = await service.applyEgressMode("direct")
+    expect(direct).toMatchObject({ ok: true, state: { mode: "direct", phase: "off" } })
+    expect(stops).toEqual({ warp: 1, masque: 1, tor: 1 })
+
+    resolveProbe(new Response("error", { status: 502 }))
+    await tick
+    const afterProbe = state.getEgressSnapshot()
+    expect(afterProbe.mode).toBe("direct")
+    expect(afterProbe.phase).toBe("off")
+    expect(afterProbe.step).toBeUndefined()
+    expect(afterProbe.error).toBeUndefined()
+    expect(afterProbe.lastRotation).toEqual(warpSnapshot.lastRotation)
+    expect(stops).toEqual({ warp: 1, masque: 1, tor: 1 })
+  })
+
+  test("ignores a stale probe result after a newer WARP tunnel replaces the probed one", async () => {
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let resolveProbe!: (response: Response) => void
+    let probeStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      probeStarted = resolve
+    })
+    state.setRawFetch((() => {
+      probeStarted()
+      return new Promise<Response>((resolve) => {
+        resolveProbe = resolve
+      })
+    }) as unknown as typeof fetch)
+    const fresh = {
+      ...warpTunnel,
+      httpPort: 42001,
+      socksPort: 42002,
+      healthPort: 42003,
+      httpUrl: "http://u:p@127.0.0.1:42001",
+      socksUrl: "socks5://u:p@127.0.0.1:42002",
+      exitIp: "203.0.113.20",
+    }
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    let setupWarpCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+      setupWarp: async () => {
+        setupWarpCalls += 1
+        return { ok: true as const, tunnel: fresh }
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    const tick = service.watchdogTick()
+    await started
+    const applied = await service.applyEgressMode("warp", { force: true })
+    expect(applied).toMatchObject({
+      ok: true,
+      state: { mode: "warp", phase: "ready", exitIp: "203.0.113.20" },
+    })
+    expect(setupWarpCalls).toBe(1)
+    expect(stops).toEqual({ warp: 1, masque: 1, tor: 1 })
+
+    resolveProbe(new Response("error", { status: 502 }))
+    await tick
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.20",
+      warp: { httpUrl: "http://u:p@127.0.0.1:42001", exitIp: "203.0.113.20" },
+      lastRotation: warpSnapshot.lastRotation,
+    })
+    expect(stops).toEqual({ warp: 1, masque: 1, tor: 1 })
+  })
+
+  test("resets consecutive watchdog failures when the tunnel URL changes", async () => {
+    state.setRawFetch((async () => new Response("error", { status: 502 })) as unknown as typeof fetch)
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+    await service.watchdogTick()
+    await service.watchdogTick()
+    expect(state.getEgressSnapshot().phase).toBe("ready")
+    expect(stops).toEqual({ warp: 0, masque: 0, tor: 0 })
+
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { httpUrl: "http://u:p@127.0.0.1:42001", socksUrl: "socks5://u:p@127.0.0.1:42002" },
+    })
+    await service.watchdogTick()
+    await service.watchdogTick()
+    expect(state.getEgressSnapshot().phase).toBe("ready")
+    expect(stops).toEqual({ warp: 0, masque: 0, tor: 0 })
+
+    await service.watchdogTick()
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "failed",
+      step: "watchdog",
+      error: "WARP health check failed: trace returned HTTP 502",
+      retryable: true,
+    })
+    expect(stops).toEqual({ warp: 1, masque: 1, tor: 0 })
+  })
+
+  test("switching to Direct preempts a hung watchdog cleanup and keeps Direct", async () => {
+    state.setRawFetch((async () => new Response("error", { status: 502 })) as unknown as typeof fetch)
+    let releaseWatchdogStop!: () => void
+    const watchdogStopGate = new Promise<void>((resolve) => {
+      releaseWatchdogStop = resolve
+    })
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+        if (stops.warp === 1) await watchdogStopGate
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    await service.watchdogTick()
+    await service.watchdogTick()
+    const thresholdTick = service.watchdogTick()
+    await waitForTest(() => stops.warp === 1)
+    expect(state.getEgressSnapshot().phase).toBe("ready")
+
+    const began = Date.now()
+    const direct = await service.applyEgressMode("direct")
+    expect(Date.now() - began).toBeLessThan(1_000)
+    expect(direct).toMatchObject({ ok: true, state: { mode: "direct", phase: "off" } })
+    expect(stops).toEqual({ warp: 2, masque: 1, tor: 1 })
+
+    await thresholdTick
+    const afterPreempt = state.getEgressSnapshot()
+    expect(afterPreempt.mode).toBe("direct")
+    expect(afterPreempt.phase).toBe("off")
+    expect(afterPreempt.step).toBeUndefined()
+    expect(afterPreempt.error).toBeUndefined()
+
+    releaseWatchdogStop()
+    await waitForTest(() => stops.masque >= 2)
+    const afterCleanup = state.getEgressSnapshot()
+    expect(afterCleanup.mode).toBe("direct")
+    expect(afterCleanup.phase).toBe("off")
+    expect(afterCleanup.step).toBeUndefined()
+    expect(afterCleanup.error).toBeUndefined()
+    expect(stops.tor).toBe(1)
   })
 })

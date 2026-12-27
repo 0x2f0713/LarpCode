@@ -9,6 +9,7 @@ const envKeys = [
   "XDG_DATA_HOME",
   "LARPCODE_EGRESS",
   "LARPCODE_AUTO_ROTATE",
+  "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
 ] as const
@@ -24,6 +25,18 @@ const service = await import("@opencode/core/larpcode-egress-service")
 const state = await import("@opencode/util/larpcode-egress-state")
 const rotation = await import("@opencode/util/larpcode-rotation-limit")
 const history = await import("@opencode/util/larpcode-egress-history")
+import { Database } from "@opencode/core/database/database"
+import { SessionExecution } from "@opencode/core/session/execution"
+
+// Legacy resume suites run with the auto-reset master switch off.
+const legacyEnv = (): void => {
+  process.env.LARPCODE_AUTO_RESET = "0"
+}
+const provideAutoResetServices = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  effect.pipe(
+    Effect.provideService(Database.Service, { db: {} as never }),
+    Effect.provideService(SessionExecution.Service, { active: Effect.succeed(new Set()) } as never),
+  )
 
 type Handler = (event: unknown) => Effect.Effect<void, never, never>
 type EffectFactory = (input: any) => Effect.Effect<any, unknown>
@@ -248,12 +261,13 @@ beforeEach(async () => {
   resetSession()
   plugin._resetAutoRotateForTests()
   for (const key of envKeys.slice(1)) delete process.env[key]
+  legacyEnv()
   process.env.XDG_DATA_HOME = root
   rotation.resetRotationLimit()
   history.resetEgressHistory()
   state.resetEgressSnapshot()
   service._resetEgressServiceForTests()
-  await Effect.runPromise(Effect.scoped(plugin.Plugin.effect(fakeContext as never)))
+  await Effect.runPromise(provideAutoResetServices(Effect.scoped(plugin.Plugin.effect(fakeContext as never))))
 })
 
 afterEach(async () => {

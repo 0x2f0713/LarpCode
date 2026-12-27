@@ -10,6 +10,7 @@ const envKeys = [
   "LARPCODE_FORCE_TOR",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE",
+  "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
@@ -50,6 +51,7 @@ describe("LarpCode settings", () => {
     expect(settings.filePath()).toBe(settingsPath)
     expect(settings.resolved()).toEqual({
       autoRotate: true,
+      autoReset: true,
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
@@ -61,10 +63,25 @@ describe("LarpCode settings", () => {
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
+      autoReset: "default",
       forceTor: "default",
       egress: "default",
       warpProtocol: "default",
     })
+  })
+
+  test("autoReset defaults on, persists, and is overridden by the environment", () => {
+    expect(settings.resolved().autoReset).toBe(true)
+    expect(settings.sources().autoReset).toBe("default")
+    expect(settings.set({ autoReset: false })).toMatchObject({ autoReset: false })
+    expect(readSettings()).toEqual({ autoReset: false })
+    expect(settings.resolved().autoReset).toBe(false)
+    expect(settings.sources().autoReset).toBe("file")
+    process.env.LARPCODE_AUTO_RESET = "1"
+    expect(settings.resolved().autoReset).toBe(true)
+    expect(settings.sources().autoReset).toBe("env")
+    process.env.LARPCODE_AUTO_RESET = "off"
+    expect(settings.resolved().autoReset).toBe(false)
   })
 
   test("ignores a legacy fallback key on read and drops it on the next write", () => {
@@ -128,10 +145,12 @@ describe("LarpCode settings", () => {
       forceTor: "yes",
       warpProtocol: "bogus",
       autoRotate: "yes",
+      autoReset: "yes",
       autoRotateMaxPerHour: 0,
     })
     expect(settings.resolved()).toEqual({
       autoRotate: true,
+      autoReset: true,
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",
@@ -143,6 +162,7 @@ describe("LarpCode settings", () => {
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
+      autoReset: "default",
       forceTor: "default",
       egress: "default",
       warpProtocol: "default",
@@ -155,9 +175,11 @@ describe("LarpCode settings", () => {
     process.env.LARPCODE_FORCE_TOR = "maybe"
     process.env.LARPCODE_WARP_PROTOCOL = "bogus"
     process.env.LARPCODE_AUTO_ROTATE = "sometimes"
+    process.env.LARPCODE_AUTO_RESET = "sometimes"
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "not-a-number"
     expect(settings.resolved()).toEqual({
       autoRotate: true,
+      autoReset: true,
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "direct",

@@ -505,11 +505,11 @@ export function commandLineForPid(pid: number): string | undefined {
           "-Command",
           `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
         ],
-        { encoding: "utf8", timeout: 5_000, windowsHide: true },
+        { encoding: "utf8", timeout: 15_000, windowsHide: true },
       )
       return String(out).trim()
     }
-    const out = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 5_000 })
+    const out = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 15_000 })
     return String(out).trim()
   } catch {
     return undefined

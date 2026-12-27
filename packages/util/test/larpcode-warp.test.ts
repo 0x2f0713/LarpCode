@@ -13,12 +13,14 @@ import {
   renderWireproxyConfig,
   restoredWarpRotation,
   rotateWarp,
+  setupWarp,
   waitForWarpTrace,
   warpHandshakeSeen,
   warpHandshakeTimedOut,
   warpHandshakeUnanswered,
   warpIdentityRejection,
   warpRotationStatus,
+  wgcfRegisterFailureMessage,
   wireproxyRunArgs,
   wireproxyTestArgs,
 } from "../src/larpcode-warp.js"
@@ -26,7 +28,13 @@ import { burnIp, clearBurnedIps } from "../src/larpcode-egress-history.js"
 import { larpcodeDataDir } from "../src/larpcode-egress-state.js"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-warp-test-"))
-const envKeys = ["XDG_DATA_HOME", "LARPCODE_WIREPROXY_BIN", "LARPCODE_WGCF_BIN", "LARPCODE_EGRESS_OWNER"] as const
+const envKeys = [
+  "XDG_DATA_HOME",
+  "LARPCODE_WIREPROXY_BIN",
+  "LARPCODE_WGCF_BIN",
+  "LARPCODE_EGRESS_OWNER",
+  "LARPCODE_WARP_ENDPOINTS",
+] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
   string | undefined
@@ -45,6 +53,7 @@ beforeEach(() => {
   delete process.env.LARPCODE_WIREPROXY_BIN
   delete process.env.LARPCODE_WGCF_BIN
   delete process.env.LARPCODE_EGRESS_OWNER
+  delete process.env.LARPCODE_WARP_ENDPOINTS
 })
 
 describe("WARP profile and wireproxy config", () => {
@@ -129,6 +138,18 @@ describe("WARP profile and wireproxy config", () => {
     for (const token of tokens) {
       expect(token).toMatch(/^[A-Za-z0-9_-]{24}$/)
     }
+  })
+
+  test("reports wgcf HTTPS interception without mislabeling it as a Cloudflare rate limit", () => {
+    const detail =
+      'failed to send request: Post "https://api.cloudflareclient.com/v0a4471/reg": http: server gave HTTP response to HTTPS client'
+    const message = wgcfRegisterFailureMessage(1, detail)
+    expect(message).toContain("wgcf register failed (1)")
+    expect(message).toContain("plain HTTP response")
+    expect(message).not.toMatch(/rate-limit/i)
+    expect(wgcfRegisterFailureMessage(1, "HTTP 429 Too Many Requests")).toContain(
+      "Cloudflare is rate-limiting registrations",
+    )
   })
 })
 
@@ -448,5 +469,110 @@ describe("restored WARP rotation outcome", () => {
     expect(outcome.error).toContain("previous WARP connection is still on")
     expect(outcome.steps).toContain("previous restored ip=2a09:bac5:509:2e6::4a:8e")
     expect(outcome.steps).not.toContain("previous profile has a fresh identity")
+  })
+})
+
+describe("WARP cancellation and endpoint continuity", () => {
+  test("waitForWarpTrace stops before probing when already cancelled", async () => {
+    let fetchCalls = 0
+    const fetchImpl = (async () => {
+      fetchCalls += 1
+      return new Response("ip=203.0.113.12\nwarp=on\n", { status: 200 })
+    }) as unknown as typeof fetch
+    const result = await waitForWarpTrace("http://127.0.0.1:41001", 1_000, fetchImpl, {
+      retryDelayMs: 5,
+      attemptTimeoutMs: 100,
+      cancelled: () => true,
+    })
+    expect(result).toEqual({ ok: false, error: "trace probe was cancelled" })
+    expect(fetchCalls).toBe(0)
+  })
+
+  test("waitForWarpTrace reports cancellation when cancelled during an in-flight probe", async () => {
+    let cancelled = false
+    let attempts = 0
+    let releaseProbe!: (response: Response) => void
+    let probeStarted!: () => void
+    const started = new Promise<void>((resolve) => {
+      probeStarted = resolve
+    })
+    const fetchImpl = (async () => {
+      attempts += 1
+      probeStarted()
+      return await new Promise<Response>((resolve) => {
+        releaseProbe = resolve
+      })
+    }) as unknown as typeof fetch
+
+    const pending = waitForWarpTrace("http://127.0.0.1:41001", 5_000, fetchImpl, {
+      retryDelayMs: 5,
+      attemptTimeoutMs: 2_000,
+      cancelled: () => cancelled,
+    })
+    await started
+    cancelled = true
+    releaseProbe(new Response("error", { status: 502 }))
+    expect(await pending).toEqual({ ok: false, error: "trace probe was cancelled" })
+    expect(attempts).toBe(1)
+  })
+
+  test("setupWarp returns cancelled before spawning wgcf when cancelled up front", async () => {
+    const dir = path.join(root, "early-cancel")
+    fs.mkdirSync(dir, { recursive: true })
+    const fakeWireproxy = path.join(dir, "wireproxy.exe")
+    const fakeWgcf = path.join(dir, "wgcf.exe")
+    fs.writeFileSync(fakeWireproxy, "not an executable")
+    fs.writeFileSync(fakeWgcf, "not an executable")
+    process.env.LARPCODE_WIREPROXY_BIN = fakeWireproxy
+    process.env.LARPCODE_WGCF_BIN = fakeWgcf
+    const logs: string[] = []
+
+    const result = await setupWarp({
+      owner: "cancel-early",
+      skipDependencies: true,
+      cancelled: () => true,
+      log: (line) => logs.push(line),
+    })
+    expect(result).toEqual({ ok: false, step: "cancelled", error: "WARP setup was cancelled" })
+    expect(logs.some((line) => line.includes("wgcf"))).toBe(false)
+  })
+
+  test("setupWarp tries every remaining endpoint when the wireproxy config test fails", async () => {
+    const owner = "owner-config-test"
+    const dir = path.join(larpcodeDataDir(), "egress", owner, "warp")
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.mkdirSync(dir, { recursive: true })
+    const fakeWireproxy = path.join(dir, "wireproxy.exe")
+    const fakeWgcf = path.join(dir, "wgcf.exe")
+    fs.writeFileSync(fakeWireproxy, "not an executable")
+    fs.writeFileSync(fakeWgcf, "not an executable")
+    const savedProfile = "[Interface]\nEndpoint = 198.51.100.7:2408\n"
+    const savedAccount = 'device_id = "saved"\n'
+    fs.writeFileSync(path.join(dir, "wgcf-profile.conf"), savedProfile)
+    fs.writeFileSync(path.join(dir, "wgcf-account.toml"), savedAccount)
+    process.env.LARPCODE_WIREPROXY_BIN = fakeWireproxy
+    process.env.LARPCODE_WGCF_BIN = fakeWgcf
+    process.env.LARPCODE_WARP_ENDPOINTS = "198.51.100.8:2408"
+    const logs: string[] = []
+
+    const result = await setupWarp({
+      owner,
+      skipDependencies: true,
+      endpoint: "198.51.100.6:2408",
+      log: (line) => logs.push(line),
+      readyTimeoutMs: 500,
+      traceTimeoutMs: 500,
+    })
+    expect(result.ok).toBe(false)
+    if (result.ok) throw new Error("expected setup failure")
+    expect(result.step).toBe("config-test")
+    expect(result.error).toContain("wireproxy config test failed")
+    expect(logs.some((line) => line.includes("endpoint=198.51.100.6:2408 attempt=1/3"))).toBe(true)
+    expect(logs.some((line) => line.includes("endpoint=198.51.100.7:2408 attempt=2/3"))).toBe(true)
+    expect(logs.some((line) => line.includes("endpoint=198.51.100.8:2408 attempt=3/3"))).toBe(true)
+    expect(fs.existsSync(path.join(dir, "wgcf-account.fresh.toml"))).toBe(false)
+    expect(fs.existsSync(path.join(dir, "wgcf-profile.fresh.conf"))).toBe(false)
+    expect(fs.readFileSync(path.join(dir, "wgcf-profile.conf"), "utf8")).toBe(savedProfile)
+    expect(fs.readFileSync(path.join(dir, "wgcf-account.toml"), "utf8")).toBe(savedAccount)
   })
 })

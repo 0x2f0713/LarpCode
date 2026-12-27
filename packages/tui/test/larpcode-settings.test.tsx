@@ -25,6 +25,7 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
     ok: true,
     settings: {
       autoRotate: true,
+      autoReset: true,
       autoRotateMaxPerHour: 30,
       forceTor: false,
       egress: "warp",
@@ -35,7 +36,7 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
       autoJbCatalogTtlHours: 6,
       ...overrides,
     },
-    sources: { autoRotate: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
+    sources: { autoRotate: "default", autoReset: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
     settingsPath: "C:\\data\\larpcode-settings.json",
     autoJb: {
       enabled: autoJb,
@@ -475,6 +476,30 @@ test("local drop-in Auto JB profiles are labeled and can be selected", async () 
   expect(rendered.profilesSaved).toEqual([{ profile: "local-one" }])
   await setup.waitForFrame((frame) =>
     frame.split("\n").some((line) => /JB profile\s+My Local Set$/.test(line.trimEnd())),
+  )
+}, 30_000)
+
+test("auto reset toggles through the settings route", async () => {
+  await using state = await tmpdir()
+  const rendered = await render(state.path)
+  await using setup = rendered.setup
+
+  await openMenu(setup)
+  await setup.mockInput.typeText("free usage limit")
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /Auto reset\s+on$/.test(line.trimEnd())),
+  )
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => rendered.settingsSaved.length === 1)
+  expect(rendered.settingsSaved[0]).toEqual({ autoReset: false })
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /Auto reset\s+off$/.test(line.trimEnd())),
+  )
+  setup.mockInput.pressEnter()
+  await setup.waitFor(() => rendered.settingsSaved.length === 2)
+  expect(rendered.settingsSaved[1]).toEqual({ autoReset: true })
+  await setup.waitForFrame((frame) =>
+    frame.split("\n").some((line) => /Auto reset\s+on$/.test(line.trimEnd())),
   )
 }, 30_000)
 

@@ -9,11 +9,11 @@
 // same canonical identity rejection, burned-address, backoff, and cancellation
 // rules as the WireGuard path. The proxy carries HTTPS CONNECT only.
 
-import { execFile } from "node:child_process"
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { findUsque } from "./larpcode-dependencies.js"
 import { installDependency } from "./larpcode-deps-install.js"
+import { runEgressCommand as run } from "./larpcode-egress-run.js"
 import { rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
 import { missingAssetMessage, resolveAsset, USQUE_VERSION } from "./larpcode-egress-manifest.js"
 import {
@@ -41,8 +41,8 @@ import {
   type WarpTunnel,
 } from "./larpcode-warp.js"
 import {
+  classifyRegistrationFailure,
   clearRegistrationBackoff,
-  isRegistrationRateLimit,
   noteRegistrationBackoff,
   registrationBackoffRemaining,
   REGISTRATION_BACKOFF_MS,
@@ -68,43 +68,6 @@ type Failure = {
 function logTo(log: ((line: string) => void) | undefined, line: string): void {
   if (log) log(line)
   else writeDiag(line)
-}
-
-function run(
-  binary: string,
-  args: ReadonlyArray<string>,
-  timeoutMs = 45_000,
-): Promise<{ code: number; stdout: string; stderr: string; error?: string }> {
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        binary,
-        [...args],
-        { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024, encoding: "utf8" },
-        (error, stdout, stderr) => {
-          const code =
-            error === null
-              ? 0
-              : typeof (error as { code?: unknown }).code === "number"
-                ? (error as { code: number }).code
-                : 1
-          resolve({
-            code,
-            stdout: String(stdout ?? "").trim(),
-            stderr: String(stderr ?? "").trim(),
-            error: error?.message,
-          })
-        },
-      )
-    } catch (error) {
-      resolve({
-        code: 1,
-        stdout: "",
-        stderr: "",
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
-  })
 }
 
 function clean(value: string): string {
@@ -169,14 +132,67 @@ function readConfigText(path: string): string | undefined {
   }
 }
 
-function promoteConfig(dir: string, configPath: string): void {
-  const text = readConfigText(configPath)
+/** Atomic replace so a live config path is never observed half-written. */
+function writeConfigAtomic(path: string, text: string): void {
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(temp, text, { encoding: "utf8", mode: 0o600 })
+    renameSync(temp, path)
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true })
+    } catch {
+      /* ignore */
+    }
+    throw error
+  }
+}
+
+/** Restore the cached stable slot to the text it held before a trial candidate. */
+function rollbackConfig(path: string, previousText: string | undefined): void {
+  try {
+    if (previousText !== undefined) {
+      if (readConfigText(path) !== previousText) writeConfigAtomic(path, previousText)
+    } else if (existsSync(path)) {
+      rmSync(path, { force: true })
+    }
+  } catch {
+    /* rollback is best effort; the saved config is never overwritten before verification */
+  }
+}
+
+/** Persist a verified config to both stable paths; a live proxy keeps its own stable file. */
+function promoteConfig(dir: string, text: string): void {
   if (!text) return
   for (const name of [CONFIG_FILE, CACHED_CONFIG_FILE]) {
+    const path = join(dir, name)
+    if (readConfigText(path) === text) continue
     try {
-      writeFileSync(join(dir, name), text, { encoding: "utf8", mode: 0o600 })
+      writeConfigAtomic(path, text)
     } catch {
-      /* the tunnel is already up from the active config file; caching is best effort */
+      /* the tunnel is already up from its stable config file; caching is best effort */
+    }
+  }
+}
+
+/**
+ * Write a trial candidate into the cached stable slot. The proxy is always
+ * launched from a stable path (CONFIG_FILE or CACHED_CONFIG_FILE) that cleanup
+ * never deletes; rollback restores the prior cached text on failure.
+ */
+function stageTrialConfig(
+  dir: string,
+  tag: string,
+  text: string,
+): { ok: true; configPath: string } | { ok: false; error: string } {
+  const configPath = join(dir, CACHED_CONFIG_FILE)
+  try {
+    writeConfigAtomic(configPath, text)
+    return { ok: true, configPath }
+  } catch (error) {
+    return {
+      ok: false,
+      error: `could not prepare MASQUE ${tag} config: ${error instanceof Error ? error.message : String(error)}`,
     }
   }
 }
@@ -206,14 +222,36 @@ async function resolveDeps(
   return { ok: true, usque }
 }
 
+/** User-facing error for a failed `usque register`, distinguishing rate limits from HTTPS interception. */
+export function usqueRegisterFailureMessage(code: number, detail: string): string {
+  const kind = classifyRegistrationFailure(detail)
+  const hint =
+    kind === "rate-limit"
+      ? "Cloudflare is rate-limiting registrations; try again later, switch the WARP protocol to WireGuard, or use Direct."
+      : kind === "https-interception"
+        ? "The HTTPS registration request received a plain HTTP response, so a proxy, VPN, antivirus HTTPS scan, or captive portal is intercepting api.cloudflareclient.com. Disable HTTPS interception or complete the captive-portal login, then retry."
+        : kind === "proxy"
+          ? "The proxy connection to Cloudflare failed before reaching the API; check proxy/VPN settings, then retry or use Direct."
+          : "Cloudflare did not report a rate limit; check the error above, retry, or switch the WARP protocol to WireGuard or use Direct."
+  return `usque register failed (${code}): ${detail}. ${hint}`
+}
+
 async function registerIdentity(
   usque: string,
   dir: string,
   tag: string,
   log: (line: string) => void,
+  cancelled?: () => boolean,
 ): Promise<{ ok: true; configPath: string } | Failure> {
   const configPath = tempConfigPath(dir, tag)
   rmSync(configPath, { force: true })
+  const cancelledFailure = (): Failure => ({
+    ok: false,
+    step: "cancelled",
+    error: "WARP registration was cancelled",
+    retryable: true,
+  })
+  if (cancelled?.()) return cancelledFailure()
   const backoff = registrationBackoffRemaining(dir)
   if (backoff > 0) {
     const minutes = Math.max(1, Math.ceil(backoff / 60_000))
@@ -225,23 +263,24 @@ async function registerIdentity(
     }
   }
   log("[masque] usque register")
-  const registered = await run(usque, usqueRegisterArgs(configPath), 45_000)
+  const registered = await run(usque, usqueRegisterArgs(configPath), 45_000, cancelled)
+  if (registered.cancelled || cancelled?.()) {
+    rmSync(configPath, { force: true })
+    return cancelledFailure()
+  }
   if (registered.code !== 0 || !existsSync(configPath)) {
+    rmSync(configPath, { force: true })
     const detail = clean(
       registered.stderr || registered.stdout || registered.error || "register failed",
     )
-    const rateLimited = isRegistrationRateLimit(detail)
-    if (rateLimited) noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
-    log(`[masque] register failed code=${registered.code} ${detail.slice(0, 300)}`)
+    const kind = classifyRegistrationFailure(detail)
+    if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+    log(`[masque] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
     return {
       ok: false,
       step: "register",
-      ...(rateLimited ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
-      error: `usque register failed (${registered.code}): ${detail}. ${
-        rateLimited
-          ? "Cloudflare is rate-limiting registrations; try again later, switch the WARP protocol to WireGuard, or use Direct."
-          : "Cloudflare may be rate-limiting registrations; switch the WARP protocol to WireGuard or use Direct."
-      }`,
+      ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+      error: usqueRegisterFailureMessage(registered.code, detail),
     }
   }
   clearRegistrationBackoff(dir)
@@ -282,7 +321,7 @@ async function waitForListener(
   while (Date.now() < deadline) {
     if (cancelled?.()) return { kind: "cancelled" }
     const record = readPidRecord(pidFile)
-    if (record && record.childPid > 0 && !isAlive(record.childPid)) {
+    if (record && (record.childPid <= 0 || !isAlive(record.childPid))) {
       return { kind: "exited", tail: tailLogLines(logPath, 5) }
     }
     if (usqueListenerReady(readLogSince(logPath, logOffset))) return { kind: "listening" }
@@ -317,8 +356,10 @@ async function startProxy(
   }
   await stopSupervisedPid(pidFile)
   removePidFile(pidFile)
+  if (options.cancelled?.()) return cancelledFailure()
   try {
     const port = await pickFreePort()
+    if (options.cancelled?.()) return cancelledFailure()
     const username = randomCredential()
     const password = randomCredential()
     const spec: SupervisorSpec = {
@@ -335,6 +376,10 @@ async function startProxy(
     try {
       spawnSupervisor(spec)
     } catch (error) {
+      if (options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return cancelledFailure()
+      }
       return {
         ok: false,
         step: "start",
@@ -362,7 +407,15 @@ async function startProxy(
       }
     }
     const httpUrl = `http://${encodeURIComponent(username)}:${encodeURIComponent(password)}@127.0.0.1:${port}`
-    const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl)
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledFailure()
+    }
+    const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl, { cancelled: options.cancelled })
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledFailure()
+    }
     if (!trace.ok) {
       const tail = tailLogLines(logPath, 5)
       await stopSupervisedPid(pidFile)
@@ -373,10 +426,6 @@ async function startProxy(
         retryable: true,
         ...(tail.length > 0 ? { logTail: tail } : {}),
       }
-    }
-    if (options.cancelled?.()) {
-      await stopSupervisedPid(pidFile)
-      return cancelledFailure()
     }
     const rejection = reject?.(trace.ip)
     if (rejection) {
@@ -408,6 +457,7 @@ async function startProxy(
     }
   } catch (error) {
     await stopSupervisedPid(pidFile)
+    if (options.cancelled?.()) return cancelledFailure()
     return {
       ok: false,
       step: "setup",
@@ -433,51 +483,95 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
     step: "cancelled",
     error: "WARP setup was cancelled",
   })
-  if (options.cancelled?.()) {
+  const cancelled = () => options.cancelled?.() === true
+  if (cancelled()) {
     await stopSupervisedPid(pidFile)
     return cancelledResult()
   }
 
   const savedPath = join(dir, CONFIG_FILE)
   const cachedPath = join(dir, CACHED_CONFIG_FILE)
+  const savedText = readConfigText(savedPath)
+  const cachedText = readConfigText(cachedPath)
   let firstFailure: Failure | undefined
   if (options.freshIdentity !== true) {
-    const existingPath = existsSync(savedPath) ? savedPath : existsSync(cachedPath) ? cachedPath : undefined
-    if (existingPath) {
-      const result = await startProxy(deps.usque, options, dir, existingPath, "saved", log)
-      if (result.ok) return { ok: true, tunnel: result.tunnel }
-      if (options.cancelled?.() || result.step === "cancelled") {
+    if (savedText) {
+      const result = await startProxy(deps.usque, options, dir, savedPath, "saved", log)
+      if (result.ok) {
+        if (cachedText !== savedText) {
+          try {
+            writeConfigAtomic(cachedPath, savedText)
+          } catch {
+            /* cache refresh is best effort */
+          }
+        }
+        return { ok: true, tunnel: result.tunnel }
+      }
+      if (cancelled() || result.step === "cancelled") {
         await stopSupervisedPid(pidFile)
         return cancelledResult()
       }
       firstFailure = result
     }
-  }
-
-  const fresh = await registerIdentity(deps.usque, dir, "fresh", log)
-  if (fresh.ok) {
-    try {
-      const result = await startProxy(deps.usque, options, dir, fresh.configPath, "fresh", log)
+    if (cachedText && cachedText !== savedText) {
+      const result = await startProxy(deps.usque, options, dir, cachedPath, "cached", log)
       if (result.ok) {
-        promoteConfig(dir, fresh.configPath)
+        promoteConfig(dir, cachedText)
         return { ok: true, tunnel: result.tunnel }
       }
-      if (options.cancelled?.() || result.step === "cancelled") {
+      if (cancelled() || result.step === "cancelled") {
         await stopSupervisedPid(pidFile)
         return cancelledResult()
       }
       if (!firstFailure) firstFailure = result
-    } finally {
-      rmSync(fresh.configPath, { force: true })
     }
-  } else if (!firstFailure) {
-    await stopSupervisedPid(pidFile)
-    if (options.cancelled?.()) return cancelledResult()
-    return {
-      ok: false,
-      step: fresh.step,
-      error: fresh.error,
-      ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+  }
+
+  const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
+  if (!fresh.ok) {
+    rmSync(tempConfigPath(dir, "fresh"), { force: true })
+    if (cancelled() || fresh.step === "cancelled") {
+      await stopSupervisedPid(pidFile)
+      return cancelledResult()
+    }
+    if (!firstFailure) {
+      await stopSupervisedPid(pidFile)
+      return {
+        ok: false,
+        step: fresh.step,
+        error: fresh.error,
+        ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+      }
+    }
+  } else {
+    const candidateText = readConfigText(fresh.configPath)
+    rmSync(fresh.configPath, { force: true })
+    if (!candidateText) {
+      if (!firstFailure) {
+        firstFailure = {
+          ok: false,
+          step: "register",
+          error: "usque register did not produce a usable config",
+          retryable: true,
+        }
+      }
+    } else {
+      const trial = stageTrialConfig(dir, "fresh", candidateText)
+      if (!trial.ok) {
+        if (!firstFailure) firstFailure = { ok: false, step: "config", error: trial.error, retryable: true }
+      } else {
+        const result = await startProxy(deps.usque, options, dir, trial.configPath, "fresh", log)
+        if (result.ok) {
+          promoteConfig(dir, candidateText)
+          return { ok: true, tunnel: result.tunnel }
+        }
+        rollbackConfig(cachedPath, cachedText)
+        if (cancelled() || result.step === "cancelled") {
+          await stopSupervisedPid(pidFile)
+          return cancelledResult()
+        }
+        if (!firstFailure) firstFailure = result
+      }
     }
   }
 
@@ -541,6 +635,7 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
       ...(hadLiveTunnel ? { keptPrevious: true } : {}),
     }
   }
+  const cancelled = () => options.cancelled?.() === true
   const cancelledOutcome = (keptPrevious = false): WarpRotationOutcome => ({
     status: "failed",
     step: "cancelled",
@@ -549,32 +644,25 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
     steps,
     ...(hadLiveTunnel && keptPrevious ? { keptPrevious: true } : {}),
   })
-  if (options.cancelled?.()) return cancelledOutcome(true)
+  if (cancelled()) return cancelledOutcome(true)
 
   const rejectIdentity = (ip: string) =>
     warpIdentityRejection(ipBefore, ip, { rejectIdentities: options.rejectIdentities })
 
-  // Keep the previous config in a temp file so a fresh config can be promoted
-  // without losing the fallback identity.
-  const restorePath = tempConfigPath(dir, "previous")
-  const previousText = readConfigText(savedPath) ?? readConfigText(cachedPath)
-  if (previousText) {
-    try {
-      writeFileSync(restorePath, previousText, { encoding: "utf8", mode: 0o600 })
-    } catch {
-      /* restore becomes unavailable; rotation still tries fresh identities */
-    }
-  }
+  // The previous config stays in its stable file: CONFIG_FILE when present,
+  // otherwise CACHED_CONFIG_FILE after rollback. The cached slot is used as the
+  // trial path for fresh/backup candidates and is restored when one fails, so
+  // cleanup never deletes a config a live proxy was started from.
+  const savedText = readConfigText(savedPath)
+  const cachedText = readConfigText(cachedPath)
+  const previousText = savedText ?? cachedText
+  const restorePath = savedText ? savedPath : previousText ? cachedPath : undefined
 
   step("register fresh usque identity")
-  const fresh = await registerIdentity(deps.usque, dir, "fresh", log)
-  if (options.cancelled?.()) {
-    rmSync(fresh.ok ? fresh.configPath : tempConfigPath(dir, "fresh"), { force: true })
-    rmSync(restorePath, { force: true })
-    return cancelledOutcome(true)
-  }
+  const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
   if (!fresh.ok) {
-    rmSync(restorePath, { force: true })
+    rmSync(tempConfigPath(dir, "fresh"), { force: true })
+    if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(true)
     step(`register failed step=${fresh.step} error=${fresh.error}`)
     return {
       status: "failed",
@@ -583,6 +671,25 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
       ip_before: ipBefore,
       steps,
       ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+      ...(hadLiveTunnel ? { keptPrevious: true } : {}),
+    }
+  }
+  const freshText = readConfigText(fresh.configPath)
+  rmSync(fresh.configPath, { force: true })
+  if (!freshText) {
+    const failure = {
+      ok: false as const,
+      step: "register",
+      error: "usque register did not produce a usable config",
+      retryable: true,
+    }
+    step(`register failed step=${failure.step} error=${failure.error}`)
+    return {
+      status: "failed",
+      step: failure.step,
+      error: failure.error,
+      ip_before: ipBefore,
+      steps,
       ...(hadLiveTunnel ? { keptPrevious: true } : {}),
     }
   }
@@ -595,48 +702,57 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
     step("stop current tunnel")
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
-    if (options.cancelled?.()) return cancelledOutcome()
+    if (cancelled()) return cancelledOutcome()
 
-    const freshResult = await startProxy(deps.usque, options, dir, fresh.configPath, "fresh", log, rejectIdentity)
+    const freshTrial = stageTrialConfig(dir, "fresh", freshText)
+    const freshResult: { ok: true; tunnel: WarpTunnel } | Failure = freshTrial.ok
+      ? await startProxy(deps.usque, options, dir, freshTrial.configPath, "fresh", log, rejectIdentity)
+      : { ok: false, step: "config", error: freshTrial.error, retryable: true }
     if (freshResult.ok) {
-      promoteConfig(dir, fresh.configPath)
+      promoteConfig(dir, freshText)
       return rotationResult(ipBefore, freshResult.tunnel, steps)
     }
-    if (freshResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
+    rollbackConfig(cachedPath, cachedText)
+    if (freshResult.step === "cancelled" || cancelled()) return cancelledOutcome()
     firstFailure = freshResult
     if (isIdentityFailure(freshResult)) identityFailure = freshResult
     step(`fresh identity failed step=${freshResult.step} error=${freshResult.error}`)
 
     step("register backup usque identity")
-    const backup = await registerIdentity(deps.usque, dir, "backup", log)
-    if (options.cancelled?.()) {
-      rmSync(backup.ok ? backup.configPath : tempConfigPath(dir, "backup"), { force: true })
-      return cancelledOutcome()
-    }
-    if (backup.ok) {
-      try {
-        const backupResult = await startProxy(deps.usque, options, dir, backup.configPath, "backup", log, rejectIdentity)
+    const backup = await registerIdentity(deps.usque, dir, "backup", log, options.cancelled)
+    if (!backup.ok) {
+      rmSync(tempConfigPath(dir, "backup"), { force: true })
+      if (cancelled() || backup.step === "cancelled") return cancelledOutcome()
+      if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
+      step(`backup register failed step=${backup.step} error=${backup.error}`)
+    } else {
+      const backupText = readConfigText(backup.configPath)
+      rmSync(backup.configPath, { force: true })
+      if (!backupText) {
+        step("backup register failed step=register error=usque register did not produce a usable config")
+      } else {
+        const backupTrial = stageTrialConfig(dir, "backup", backupText)
+        const backupResult: { ok: true; tunnel: WarpTunnel } | Failure = backupTrial.ok
+          ? await startProxy(deps.usque, options, dir, backupTrial.configPath, "backup", log, rejectIdentity)
+          : { ok: false, step: "config", error: backupTrial.error, retryable: true }
         if (backupResult.ok) {
-          promoteConfig(dir, backup.configPath)
+          promoteConfig(dir, backupText)
           return rotationResult(ipBefore, backupResult.tunnel, steps)
         }
-        if (backupResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
+        rollbackConfig(cachedPath, cachedText)
+        if (backupResult.step === "cancelled" || cancelled()) return cancelledOutcome()
         if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
         if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
         step(`backup identity failed step=${backupResult.step} error=${backupResult.error}`)
-      } finally {
-        rmSync(backup.configPath, { force: true })
       }
-    } else {
-      if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
-      step(`backup register failed step=${backup.step} error=${backup.error}`)
     }
 
-    if (options.cancelled?.()) return cancelledOutcome()
-    if (existsSync(restorePath)) {
+    if (cancelled()) return cancelledOutcome()
+    if (restorePath) {
       step("restore previous identity")
       const restored = await startProxy(deps.usque, options, dir, restorePath, "previous", log)
       if (restored.ok) {
+        if (previousText) promoteConfig(dir, previousText)
         const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
         return restoredWarpRotation(
           ipBefore,
@@ -647,14 +763,13 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
           restoredRejection,
         )
       }
-      if (restored.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
+      if (restored.step === "cancelled" || cancelled()) return cancelledOutcome()
       if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
       step(`previous identity failed step=${restored.step} error=${restored.error}`)
     }
   } finally {
-    rmSync(fresh.configPath, { force: true })
+    rmSync(tempConfigPath(dir, "fresh"), { force: true })
     rmSync(tempConfigPath(dir, "backup"), { force: true })
-    rmSync(restorePath, { force: true })
   }
 
   await stopSupervisedPid(pidFile)
@@ -671,3 +786,13 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
 }
 
 export const MASQUE_VERSIONS = { usque: USQUE_VERSION } as const
+
+/** Test seam for the stable MASQUE config lifecycle helpers. */
+export const _masqueConfigForTests = {
+  CONFIG_FILE,
+  CACHED_CONFIG_FILE,
+  writeConfigAtomic,
+  rollbackConfig,
+  promoteConfig,
+  stageTrialConfig,
+} as const
