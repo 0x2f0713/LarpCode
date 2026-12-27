@@ -6,6 +6,7 @@ import {
   DEFAULT_WARP_ENDPOINT,
   LEGACY_WARP_ENDPOINTS,
   REGISTRATION_BACKOFF_MS,
+  TRANSIENT_RATE_LIMIT_BACKOFF_MS,
   WARP_ENDPOINTS,
   WARP_KEEPALIVE_SECS,
   WARP_MTU,
@@ -13,8 +14,10 @@ import {
   classifyRegistrationFailure,
   clearRegistrationBackoff,
   isRegistrationRateLimit,
+  isTransientRegistrationRateLimit,
   noteRegistrationBackoff,
   readRegistrationBackoff,
+  registrationBackoffDuration,
   registrationBackoffRemaining,
   rewriteWarpEndpoint,
   tuneWarpProfile,
@@ -181,6 +184,29 @@ describe("WARP registration backoff", () => {
     expect(isRegistrationRateLimit("please try again later")).toBe(true)
     expect(isRegistrationRateLimit("wgcf register failed: connection refused")).toBe(false)
     expect(isRegistrationRateLimit("")).toBe(false)
+  })
+
+  test("separates transient Cloudflare 1015/parse limits from the hard 429 backoff", () => {
+    expect(TRANSIENT_RATE_LIMIT_BACKOFF_MS).toBe(60_000)
+    const parseError =
+      'Failed to register: failed to send request: invalid character \'e\' looking for beginning of value'
+    for (const text of [
+      "error code: 1015",
+      "HTTP 1015",
+      parseError,
+      "failed to parse error response",
+      "wgcf register failed: invalid character 'e' looking for beginning of value",
+    ]) {
+      expect(isTransientRegistrationRateLimit(text), text).toBe(true)
+      expect(isRegistrationRateLimit(text), text).toBe(true)
+      expect(registrationBackoffDuration(text), text).toBe(TRANSIENT_RATE_LIMIT_BACKOFF_MS)
+    }
+    for (const text of ["HTTP 429 Too Many Requests", "rate-limited by Cloudflare", "please try again later"]) {
+      expect(isTransientRegistrationRateLimit(text), text).toBe(false)
+      expect(isRegistrationRateLimit(text), text).toBe(true)
+      expect(registrationBackoffDuration(text), text).toBe(REGISTRATION_BACKOFF_MS)
+    }
+    expect(registrationBackoffDuration("connection refused")).toBe(REGISTRATION_BACKOFF_MS)
   })
 
   test("classifies plain-HTTP TLS interception separately from Cloudflare rate limits", () => {

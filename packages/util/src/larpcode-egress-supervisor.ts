@@ -19,6 +19,8 @@ export type SupervisorSpec = {
   readonly parentPid: number
   readonly pidFile: string
   readonly logPath: string
+  /** Extra pid records this supervisor may remove on exit, only when still its own. */
+  readonly cleanupPidFiles?: ReadonlyArray<string>
   readonly env?: Record<string, string>
 }
 
@@ -260,11 +262,17 @@ export async function runSupervisor(spec: SupervisorSpec): Promise<number> {
     } catch {
       /* ignore */
     }
-    try {
-      if (existsSync(pidFile)) unlinkSync(pidFile)
-    } catch {
-      /* ignore */
+    const removeOwnedPid = (file: string) => {
+      try {
+        const current = readPidRecord(file)
+        if (current && current.supervisorPid !== process.pid && current.childPid !== child.pid) return
+        if (existsSync(file)) unlinkSync(file)
+      } catch {
+        /* ignore */
+      }
     }
+    removeOwnedPid(pidFile)
+    for (const extra of spec.cleanupPidFiles ?? []) removeOwnedPid(extra)
   }
   if (child.pid) {
     writePidRecord(pidFile, {
