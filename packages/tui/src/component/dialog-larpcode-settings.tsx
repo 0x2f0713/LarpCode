@@ -298,6 +298,17 @@ export function DialogLarpcodeSettings() {
 
     result.push(
       {
+        title: "Auto reset",
+        category: "Network",
+        value: "autoReset",
+        description: `When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send "continue" to the triggering session and active root sessions. Master switch for automatic recovery.${
+          data.sources.autoReset ? sourceNote(data.sources.autoReset) : ""
+        }`,
+        keywords: "auto reset free usage limit continue counters rotate recovery",
+        footer: onOff(data.settings.autoReset !== false),
+        choice: true,
+      },
+      {
         title: "Auto-rotate",
         category: "Network",
         value: "autoRotate",
@@ -414,6 +425,7 @@ export function DialogLarpcodeSettings() {
       if (value === "autoJb") return void toggleAutoJb()
       if (value === "profile") return void cycleProfile(direction)
       if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
+      if (value === "autoReset") return void (await larpcode.update({ autoReset: current.settings.autoReset === false }))
       if (value === "resumeAfterRotation")
         return void (await larpcode.update({ resumeAfterRotation: current.settings.resumeAfterRotation === false }))
       if (value === "egressIdentity")

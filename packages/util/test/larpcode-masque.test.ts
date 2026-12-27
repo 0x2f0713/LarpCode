@@ -1,8 +1,10 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
+import { spawn, type ChildProcess } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  _masqueConfigForTests,
   masqueConfigPath,
   rotateMasque,
   setupMasque,
@@ -157,4 +159,236 @@ describe("MASQUE lifecycle without a live Cloudflare connection", () => {
     await stopMasque("stop")
     expect(fs.existsSync(pidFile)).toBe(false)
   })
+})
+
+const helpers = _masqueConfigForTests
+
+function makeTestDir(name: string): string {
+  const dir = path.join(root, name)
+  fs.rmSync(dir, { recursive: true, force: true })
+  fs.mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+function spawnSleeper(): ChildProcess {
+  return spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+    windowsHide: true,
+  })
+}
+
+async function waitForSpawn(child: ChildProcess): Promise<void> {
+  if (child.pid) return
+  await new Promise<void>((resolve, reject) => {
+    child.once("spawn", () => resolve())
+    child.once("error", reject)
+  })
+}
+
+describe("MASQUE stable config lifecycle", () => {
+  test("writeConfigAtomic replaces content without leaving temp files", () => {
+    const dir = makeTestDir("atomic")
+    const target = path.join(dir, helpers.CONFIG_FILE)
+    helpers.writeConfigAtomic(target, "first")
+    helpers.writeConfigAtomic(target, "second")
+    expect(fs.readFileSync(target, "utf8")).toBe("second")
+    expect(fs.readdirSync(dir)).toEqual([helpers.CONFIG_FILE])
+  })
+
+  test("writeConfigAtomic cleans up its temp file when the rename fails", () => {
+    const dir = makeTestDir("atomic-fail")
+    const target = path.join(dir, "blocked.json")
+    fs.mkdirSync(target)
+    fs.writeFileSync(path.join(target, "keep.txt"), "keep")
+    expect(() => helpers.writeConfigAtomic(target, "payload")).toThrow()
+    expect(fs.readdirSync(dir)).toEqual(["blocked.json"])
+    expect(fs.statSync(target).isDirectory()).toBe(true)
+    expect(fs.readFileSync(path.join(target, "keep.txt"), "utf8")).toBe("keep")
+  })
+
+  test("stageTrialConfig writes only the cached stable slot and reports write failures", () => {
+    const dir = makeTestDir("stage")
+    const saved = path.join(dir, helpers.CONFIG_FILE)
+    fs.writeFileSync(saved, "saved")
+    const staged = helpers.stageTrialConfig(dir, "fresh", "trial-config")
+    expect(staged).toEqual({ ok: true, configPath: path.join(dir, helpers.CACHED_CONFIG_FILE) })
+    expect(fs.readFileSync(path.join(dir, helpers.CACHED_CONFIG_FILE), "utf8")).toBe("trial-config")
+    expect(fs.readFileSync(saved, "utf8")).toBe("saved")
+    expect(fs.readdirSync(dir).sort()).toEqual([helpers.CONFIG_FILE, helpers.CACHED_CONFIG_FILE])
+
+    const blockedDir = makeTestDir("stage-fail")
+    fs.mkdirSync(path.join(blockedDir, helpers.CACHED_CONFIG_FILE))
+    const failed = helpers.stageTrialConfig(blockedDir, "backup", "trial-config")
+    expect(failed.ok).toBe(false)
+    if (failed.ok) throw new Error("expected stageTrialConfig failure")
+    expect(failed.error).toContain("could not prepare MASQUE backup config")
+    expect(fs.readdirSync(blockedDir)).toEqual([helpers.CACHED_CONFIG_FILE])
+  })
+
+  test("rollbackConfig restores the cached slot text or removes a newly created trial slot", () => {
+    const dir = makeTestDir("rollback")
+    const cached = path.join(dir, helpers.CACHED_CONFIG_FILE)
+    fs.writeFileSync(cached, "trial")
+    helpers.rollbackConfig(cached, "previous")
+    expect(fs.readFileSync(cached, "utf8")).toBe("previous")
+    helpers.rollbackConfig(cached, undefined)
+    expect(fs.existsSync(cached)).toBe(false)
+    expect(() => helpers.rollbackConfig(cached, undefined)).not.toThrow()
+  })
+
+  test("promoteConfig writes both stable files and ignores empty text", () => {
+    const dir = makeTestDir("promote")
+    helpers.promoteConfig(dir, "")
+    expect(fs.readdirSync(dir)).toEqual([])
+    helpers.promoteConfig(dir, "verified-config")
+    expect(fs.readFileSync(path.join(dir, helpers.CONFIG_FILE), "utf8")).toBe("verified-config")
+    expect(fs.readFileSync(path.join(dir, helpers.CACHED_CONFIG_FILE), "utf8")).toBe("verified-config")
+    expect(fs.readdirSync(dir).sort()).toEqual([helpers.CONFIG_FILE, helpers.CACHED_CONFIG_FILE])
+  })
+})
+
+describe("MASQUE cancellation and registration failure preservation", () => {
+  test("setupMasque early cancellation leaves the saved and cached stable configs untouched", async () => {
+    process.env.LARPCODE_USQUE_BIN = process.execPath
+    const dir = warpStateDir("cancel-stable")
+    fs.mkdirSync(dir, { recursive: true })
+    const savedPath = path.join(dir, helpers.CONFIG_FILE)
+    const cachedPath = path.join(dir, helpers.CACHED_CONFIG_FILE)
+    fs.writeFileSync(savedPath, "saved-config")
+    fs.writeFileSync(cachedPath, "cached-config")
+
+    const result = await setupMasque({
+      owner: "cancel-stable",
+      skipDependencies: true,
+      cancelled: () => true,
+    })
+    expect(result).toEqual({ ok: false, step: "cancelled", error: "WARP setup was cancelled" })
+    expect(fs.readFileSync(savedPath, "utf8")).toBe("saved-config")
+    expect(fs.readFileSync(cachedPath, "utf8")).toBe("cached-config")
+    expect(fs.existsSync(path.join(dir, "usque.pid"))).toBe(false)
+  })
+
+  test("setupMasque cancels during registration, removes the fresh temp config, and never spawns usque", async () => {
+    const dir = warpStateDir("cancel-register")
+    fs.mkdirSync(dir, { recursive: true })
+    const usque = path.join(dir, "usque.exe")
+    fs.writeFileSync(usque, "not an executable")
+    process.env.LARPCODE_USQUE_BIN = usque
+    const freshTemp = path.join(dir, "usque-config.fresh.json")
+    fs.writeFileSync(freshTemp, "stale-temp")
+    const logs: string[] = []
+    let calls = 0
+
+    const result = await setupMasque({
+      owner: "cancel-register",
+      skipDependencies: true,
+      cancelled: () => ++calls >= 2,
+      log: (line) => logs.push(line),
+    })
+    expect(calls).toBeGreaterThanOrEqual(2)
+    expect(result).toEqual({ ok: false, step: "cancelled", error: "WARP setup was cancelled" })
+    expect(fs.existsSync(freshTemp)).toBe(false)
+    expect(logs.some((line) => line.includes("usque register"))).toBe(false)
+    expect(fs.existsSync(path.join(dir, "usque.pid"))).toBe(false)
+    expect(fs.existsSync(path.join(dir, helpers.CONFIG_FILE))).toBe(false)
+  }, 15_000)
+
+  test("rotateMasque early cancellation keeps the live pid record and saved config", async () => {
+    const owner = "rotate-cancel"
+    const dir = warpStateDir(owner)
+    fs.mkdirSync(dir, { recursive: true })
+    const usque = path.join(dir, "usque.exe")
+    fs.writeFileSync(usque, "not an executable")
+    process.env.LARPCODE_USQUE_BIN = usque
+    const savedPath = path.join(dir, helpers.CONFIG_FILE)
+    fs.writeFileSync(savedPath, "saved-config")
+    const child = spawnSleeper()
+    await waitForSpawn(child)
+    const pidFile = path.join(dir, "usque.pid")
+    try {
+      writePidRecord(pidFile, {
+        childPid: child.pid!,
+        configPath: savedPath,
+        command: "usque",
+        kind: "masque",
+      })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        cancelled: () => true,
+      })
+      expect(outcome).toMatchObject({
+        status: "failed",
+        step: "cancelled",
+        error: "WARP rotation was cancelled",
+        ip_before: "203.0.113.5",
+        keptPrevious: true,
+      })
+      expect(outcome.steps).toEqual(["ip_before=203.0.113.5"])
+      expect(readPidRecord(pidFile)).toMatchObject({ childPid: child.pid })
+      expect(() => process.kill(child.pid!, 0)).not.toThrow()
+      expect(fs.readFileSync(savedPath, "utf8")).toBe("saved-config")
+    } finally {
+      try {
+        child.kill()
+      } catch {
+        /* already exited */
+      }
+    }
+  }, 15_000)
+
+  test("rotateMasque keeps the live tunnel, pid record, and stable configs when fresh registration fails", async () => {
+    const owner = "rotate-register-fail"
+    const dir = warpStateDir(owner)
+    fs.mkdirSync(dir, { recursive: true })
+    const usque = path.join(dir, "usque.exe")
+    fs.writeFileSync(usque, "not an executable")
+    process.env.LARPCODE_USQUE_BIN = usque
+    const savedPath = path.join(dir, helpers.CONFIG_FILE)
+    const cachedPath = path.join(dir, helpers.CACHED_CONFIG_FILE)
+    fs.writeFileSync(savedPath, "saved-config")
+    fs.writeFileSync(cachedPath, "cached-config")
+    const freshTemp = path.join(dir, "usque-config.fresh.json")
+    fs.writeFileSync(freshTemp, "stale-temp")
+    const child = spawnSleeper()
+    await waitForSpawn(child)
+    const pidFile = path.join(dir, "usque.pid")
+    const logs: string[] = []
+    try {
+      writePidRecord(pidFile, {
+        childPid: child.pid!,
+        configPath: savedPath,
+        command: "usque",
+        kind: "masque",
+      })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        log: (line) => logs.push(line),
+      })
+      expect(outcome.status).toBe("failed")
+      if (outcome.status !== "failed") throw new Error("expected failed outcome")
+      expect(outcome.step).toBe("register")
+      expect(outcome.ip_before).toBe("203.0.113.5")
+      expect(outcome.keptPrevious).toBe(true)
+      expect(outcome.error).toContain("usque register failed (")
+      expect(outcome.steps).toContain("register fresh usque identity")
+      expect(outcome.steps.some((line) => line.includes("register failed step=register"))).toBe(true)
+      expect(outcome.steps).not.toContain("stop current tunnel")
+      expect(logs.some((line) => line.includes("stop current tunnel"))).toBe(false)
+      expect(readPidRecord(pidFile)).toMatchObject({ childPid: child.pid })
+      expect(() => process.kill(child.pid!, 0)).not.toThrow()
+      expect(fs.existsSync(freshTemp)).toBe(false)
+      expect(fs.readFileSync(savedPath, "utf8")).toBe("saved-config")
+      expect(fs.readFileSync(cachedPath, "utf8")).toBe("cached-config")
+    } finally {
+      try {
+        child.kill()
+      } catch {
+        /* already exited */
+      }
+    }
+  }, 15_000)
 })

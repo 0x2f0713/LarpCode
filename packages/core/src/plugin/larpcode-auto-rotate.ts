@@ -11,6 +11,7 @@ import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity
 import {
   getEgressSnapshot,
   larpcodeDataDir,
+  writeDiag,
   type EgressMode,
   type EgressSnapshot,
 } from "@opencode/util/larpcode-egress-state"
@@ -18,6 +19,9 @@ import { Cause, Effect, Exit } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { burnCurrentEgressIp, burnEgressIp, rotateEgress, type RotationOutcome } from "../larpcode-egress-service.js"
+import { resetUsageAndRotate } from "../larpcode-usage-reset.js"
+import { Database } from "../database/database.js"
+import { SessionExecution } from "../session/execution.js"
 
 // LarpCode auto-rotate on opencode.ai free-pool refusal.
 //
@@ -88,6 +92,15 @@ export const MAX_ROTATION_STREAK = 10
 export const STREAK_PAUSE_MS = 180_000
 export const STREAK_RESET_MS = 180_000
 export const RESUME_DELAY_MS = 250
+export const AUTO_SESSION_COOLDOWN_MS = 30_000
+export const AUTO_WAVE_COOLDOWN_MS = 5_000
+export const AUTO_WINDOW_MS = 10 * 60_000
+export const AUTO_MAX_WAVES_PER_WINDOW = 5
+export const AUTO_SETTLE_WAIT_MS = 5_000
+export const AUTO_SETTLE_POLL_MS = 100
+export const AUTO_PARTICIPANT_CAP = 32
+export const AUTO_PARENT_MAX_DEPTH = 16
+export const AUTO_PROMPT_TEXT = "continue"
 
 export type ProbeState = "ok" | "limit" | "retry" | "unknown" | "failed" | "stopped"
 
@@ -132,6 +145,14 @@ export type AutoRotateTiming = {
   readonly shortResetMarginMs: number
   readonly pendingMaxAgeMs: number
   readonly waiterWaitMs: number
+  readonly autoSessionCooldownMs: number
+  readonly autoWaveCooldownMs: number
+  readonly autoWindowMs: number
+  readonly autoMaxWavesPerWindow: number
+  readonly autoSettleWaitMs: number
+  readonly autoSettlePollMs: number
+  readonly autoParticipantCap: number
+  readonly autoParentMaxDepth: number
 }
 
 const DEFAULT_TIMING: AutoRotateTiming = {
@@ -161,6 +182,14 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   shortResetMarginMs: SHORT_RESET_MARGIN_MS,
   pendingMaxAgeMs: PENDING_MAX_AGE_MS,
   waiterWaitMs: LIMIT_RETRY_MS,
+  autoSessionCooldownMs: AUTO_SESSION_COOLDOWN_MS,
+  autoWaveCooldownMs: AUTO_WAVE_COOLDOWN_MS,
+  autoWindowMs: AUTO_WINDOW_MS,
+  autoMaxWavesPerWindow: AUTO_MAX_WAVES_PER_WINDOW,
+  autoSettleWaitMs: AUTO_SETTLE_WAIT_MS,
+  autoSettlePollMs: AUTO_SETTLE_POLL_MS,
+  autoParticipantCap: AUTO_PARTICIPANT_CAP,
+  autoParentMaxDepth: AUTO_PARENT_MAX_DEPTH,
 }
 
 let timing: AutoRotateTiming = { ...DEFAULT_TIMING }
@@ -240,6 +269,40 @@ let probeStore: ProbeStore | undefined
 const sleepers = new Set<() => void>()
 let rotateOverride: (() => Promise<RotationOutcome>) | undefined
 let controllerFailure: string | undefined
+
+type AutoResetServices = {
+  readonly db: Database.Interface["db"]
+  readonly execution: SessionExecution.Interface
+}
+
+// Kept separate from the legacy waiter/controller state so
+// resetAutoRotateState() (called by the reset helper during a wave) never
+// clears the wave's own guards or generation.
+const autoState = {
+  generation: 0,
+  running: false,
+  pending: new Map<string, string>(),
+  sessionCooldown: new Map<string, number>(),
+  waveCooldownUntil: 0,
+  waveWindow: [] as number[],
+}
+
+function clearAutoResetState(): void {
+  autoState.generation += 1
+  autoState.running = false
+  autoState.pending.clear()
+  autoState.sessionCooldown.clear()
+  autoState.waveCooldownUntil = 0
+  autoState.waveWindow.length = 0
+}
+
+function plainSleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms)
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+  })
+}
 
 function cancellableSleep(ms: number): Promise<boolean> {
   if (ms <= 0) return Promise.resolve(false)
@@ -1455,6 +1518,249 @@ async function readBody(response: Response): Promise<string> {
 
 const QUOTA_BODY = /FreeUsageLimitError/
 
+type AutoResetTrigger = {
+  readonly sessionID: string
+  readonly url: string
+}
+
+function autoResetRotationMode(url: string): RotationMode | undefined {
+  const settings = LarpcodeSettings.resolved()
+  if (!settings.autoRotate) return undefined
+  const snapshot = getEgressSnapshot()
+  const mode = rotationMode(settings, snapshot)
+  if (!mode) return undefined
+  const decision = decideRoute(snapshot.mode, url, snapshot)
+  if (decision.route !== mode || decision.reason === "not-ready") return undefined
+  return mode
+}
+
+function pruneAutoResetState(now: number): void {
+  for (const [id, until] of autoState.sessionCooldown) {
+    if (until <= now) autoState.sessionCooldown.delete(id)
+  }
+  const cutoff = now - Math.max(0, timing.autoWindowMs)
+  while (autoState.waveWindow.length > 0 && autoState.waveWindow[0]! <= cutoff) autoState.waveWindow.shift()
+}
+
+function autoResetWindowExhausted(now: number): boolean {
+  pruneAutoResetState(now)
+  return autoState.waveWindow.length >= Math.max(1, timing.autoMaxWavesPerWindow)
+}
+
+/**
+ * Entry point from the http.response hook. Admission is deliberately cheap:
+ * a session in cooldown or a spent rolling window is ignored; anything else is
+ * queued and picked up by the single in-flight wave loop.
+ */
+function scheduleAutoReset(
+  ctx: ProbeContext,
+  services: AutoResetServices,
+  sessionID: string,
+  url: string,
+): void {
+  const now = Date.now()
+  pruneAutoResetState(now)
+  if (autoState.sessionCooldown.has(sessionID)) return
+  if (autoState.waveWindow.length >= Math.max(1, timing.autoMaxWavesPerWindow)) return
+  autoState.pending.set(sessionID, url)
+  if (autoState.running) return
+  autoState.running = true
+  const gen = autoState.generation
+  void runAutoResetLoop(ctx, services, gen).catch((error: unknown) => {
+    console.warn(`[larpcode-auto-rotate] auto reset wave failed: ${String(error)}`)
+  })
+}
+
+function autoResetReset(services: AutoResetServices, rotate: boolean) {
+  return resetUsageAndRotate({
+    db: services.db,
+    afterCounters: resetAutoRotateState,
+    burnCurrent: rotate,
+    rotate,
+    manual: false,
+  })
+}
+
+async function runAutoResetLoop(ctx: ProbeContext, services: AutoResetServices, gen: number): Promise<void> {
+  try {
+    while (gen === autoState.generation) {
+      if (autoState.pending.size === 0) return
+      // One wave at a time: triggers that land during a pass are drained by a
+      // follow-up pass once the wave cooldown elapses, never concurrently.
+      const wait = autoState.waveCooldownUntil - Date.now()
+      if (wait > 0) {
+        await plainSleep(wait)
+        if (gen !== autoState.generation) return
+      }
+      const at = Date.now()
+      if (autoResetWindowExhausted(at)) {
+        autoState.pending.clear()
+        return
+      }
+      const batch: AutoResetTrigger[] = []
+      for (const [sessionID, url] of [...autoState.pending.entries()]) {
+        autoState.pending.delete(sessionID)
+        if (autoState.sessionCooldown.has(sessionID)) continue
+        batch.push({ sessionID, url })
+      }
+      if (batch.length === 0) continue
+      autoState.waveCooldownUntil = at + Math.max(0, timing.autoWaveCooldownMs)
+      autoState.waveWindow.push(at)
+      await runAutoResetPass(ctx, services, gen, batch)
+    }
+  } finally {
+    // clearAutoResetState()/gen change resets `running` itself; only the
+    // owning generation may touch it here.
+    if (gen === autoState.generation) autoState.running = false
+  }
+}
+
+async function runAutoResetPass(
+  ctx: ProbeContext,
+  services: AutoResetServices,
+  gen: number,
+  triggers: ReadonlyArray<AutoResetTrigger>,
+): Promise<void> {
+  if (gen !== autoState.generation) return
+  const url = triggers[0]?.url ?? ""
+  const mode = autoResetRotationMode(url)
+  const rotate = mode !== undefined
+  let egress: RotationOutcome | undefined
+  try {
+    const result = await Effect.runPromise(autoResetReset(services, rotate))
+    egress = result.egress
+  } catch (error) {
+    // A failed local reset or rotation must not strand the sessions that hit
+    // the limit: log it and still send "continue" so they can retry.
+    console.warn(`[larpcode-auto-rotate] auto reset failed: ${String(error)}`)
+  }
+  if (gen !== autoState.generation) return
+
+  const triggerIDs = triggers.map((trigger) => trigger.sessionID)
+  const active = await waitForAutoResetSettle(services, gen, triggerIDs)
+  if (gen !== autoState.generation) return
+  const participants = await collectAutoResetParticipants(ctx, gen, triggers, active, Date.now())
+  if (gen !== autoState.generation) return
+  writeDiag(
+    `[auto-reset] triggers=${triggerIDs.join(",")} rotate=${rotate ? mode : "none"} egress=${egress?.status ?? "skipped"} participants=${participants.join(",") || "none"}`,
+  )
+
+  for (const sessionID of participants) {
+    if (gen !== autoState.generation) return
+    const now = Date.now()
+    const until = autoState.sessionCooldown.get(sessionID)
+    if (until !== undefined && until > now) continue
+    // Mark at prompt time (not admission) so coalesced waves cannot prompt
+    // the same chat twice inside the cooldown.
+    autoState.sessionCooldown.set(sessionID, now + Math.max(0, timing.autoSessionCooldownMs))
+    try {
+      await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
+    } catch (error) {
+      // One chat refusing the prompt must not stop the rest of the wave.
+      console.warn(`[larpcode-auto-rotate] auto reset prompt failed for ${sessionID}: ${String(error)}`)
+    }
+  }
+}
+
+async function readActiveSessions(services: AutoResetServices): Promise<ReadonlySet<string>> {
+  try {
+    const active = await Effect.runPromise(services.execution.active)
+    return new Set(Array.from(active, (id) => String(id)))
+  } catch {
+    return new Set()
+  }
+}
+
+async function waitForAutoResetSettle(
+  services: AutoResetServices,
+  gen: number,
+  triggerIDs: ReadonlyArray<string>,
+): Promise<ReadonlySet<string>> {
+  const waitMs = Math.max(0, timing.autoSettleWaitMs)
+  const pollMs = Math.max(1, timing.autoSettlePollMs)
+  const deadline = Date.now() + waitMs
+  const waiting = new Set(triggerIDs)
+  let active = await readActiveSessions(services)
+  while (gen === autoState.generation) {
+    let busy = false
+    for (const id of waiting) {
+      if (active.has(id)) {
+        busy = true
+        break
+      }
+    }
+    if (!busy) return active
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return active
+    await plainSleep(Math.min(pollMs, remaining))
+    if (gen !== autoState.generation) return active
+    active = await readActiveSessions(services)
+  }
+  return active
+}
+
+/** Walk parentID up to the root; skip probes, missing sessions and cycles. */
+async function resolveAutoResetRoot(ctx: ProbeContext, sessionID: string): Promise<string | undefined> {
+  if (isProbeSessionID(sessionID)) return undefined
+  const maxDepth = Math.max(0, timing.autoParentMaxDepth)
+  let current = sessionID
+  for (let depth = 0; ; depth += 1) {
+    const result = await runSessionEffect(() => ctx.session.get({ sessionID: Session.ID.make(current) }))
+    if (!result.ok) return undefined
+    const info = result.value as { readonly parentID?: unknown } | undefined
+    const parentID = info?.parentID
+    if (parentID === undefined || parentID === null) return current
+    if (depth >= maxDepth) return undefined
+    const parent = String(parentID)
+    if (parent === current || isProbeSessionID(parent)) return undefined
+    current = parent
+  }
+}
+
+async function collectAutoResetParticipants(
+  ctx: ProbeContext,
+  gen: number,
+  triggers: ReadonlyArray<AutoResetTrigger>,
+  active: ReadonlySet<string>,
+  now: number,
+): Promise<string[]> {
+  const cap = Math.max(1, timing.autoParticipantCap)
+  const participants: string[] = []
+  const seen = new Set<string>()
+  const coolingDown = (id: string): boolean => {
+    const until = autoState.sessionCooldown.get(id)
+    return until !== undefined && until > now
+  }
+  const add = (id: string): void => {
+    if (participants.length >= cap || seen.has(id) || coolingDown(id)) return
+    seen.add(id)
+    participants.push(id)
+  }
+
+  // The chats that actually hit the limit are prompted as they are (a child
+  // subagent session gets its own "continue"; only the active sweep roots).
+  for (const trigger of triggers) {
+    if (participants.length >= cap) break
+    const sessionID = trigger.sessionID
+    if (isProbeSessionID(sessionID) || seen.has(sessionID) || coolingDown(sessionID)) continue
+    const existing = await runSessionEffect(() => ctx.session.get({ sessionID: Session.ID.make(sessionID) }))
+    if (gen !== autoState.generation) return participants
+    if (!existing.ok) continue
+    add(sessionID)
+  }
+
+  // Every other executing chat is represented by its root session so a
+  // subagent is never prompted in place of the chat the user sees.
+  for (const id of active) {
+    if (participants.length >= cap) break
+    const root = await resolveAutoResetRoot(ctx, id)
+    if (gen !== autoState.generation) return participants
+    if (root === undefined) continue
+    add(root)
+  }
+  return participants
+}
+
 export type AutoRotateTestOverrides = {
   readonly timing?: Partial<AutoRotateTiming>
   readonly rotate?: () => Promise<RotationOutcome>
@@ -1503,6 +1809,7 @@ export function resetAutoRotateState(): void {
 /** Test seam: clear module state and pending waits without touching processes. */
 export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}): void {
   clearAutoRotateState()
+  clearAutoResetState()
   timing = { ...DEFAULT_TIMING, ...overrides.timing }
   rotateOverride = overrides.rotate
   controllerFailure = overrides.failController
@@ -1511,6 +1818,10 @@ export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}
 export const Plugin = define({
   id: "larpcode.auto-rotate",
   effect: Effect.fn("LarpcodeAutoRotatePlugin")(function* (ctx) {
+    const database = yield* Database.Service
+    const execution = yield* SessionExecution.Service
+    const autoServices: AutoResetServices = { db: database.db, execution }
+
     const hook = (event: SessionHooks["http.response"]) =>
       Effect.gen(function* () {
         const sessionID = String(event.sessionID)
@@ -1523,6 +1834,14 @@ export const Plugin = define({
         if (!QUOTA_BODY.test(body)) return
 
         const settings = LarpcodeSettings.resolved()
+        if (settings.autoReset) {
+          // Default path: reset usage counters (+ rotate egress when the live
+          // gate allows it), then send "continue" to the triggering chat and
+          // active roots. The hook returns immediately so the failed request
+          // can settle before the wave prompts those sessions.
+          scheduleAutoReset(ctx, autoServices, sessionID, event.request.url)
+          return
+        }
         if (!settings.autoRotate) return
         const snapshot = getEgressSnapshot()
         const mode = rotationMode(settings, snapshot, { allowRotating: state.roundActive })
@@ -1554,6 +1873,13 @@ export const Plugin = define({
       Effect.gen(function* () {
         const sessionID = String(event.sessionID)
         if (isProbeSessionID(sessionID)) return
+        if (LarpcodeSettings.resolved().autoReset) {
+          // Auto reset drives recovery by prompting "continue" after the wave
+          // settles; the retry hook only drops any legacy waiter and never
+          // touches the provider retry decision.
+          abandonWaiter(sessionID)
+          return
+        }
         if (event.error.type !== "provider.free-limit") {
           abandonWaiter(sessionID)
           return

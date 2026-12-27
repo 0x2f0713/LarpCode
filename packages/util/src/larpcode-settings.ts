@@ -10,7 +10,7 @@ const FILE = path.join(roots("opencode").data, "larpcode-settings.json")
 
 export type Egress = "direct" | "warp" | "tor"
 export type WarpProtocol = "wireguard" | "masque"
-export type Key = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
+export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol"
 export type Source = "env" | "file" | "default"
 
 export const DEFAULT_AUTO_JB_CATALOG_URL =
@@ -18,6 +18,7 @@ export const DEFAULT_AUTO_JB_CATALOG_URL =
 
 export type Stored = {
   autoRotate?: boolean
+  autoReset?: boolean
   autoRotateMaxPerHour?: number
   forceTor?: boolean
   egress?: Egress
@@ -30,6 +31,7 @@ export type Stored = {
 
 export type Resolved = {
   autoRotate: boolean
+  autoReset: boolean
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: Egress
@@ -44,6 +46,7 @@ export type Patch = Partial<Resolved>
 
 export const Defaults: Resolved = {
   autoRotate: true,
+  autoReset: true,
   autoRotateMaxPerHour: 30,
   forceTor: false,
   egress: "direct",
@@ -161,6 +164,7 @@ export function resolved(): Resolved {
         : Defaults.autoJbCatalogUrl
   return {
     autoRotate: envBool("LARPCODE_AUTO_ROTATE") ?? storedBool(state.autoRotate) ?? Defaults.autoRotate,
+    autoReset: envBool("LARPCODE_AUTO_RESET") ?? storedBool(state.autoReset) ?? Defaults.autoReset,
     autoRotateMaxPerHour:
       envNumber("LARPCODE_AUTO_ROTATE_MAX_PER_HOUR") ??
       storedNumber(state.autoRotateMaxPerHour) ??
@@ -201,6 +205,7 @@ export function sources(): Record<Key, Source> {
         : "default"
   return {
     autoRotate: source("LARPCODE_AUTO_ROTATE", state.autoRotate),
+    autoReset: source("LARPCODE_AUTO_RESET", state.autoReset),
     forceTor: egressSource,
     egress: egressSource,
     warpProtocol: warpProtocolSource,
@@ -213,6 +218,7 @@ export function set(patch: Patch): Resolved {
   // file on the next write.
   const next: Stored = {
     autoRotate: storedBool(current.autoRotate),
+    autoReset: storedBool(current.autoReset),
     autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
     forceTor: storedBool(current.forceTor),
     egress: storedEgress(current.egress),
@@ -223,6 +229,7 @@ export function set(patch: Patch): Resolved {
     autoJbCatalogTtlHours: storedNumber(current.autoJbCatalogTtlHours),
   }
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
+  if (patch.autoReset !== undefined) next.autoReset = Boolean(patch.autoReset)
   if (patch.resumeAfterRotation !== undefined) next.resumeAfterRotation = Boolean(patch.resumeAfterRotation)
   if (patch.egressIdentity !== undefined) next.egressIdentity = Boolean(patch.egressIdentity)
   if (patch.autoJbCatalogUrl !== undefined) {

@@ -269,6 +269,9 @@ export const LARPCODE_COPY = {
     "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
   "settings.network.rotation.cap": "Up to {{max}} rotations per hour, shared across LarpCode.",
   "settings.network.rotation.title": "Automatic rotation",
+  "settings.network.rotation.autoReset": "Auto-reset on opencode.ai limits",
+  "settings.network.rotation.autoReset.description":
+    "When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send \"continue\" to the triggering and active root sessions. When off, legacy rotation and resume-after-rotation apply.",
   "settings.network.rotation.auto": "Rotate on opencode.ai limits",
   "settings.network.rotation.auto.description":
     "When opencode.ai refuses a request because you reached its limit, rotate to a new IP so you can keep coding. Kilo Free requests are never rotated.",

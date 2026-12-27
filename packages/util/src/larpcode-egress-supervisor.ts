@@ -5,7 +5,7 @@
 // Children never inherit ambient proxy environment variables.
 
 import { spawn, type ChildProcess } from "node:child_process"
-import { closeSync, existsSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
+import { closeSync, existsSync, openSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs"
 import { withoutProxyEnv } from "./larpcode-egress-env.js"
 import { commandLineForPid, isPidAlive, killPid, sleep } from "./larpcode-egress-state.js"
 
@@ -85,7 +85,20 @@ export function readPidRecord(pidFile: string): PidRecord | undefined {
 }
 
 export function writePidRecord(pidFile: string, record: PidRecord): void {
-  writeFileSync(pidFile, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 })
+  // Atomic replace: pollers (waitForWarpHandshake/waitForListener/stop) must
+  // never observe a half-written record and mistake a live tunnel for absent.
+  const temp = `${pidFile}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(temp, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 })
+    renameSync(temp, pidFile)
+  } catch (error) {
+    try {
+      rmSync(temp, { force: true })
+    } catch {
+      /* ignore */
+    }
+    throw error
+  }
 }
 
 export function commandMatchesLarpcode(record: PidRecord, marker: string): boolean {
@@ -136,12 +149,30 @@ export function cleanupStalePid(pidFile: string, marker = "opencode"): { killed:
 
 export async function stopSupervisedPid(pidFile: string, timeoutMs = 4_000): Promise<{ stopped: boolean }> {
   const record = readPidRecord(pidFile)
-  if (!record) return { stopped: true }
+  if (!record) {
+    // No valid record: never kill an unrelated process. Remove an unreadable
+    // leftover file so it cannot poison a later lookup.
+    try {
+      if (existsSync(pidFile)) unlinkSync(pidFile)
+    } catch {
+      /* ignore */
+    }
+    return { stopped: true }
+  }
+  const sameRecord = (): boolean => {
+    const current = readPidRecord(pidFile)
+    if (!current) return false
+    return (
+      current.childPid === record.childPid &&
+      current.configPath === record.configPath &&
+      current.supervisorPid === record.supervisorPid
+    )
+  }
   if (record.supervisorPid && isPidAlive(record.supervisorPid)) killPid(record.supervisorPid, "SIGTERM")
-  else if (isPidAlive(record.childPid)) killPid(record.childPid, "SIGTERM")
+  else if (record.childPid > 0 && isPidAlive(record.childPid)) killPid(record.childPid, "SIGTERM")
   const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline && isPidAlive(record.childPid)) await sleep(100)
-  if (isPidAlive(record.childPid)) {
+  while (record.childPid > 0 && Date.now() < deadline && isPidAlive(record.childPid)) await sleep(100)
+  if (record.childPid > 0 && isPidAlive(record.childPid)) {
     killPid(record.childPid, "SIGKILL")
     await sleep(100)
   }
@@ -149,11 +180,13 @@ export async function stopSupervisedPid(pidFile: string, timeoutMs = 4_000): Pro
     killPid(record.supervisorPid, "SIGKILL")
   }
   try {
-    if (existsSync(pidFile)) unlinkSync(pidFile)
+    // A newer tunnel may have replaced the pid record while this stop was
+    // waiting on the old child; never unlink the replacement's record.
+    if (existsSync(pidFile) && (sameRecord() || !readPidRecord(pidFile))) unlinkSync(pidFile)
   } catch {
     /* ignore */
   }
-  return { stopped: !isPidAlive(record.childPid) }
+  return { stopped: record.childPid <= 0 || !isPidAlive(record.childPid) }
 }
 
 export function tailLogLines(file: string, count = 5): string[] {

@@ -6,6 +6,7 @@ import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs"
 import { randomBytes as nodeRandomBytes } from "node:crypto"
 import * as path from "node:path"
 import { rotateEgress, clearBurnedEgressIps } from "@opencode/core/larpcode-egress"
+import { resetUsageAndRotate } from "@opencode/core/larpcode-usage-reset"
 import { resetAutoRotateState } from "@opencode/core/plugin/larpcode-auto-rotate"
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
 import { diagLogPath, larpcodeGlobalDataDir } from "@opencode/util/larpcode-egress-state"
@@ -327,35 +328,22 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const service = serviceResult.success
 
         if (!deep) {
-          yield* service.db.run(
-            sql`UPDATE session_v2
-                   SET cost = 0,
-                       tokens_input = 0,
-                       tokens_output = 0,
-                       tokens_reasoning = 0,
-                       tokens_cache_read = 0,
-                       tokens_cache_write = 0`,
-          )
-          yield* service.db.run(
-            sql`DELETE FROM event
-                   WHERE type IN (
-                     'session.step.ended@1', 'session.step.ended@2',
-                     'session.step.failed@1', 'session.step.failed@2',
-                     'session.usage.recorded@1'
-                   )`,
-          )
           // A usage reset also clears the in-memory auto-rotate cooldown,
           // probe and waiting-chat state. Waiting chats resume directly and
           // the persisted probe store is removed; sessions and drafts stay.
-          resetAutoRotateState()
-          clearBurnedEgressIps()
-          diagWrite("[reset] auto-rotate state and burned addresses cleared")
           // mode=rotate is the TUI usage reset: clear local counters/cooldowns
           // and rotate the selected egress (new Tor circuit / WARP registration)
           // without the destructive deep wipe. The bare shallow reset stays
           // counters-only for CLI and older callers.
-          const egress =
-            mode === "rotate" ? yield* Effect.promise(() => rotateEgress(undefined, { manual: true })) : undefined
+          const reset = yield* resetUsageAndRotate({
+            db: service.db,
+            afterCounters: resetAutoRotateState,
+            burnCurrent: false,
+            rotate: mode === "rotate",
+            manual: true,
+          })
+          const egress = reset.egress
+          diagWrite("[reset] usage counters and auto-rotate state cleared")
           if (egress) diagWrite(`[reset] rotate egress=${egress.mode}/${egress.status}`)
           return HttpServerResponse.jsonUnsafe({
             ok: true,

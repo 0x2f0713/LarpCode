@@ -100,6 +100,7 @@ type WarpProtocol = "masque" | "wireguard"
 
 type RotationSettings = {
   autoRotate: boolean
+  autoReset: boolean
   autoRotateMaxPerHour: number
   resumeAfterRotation: boolean
   egressIdentity: boolean
@@ -133,6 +134,7 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
       : (fallback?.warpProtocol ?? "masque")
   return {
     autoRotate: typeof value?.autoRotate === "boolean" ? value.autoRotate : (fallback?.autoRotate ?? true),
+    autoReset: typeof value?.autoReset === "boolean" ? value.autoReset : (fallback?.autoReset ?? true),
     autoRotateMaxPerHour:
       typeof value?.autoRotateMaxPerHour === "number" ? value.autoRotateMaxPerHour : (fallback?.autoRotateMaxPerHour ?? 30),
     resumeAfterRotation:
@@ -1134,6 +1136,18 @@ export function SettingsNetwork() {
                         </p>
                       </Show>
                       <SettingsList>
+                        <SettingsRow
+                          title={t("settings.network.rotation.autoReset")}
+                          description={t("settings.network.rotation.autoReset.description")}
+                        >
+                          <Switch
+                            data-action="settings-network-auto-reset"
+                            aria-label={t("settings.network.rotation.autoReset")}
+                            checked={rotation().autoReset}
+                            disabled={page.rotationBusy}
+                            onChange={(checked) => void updateRotation({ autoReset: checked })}
+                          />
+                        </SettingsRow>
                         <SettingsRow
                           title={t("settings.network.rotation.auto")}
                           description={t("settings.network.rotation.auto.description")}

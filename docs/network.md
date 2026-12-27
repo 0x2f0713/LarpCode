@@ -167,25 +167,48 @@ service uses owner `desktop`; other servers use `cli-<pid>` unless
   config path; used for safe stale-PID cleanup (only kills a process whose
   command line matches `wireproxy`/`tor` and this config path).
 - `wireproxy.log` - capped child stdout/stderr.
-- `usque-config.json`, `usque-config.last-good.json` - app-scoped MASQUE
-  identity and last verified fallback config (JSON, mode `0600`).
+- `usque-config.json` — active app-scoped MASQUE identity (JSON, mode `0600`).
+  The live `usque l4-http-proxy` always launches from this stable path, so child
+  cleanup never deletes the config a running tunnel depends on.
+- `usque-config.last-good.json` — last verified fallback config and trial slot.
+  Writes are atomic (temp + rename); setup tries saved, then cached, then a
+  fresh registration. A fresh trial is staged in this slot only after the
+  previous cached text is held for rollback.
+- `usque-config.<tag>.json` — temporary registration output (`fresh`, `backup`)
+  only; removed immediately after staging or promotion.
 - `usque.pid`, `usque.log` - supervisor/child PID record and capped log for
   the MASQUE proxy.
 
-MASQUE rotation registers a fresh `usque` identity into temporary files before
-stopping the live proxy, starts and verifies the new proxy, rejects the same or
-a burned IPv6 `/64`, retries within bounded limits, and restores the previous
-working config on failure. Free-limit tracking is per canonical IPv6 `/64`;
-burned identities are skipped until the daily reset (next UTC midnight + 65
-minutes). Switching protocols never falls back silently: choosing WireGuard or
-MASQUE explicitly restarts WARP with that protocol.
+MASQUE rotation registers a fresh `usque` identity before stopping the live
+proxy: a registration failure or cancellation leaves the live tunnel, its PID
+record, and both stable configs untouched and never logs `stop current tunnel`.
+The trial config is staged in the cached slot with the previous cached text
+kept for rollback; if startup, trace proof, or the same-IPv6-`/64`/burned check
+fails (or cancellation arrives), the trial child is stopped, the cached slot is
+rolled back (restored or removed if it did not exist), saved config is restored
+if touched, and verification retries within bounded limits. On success the old
+tunnel is stopped and the verified config is promoted to both stable files.
+Free-limit tracking is per canonical IPv6 `/64`; burned identities are skipped
+until the daily reset (next UTC midnight + 65 minutes). Switching protocols
+never falls back silently: choosing WireGuard or MASQUE explicitly restarts
+WARP with that protocol.
 
-Rotation stops the current tunnel, deletes the `wgcf` identity and profile,
-registers a fresh identity, regenerates the profile/config with new random
-ports and credentials, proves the new tunnel with the WireGuard handshake log
-and the `warp=on` trace, and reports `rotated`, `same_ip`, `unverified`, or
-`failed` with `ip_before`/`ip_after`. If the new exit IP equals the old one,
-the result is honestly reported as `same_ip`, not success.
+Rotation in both WARP protocols refuses with step `not-running` when WARP is
+not currently live ("WARP is not running. Start WARP before rotating its
+identity.") before touching the cap, history, or identity. Cancellation returns
+a `cancelled` result/outcome, and `stop Egress` preempts an already queued or
+in-flight setup/rotation instead of waiting behind it.
+
+For WireGuard, rotation registers a fresh `wgcf` identity and profile first so
+a registration 429/outage keeps the live tunnel; it then stops the current
+tunnel, swaps in the new identity with new random ports and credentials, and
+proves the new tunnel with the WireGuard handshake log and the `warp=on` trace.
+A failed endpoint config test moves on to the next candidate endpoint instead
+of aborting the whole setup, and temporary fresh identities are removed on
+failure or cancellation. Rotations report `rotated`, `same_ip`, `unverified`,
+or `failed` with `ip_before`/`ip_after`. If the new exit IP equals the old one,
+the result is honestly reported as `same_ip`, not success, and the previous
+profile is restored/kept rather than claiming rotation.
 
 ### Tor (`<data>/egress/<owner>/tor/`)
 
@@ -208,19 +231,48 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   rotations per rolling hour**, shared across manual and automatic rotations.
   The cap can be lowered or raised with `autoRotateMaxPerHour` in
   `larpcode-settings.json` or `LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`.
-- Auto-rotate is on by default (`autoRotate: true`; disable with
-  `LARPCODE_AUTO_ROTATE=0` or in settings). When `opencode.ai` returns 429 or
-  403 with a known quota body (`FreeUsageLimit`, `BudgetLimit`,
-  `GoUsageLimit`, `usage limit`, `limit reached`) and the selected mode is WARP
-  or Tor, LarpCode burns the current exit IP, rotates in the background, and
-  records the outcome. Hitting the hourly cap lets the refusal pass through and
-  records a rate-limited rotation entry.
+- **Auto reset** (`autoReset: true` by default; disable with
+  `LARPCODE_AUTO_RESET=0`, the settings API/UI boolean, or
+  `larpcode-settings.json`) is the default recovery path for the
+  `opencode.ai` free pool. It triggers only on `opencode.ai` /
+  `*.opencode.ai` responses with HTTP 429 or 403 whose body matches
+  `FreeUsageLimitError`; probe sessions and other quota errors such as
+  `BudgetLimit` are ignored. One wave:
+  1. zeroes the local usage counters on `session_v2` and deletes the usage
+     event rows those counters rebuild from (`session.step.ended@1|2`,
+     `session.step.failed@1|2`, `session.usage.recorded@1`), clears the
+     in-memory auto-rotate cooldown/probe state, and clears the burned-IP list;
+  2. rotates egress only when `autoRotate` is enabled, a WARP or Tor tunnel is
+     live and proven, and the routing gate says the triggering URL uses that
+     mode. If Direct is selected, the snapshot and mode disagree, the tunnel is
+     not ready, or rotation fails, the wave still completes the counters-only
+     reset and continues to step 3;
+  3. prompts `"continue"` into the triggering session and each active root
+     session (walking `parentID` to the root, never prompting probe sessions)
+     after waiting up to 5 seconds for the triggering sessions to settle.
+  Wave guards: one in-flight wave at a time, per-session cooldown 30 seconds
+  (marked at prompt time), wave cooldown 5 seconds, at most 5 waves per
+  10-minute rolling window, at most 32 participants per wave, and parent-walk
+  depth capped at 16. Because the hook returns immediately, the failed request
+  can settle before `"continue"` is sent. While `autoReset` is active the
+  `retry` hook abandons legacy waiters and never mutates the provider retry
+  decision; `autoReset: false` restores the legacy probe/waiter flow below.
+- Auto-rotate (`autoRotate: true`; disable with `LARPCODE_AUTO_ROTATE=0` or in
+  settings) is the legacy path when auto reset is off, and remains the
+  rotation permission switch inside auto reset. On a legacy trigger — when
+  `opencode.ai` returns 429 or 403 with a known quota body (`FreeUsageLimit`,
+  `BudgetLimit`, `GoUsageLimit`, `usage limit`, `limit reached`) and the
+  selected mode is WARP or Tor — LarpCode burns the current exit IP, rotates in
+  the background, and records the outcome. Hitting the hourly cap lets the
+  refusal pass through and records a rate-limited rotation entry.
 - **Resume after rotation** (`resumeAfterRotation: true` by default;
-  `LARPCODE_RESUME_AFTER_ROTATION`) retries the refused model request once
-  after a successful rotation that produced a new IP. It never retries when the
-  rotation failed, returned `same_ip`, was rate limited, or when Direct is
-  selected. Disable it to keep the pre-rotation behavior where the refused
-  request shows its error and the next request uses the new exit.
+  `LARPCODE_RESUME_AFTER_ROTATION`) is the legacy retry: it retries the refused
+  model request once after a successful rotation that produced a new IP. It
+  never retries when the rotation failed, returned `same_ip`, was rate limited,
+  or when Direct is selected. Disable it to keep the pre-rotation behavior
+  where the refused request shows its error and the next request uses the new
+  exit. It is inactive while `autoReset` is on (the `"continue"` prompt drives
+  recovery instead).
 - **Rotate request identity** (`egressIdentity: false` by default;
   `LARPCODE_EGRESS_IDENTITY`) rewrites session headers and cache keys into
   shape-valid identifiers derived from the current exit-IP epoch, so a rotated
@@ -230,11 +282,16 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
 - Direct mode has no tunnel to rotate, but its rotation controls stay visible
   with a note explaining that. A rotation request in Direct fails with `mode`
   ("Direct mode has no tunnel to rotate.").
-- TUI **Reset usage limits** clears local usage counters and cooldowns, clears
-  burned addresses and auto-rotate state, and rotates the selected WARP or Tor
-  egress via `POST /_larpcode/reset-limits?mode=rotate`; sessions and drafts
-  are kept. A bare `POST /_larpcode/reset-limits` stays counters-only, and
-  Direct mode resets usage without showing a rotation warning.
+- TUI **Reset usage limits** and auto reset share the local usage reset helper
+  (`packages/core/src/larpcode-usage-reset.ts`): zero session usage counters,
+  delete usage event rows, and clear the auto-rotate in-memory state. The TUI
+  route clears burned addresses and rotates the selected WARP or Tor egress via
+  `POST /_larpcode/reset-limits?mode=rotate` (manual rotation, hourly cap
+  applies); sessions and drafts are kept. A bare
+  `POST /_larpcode/reset-limits` stays counters-only, and Direct mode resets
+  usage without showing a rotation warning. Auto reset additionally burns the
+  current exit only when it is about to rotate, and never fails the counters
+  reset when rotation fails.
 
 ### History, burned IPs, watchdog, and TLS fallback
 
@@ -247,12 +304,26 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   entries, plus per-IP request/token usage. Request log entries include host,
   route, reason, status, duration, provider/model IDs, and exit IP, never
   credentials or prompt content.
-- A 15-second watchdog re-proves a ready/active WARP or Tor tunnel. A single
-  transient probe failure is logged and tolerated; after three consecutive
-  failed probes it stops the tunnel, marks the state `failed` with step
-  `watchdog`, and records the error. Requests stay fail-closed until setup or a
-  mode switch, and a successful probe resets the failure streak and refreshes
-  the exit IP if it changed.
+- A 15-second watchdog re-proves a ready/active WARP or Tor tunnel. It captures
+  the tunnel identity (mode, request sequence, active protocol, proxy URL, and
+  SOCKS port) when scheduling a probe; results for a tunnel that has since
+  changed are ignored, and failure counter resets when the identity or URL
+  changes. A single transient probe failure is logged and tolerated; after
+  three consecutive failed probes it re-checks the tunnel identity, stops that
+  tunnel, marks the state `failed` with step `watchdog`, and records the
+  original `WARP health check failed: ...` / `Tor health check failed: ...`
+  error. Requests stay fail-closed until setup or a mode switch, and a
+  successful probe resets the failure streak and refreshes the exit IP if it
+  changed.
+- Tunnel sidecar commands run through a shared cancellable child runner
+  (`packages/util/src/larpcode-egress-run.ts`) that strips proxy environment
+  variables, bounds runtime, and kills the child promptly on cancellation.
+  Supervisor PID records are written atomically (temp + rename), unreadable
+  records are removed, a `childPid <= 0` record is treated as stopped, and
+  stale-record cleanup never unlinks a newer replacement record. `stop Egress`
+  preempts an in-flight setup or rotation instead of queueing behind it, and
+  cancelled setup/rotation paths stop their partial child processes unless a
+  superseding operation owns cleanup.
 - Readiness checklist, route preview, and target probes are available in
   **Settings → Network** and through the server routes below. A route preview
   applies the same routing table and transport choice without sending a

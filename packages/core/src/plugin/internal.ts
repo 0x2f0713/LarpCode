@@ -66,6 +66,8 @@ import { Ripgrep } from "../ripgrep.js"
 import { Schedule } from "../schedule.js"
 import { Session } from "../session.js"
 import { SessionCompaction } from "../session/compaction.js"
+import { SessionExecution } from "../session/execution.js"
+import { Database } from "../database/database.js"
 import { SessionInstructions } from "../session/instructions.js"
 import { SubagentJob } from "../session/subagent-job.js"
 import { SharedCache } from "../shared-cache.js"
@@ -168,6 +170,8 @@ const services = [
   Schedule.Service,
   Session.Service,
   SessionCompaction.Service,
+  SessionExecution.Service,
+  Database.Service,
   SessionInstructions.Service,
   SubagentJob.Service,
   SharedCache.Service,
@@ -230,6 +234,8 @@ export const requirements = LayerNode.group([
   Schedule.node,
   Session.node,
   SessionCompaction.node,
+  SessionExecution.node,
+  Database.node,
   SessionInstructions.node,
   SubagentJob.node,
   SharedCache.node,

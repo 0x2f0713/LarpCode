@@ -8,14 +8,13 @@
 // No external WARP daemon, TUN, admin rights, or system network changes are
 // involved.
 
-import { execFile } from "node:child_process"
 import { createServer } from "node:net"
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { findWgcf, findWireproxy } from "./larpcode-dependencies.js"
 import { installDependency } from "./larpcode-deps-install.js"
-import { withoutProxyEnv } from "./larpcode-egress-env.js"
+import { runEgressCommand as run } from "./larpcode-egress-run.js"
 import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
 import { isBurnedIp } from "./larpcode-egress-history.js"
 import {
@@ -121,49 +120,6 @@ function logTo(log: ((line: string) => void) | undefined, line: string): void {
 
 export function warpStateDir(owner = "default"): string {
   return join(larpcodeDataDir(), "egress", owner, "warp")
-}
-
-function run(
-  binary: string,
-  args: ReadonlyArray<string>,
-  timeoutMs = 45_000,
-): Promise<{ code: number; stdout: string; stderr: string; error?: string }> {
-  return new Promise((resolve) => {
-    try {
-      execFile(
-        binary,
-        [...args],
-        {
-          timeout: timeoutMs,
-          windowsHide: true,
-          maxBuffer: 2 * 1024 * 1024,
-          encoding: "utf8",
-          env: withoutProxyEnv(),
-        },
-        (error, stdout, stderr) => {
-          const code =
-            error === null
-              ? 0
-              : typeof (error as { code?: unknown }).code === "number"
-                ? (error as { code: number }).code
-                : 1
-          resolve({
-            code,
-            stdout: String(stdout ?? "").trim(),
-            stderr: String(stderr ?? "").trim(),
-            error: error?.message,
-          })
-        },
-      )
-    } catch (error) {
-      resolve({
-        code: 1,
-        stdout: "",
-        stderr: "",
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
-  })
 }
 
 function clean(value: string): string {
@@ -334,7 +290,7 @@ export async function waitForWarpTrace(
   proxyHttpUrl: string,
   timeoutMs = TRACE_VERIFY_TIMEOUT_MS,
   fetchImpl: typeof fetch = rawFetch(),
-  options: { retryDelayMs?: number; attemptTimeoutMs?: number } = {},
+  options: { retryDelayMs?: number; attemptTimeoutMs?: number; cancelled?: () => boolean } = {},
 ): Promise<WarpTraceProbe> {
   const deadline = Date.now() + Math.max(0, timeoutMs)
   const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250)
@@ -343,10 +299,12 @@ export async function waitForWarpTrace(
   let first = true
   while (first || Date.now() < deadline) {
     first = false
+    if (options.cancelled?.()) return { ok: false, error: "trace probe was cancelled" }
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     last = await probeWarpTrace(proxyHttpUrl, Math.min(attemptTimeoutMs, remaining), fetchImpl)
     if (last.ok) return last
+    if (options.cancelled?.()) return { ok: false, error: "trace probe was cancelled" }
     if (Date.now() + retryDelayMs >= deadline) break
     await sleep(retryDelayMs)
   }
@@ -466,14 +424,23 @@ async function generateProfile(
   outProfilePath: string,
   log: (line: string) => void,
   endpoint?: string,
+  cancelled?: () => boolean,
 ): Promise<{ ok: true; profileText: string } | Failure> {
+  if (cancelled?.()) {
+    return { ok: false, step: "cancelled", error: "WARP profile generation was cancelled", retryable: true }
+  }
   rmSync(outProfilePath, { force: true })
   log("[warp] wgcf generate")
   const generated = await run(
     wgcfBin,
     ["generate", "--config", accountPath, "--profile", outProfilePath, "--keepalive", String(WARP_KEEPALIVE_SECS)],
     45_000,
+    cancelled,
   )
+  if (generated.cancelled || cancelled?.()) {
+    rmSync(outProfilePath, { force: true })
+    return { ok: false, step: "cancelled", error: "WARP profile generation was cancelled", retryable: true }
+  }
   if (generated.code !== 0 || !existsSync(outProfilePath)) {
     const detail = clean(generated.stderr || generated.stdout || generated.error || "generate failed")
     log(`[warp] generate failed code=${generated.code} ${detail.slice(0, 300)}`)
@@ -509,10 +476,14 @@ async function registerFreshIdentity(
   tag: string,
   log: (line: string) => void,
   endpoint?: string,
+  cancelled?: () => boolean,
 ): Promise<FreshIdentity | Failure> {
   const paths = tempIdentityPaths(dir, tag)
   rmSync(paths.accountPath, { force: true })
   rmSync(paths.profilePath, { force: true })
+  if (cancelled?.()) {
+    return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
+  }
   const backoff = registrationBackoffRemaining(dir)
   if (backoff > 0) {
     const minutes = Math.max(1, Math.ceil(backoff / 60_000))
@@ -524,8 +495,18 @@ async function registerFreshIdentity(
     }
   }
   log("[warp] wgcf register")
-  const registered = await run(wgcfBin, ["register", "--accept-tos", "--config", paths.accountPath], 45_000)
+  const registered = await run(
+    wgcfBin,
+    ["register", "--accept-tos", "--config", paths.accountPath],
+    45_000,
+    cancelled,
+  )
+  if (registered.cancelled || cancelled?.()) {
+    cleanupTempIdentity(dir, tag)
+    return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
+  }
   if (registered.code !== 0) {
+    cleanupTempIdentity(dir, tag)
     const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
     const kind = classifyRegistrationFailure(detail)
     if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
@@ -538,8 +519,11 @@ async function registerFreshIdentity(
     }
   }
   clearRegistrationBackoff(dir)
-  const generated = await generateProfile(wgcfBin, paths.accountPath, paths.profilePath, log, endpoint)
-  if (!generated.ok) return generated
+  const generated = await generateProfile(wgcfBin, paths.accountPath, paths.profilePath, log, endpoint, cancelled)
+  if (!generated.ok) {
+    cleanupTempIdentity(dir, tag)
+    return generated
+  }
   return {
     ok: true,
     accountPath: paths.accountPath,
@@ -635,7 +619,7 @@ async function waitForWarpHandshake(
   while (Date.now() < overallDeadline) {
     if (cancelled?.()) return { kind: "cancelled" }
     const pidRecord = readPidRecord(pidFile)
-    if (pidRecord && pidRecord.childPid > 0 && !isAlive(pidRecord.childPid)) {
+    if (pidRecord && (pidRecord.childPid <= 0 || !isAlive(pidRecord.childPid))) {
       return { kind: "exited", tail: tailLogLines(logPath, 5) }
     }
     const logText = readLogSince(logPath, logOffset)
@@ -709,15 +693,17 @@ async function tryProfileEndpoints(
         { encoding: "utf8", mode: 0o600 },
       )
 
-      const tested = await run(wireproxy, wireproxyTestArgs(configPath), 15_000)
-      if (options.cancelled?.()) {
+      const tested = await run(wireproxy, wireproxyTestArgs(configPath), 15_000, options.cancelled)
+      if (tested.cancelled || options.cancelled?.()) {
         await stopSupervisedPid(pidFile)
         return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
       }
       if (tested.code !== 0) {
         const detail = clean(tested.stderr || tested.stdout || tested.error || "config test failed")
-        log(`[warp] config test failed: ${detail.slice(0, 300)}`)
-        return { ok: false, step: "config-test", error: `wireproxy config test failed (${tested.code}): ${detail}` }
+        log(`[warp] config test failed endpoint=${endpoint}: ${detail.slice(0, 300)}`)
+        lastFailure = { ok: false, step: "config-test", error: `wireproxy config test failed (${tested.code}): ${detail}` }
+        // A bad endpoint candidate must not abort the remaining candidates.
+        continue
       }
 
       const spec: SupervisorSpec = {
@@ -815,7 +801,13 @@ async function tryProfileEndpoints(
 
       const httpUrl = `http://${encodeURIComponent(httpUsername)}:${encodeURIComponent(httpPassword)}@127.0.0.1:${httpPort}`
       const socksUrl = `socks5://${encodeURIComponent(socksUsername)}:${encodeURIComponent(socksPassword)}@127.0.0.1:${socksPort}`
-      const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl)
+      const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl, {
+        cancelled: options.cancelled,
+      })
+      if (options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+      }
       if (!trace.ok) {
         const tail = tailLogLines(logPath, 5)
         await stopSupervisedPid(pidFile)
@@ -917,13 +909,28 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     if (savedProfile && existsSync(accountPath)) {
       existing = { profileText: savedProfile, label: "saved", accountPath }
     } else if (cachedProfile) {
-      existing = { profileText: cachedProfile, label: "cached" }
+      existing = {
+        profileText: cachedProfile,
+        label: "cached",
+        ...(existsSync(accountPath) ? { accountPath } : {}),
+      }
     } else if (existsSync(accountPath)) {
       const tag = "regen"
       const paths = tempIdentityPaths(dir, tag)
-      const generated = await generateProfile(wgcf, accountPath, paths.profilePath, log, preferredEndpoint)
+      const generated = await generateProfile(
+        wgcf,
+        accountPath,
+        paths.profilePath,
+        log,
+        preferredEndpoint,
+        options.cancelled,
+      )
       cleanupTempIdentity(dir, tag)
       if (generated.ok) existing = { profileText: generated.profileText, label: "regenerated", accountPath }
+      else if (generated.step === "cancelled" || options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return cancelledResult()
+      }
     }
   }
 
@@ -932,13 +939,13 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
     const result = await tryProfileEndpoints(deps, options, dir, candidates, existing, MAX_ENDPOINT_ATTEMPTS, log)
     if (result.ok) return { ok: true, tunnel: result.tunnel }
     firstFailure = result
-    if (options.cancelled?.()) {
+    if (result.step === "cancelled" || options.cancelled?.()) {
       await stopSupervisedPid(pidFile)
       return cancelledResult()
     }
   }
 
-  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
+  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
   if (fresh.ok) {
     try {
       const result = await tryProfileEndpoints(
@@ -951,13 +958,17 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
         log,
       )
       if (result.ok) return { ok: true, tunnel: result.tunnel }
+      if (result.step === "cancelled" || options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return cancelledResult()
+      }
       if (!firstFailure) firstFailure = result
     } finally {
       cleanupTempIdentity(dir, "fresh")
     }
-  } else if (!existing) {
+  } else if (!existing || fresh.step === "cancelled" || options.cancelled?.()) {
     await stopSupervisedPid(pidFile)
-    if (options.cancelled?.()) return cancelledResult()
+    if (fresh.step === "cancelled" || options.cancelled?.()) return cancelledResult()
     return {
       ok: false,
       step: fresh.step,
@@ -982,6 +993,10 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
       log,
     )
     if (result.ok) return { ok: true, tunnel: result.tunnel }
+    if (result.step === "cancelled" || options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledResult()
+    }
     if (!firstFailure) firstFailure = result
   }
 
@@ -1198,8 +1213,8 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   // Register BEFORE stopping the live tunnel or replacing the saved profile:
   // a 429 or outage keeps the working tunnel alive instead of dropping WARP.
   step("register fresh wgcf identity")
-  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint)
-  if (options.cancelled?.()) {
+  const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
+  if ((!fresh.ok && fresh.step === "cancelled") || options.cancelled?.()) {
     cleanupTempIdentity(dir, "fresh")
     return cancelledOutcome(true)
   }
@@ -1243,8 +1258,8 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     step(`fresh profile failed step=${freshResult.step} error=${freshResult.error}`)
 
     step("register backup wgcf identity")
-    const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint)
-    if (options.cancelled?.()) {
+    const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
+    if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
       cleanupTempIdentity(dir, "backup")
       return cancelledOutcome()
     }

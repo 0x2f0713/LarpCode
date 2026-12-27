@@ -143,6 +143,7 @@ const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
 let watchdogMode: EgressMode | undefined
+let watchdogKey: string | undefined
 let watchdogRunning = false
 
 /** Bounds for real WARP child operations so startup/rotation cannot hang forever. */
@@ -191,6 +192,7 @@ export const WATCHDOG_FAILURE_THRESHOLD = 3
 function resetWatchdogProgress(): void {
   watchdogFailures = 0
   watchdogMode = undefined
+  watchdogKey = undefined
 }
 
 export function egressOwner(): string {
@@ -690,7 +692,20 @@ async function applyModeLocked(
     try {
       return await enqueueFreeSetupWarp(carried, token, protocol)
     } catch (error) {
-      if (isCancelled(token)) return cancelledOperation("warp")
+      if (isCancelled(token)) {
+        if (supersededTunnelCleanup(token)) return cancelledOperation("warp")
+        // A thrown cancelled startup can still own a partial child; stop it
+        // unless a newer tunnel request has taken over.
+        const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+        try {
+          await stop(egressOwner())
+        } catch {
+          /* cancelled startup cleanup is best effort */
+        }
+        activeWarp = undefined
+        activeWarpProtocol = undefined
+        return cancelledOperation("warp")
+      }
       activeWarp = undefined
       return failedOperation("warp", "startup", errorMessage(error), carried)
     }
@@ -718,12 +733,10 @@ async function applyModeLocked(
     })
     if (isCancelled(token)) {
       if (supersededTunnelCleanup(token)) return cancelledOperation("tor")
-      if (outcome.ok) {
-        try {
-          await operations.stopTor(egressOwner())
-        } catch {
-          /* cancelled startup cleanup is best effort */
-        }
+      try {
+        await operations.stopTor(egressOwner())
+      } catch {
+        /* cancelled startup cleanup is best effort */
       }
       activeTor = undefined
       return cancelledOperation("tor")
@@ -762,7 +775,18 @@ async function applyModeLocked(
     })
     return { ok: true, state: getEgressState() }
   } catch (error) {
-    if (isCancelled(token)) return cancelledOperation("tor")
+    if (isCancelled(token)) {
+      if (supersededTunnelCleanup(token)) return cancelledOperation("tor")
+      // A thrown cancelled startup can still own a partial child; stop it
+      // unless a newer tunnel request has taken over.
+      try {
+        await operations.stopTor(egressOwner())
+      } catch {
+        /* cancelled startup cleanup is best effort */
+      }
+      activeTor = undefined
+      return cancelledOperation("tor")
+    }
     activeTor = undefined
     return failedOperation("tor", "startup", errorMessage(error), carried)
   }
@@ -790,13 +814,13 @@ async function enqueueFreeSetupWarp(
   })
   if (isCancelled(token) || (!outcome.ok && outcome.step === "cancelled")) {
     if (supersededTunnelCleanup(token)) return cancelledOperation("warp")
-    if (outcome.ok) {
-      const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
-      try {
-        await stop(egressOwner())
-      } catch {
-        /* cancelled startup cleanup is best effort */
-      }
+    // A cancelled setup can leave a partial child even when it reported a
+    // failure, so always stop our tunnel unless a newer request owns it now.
+    const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+    try {
+      await stop(egressOwner())
+    } catch {
+      /* cancelled startup cleanup is best effort */
     }
     activeWarp = undefined
     activeWarpProtocol = undefined
@@ -855,6 +879,119 @@ export function stopEgressWatchdog(): void {
   watchdogTimer = undefined
 }
 
+type WatchdogTunnel = {
+  readonly mode: "warp" | "tor"
+  readonly tunnelSeq: number
+  readonly protocol?: WarpProtocol
+  readonly httpUrl?: string
+  readonly socksPort?: number
+}
+
+function snapshotPort(url: string | undefined): number | undefined {
+  if (!url) return undefined
+  try {
+    const parsed = new URL(url)
+    const port = parsed.port ? Number(parsed.port) : NaN
+    return Number.isInteger(port) && port > 0 ? port : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function watchdogTunnelFromSnapshot(snapshot: EgressSnapshot): WatchdogTunnel | undefined {
+  if (snapshot.mode === "warp") {
+    const httpUrl = activeWarp?.httpUrl ?? snapshot.warp?.httpUrl
+    if (!httpUrl) return undefined
+    const socksUrl = activeWarp?.socksUrl ?? snapshot.warp?.socksUrl
+    return {
+      mode: "warp",
+      tunnelSeq: tunnelRequests,
+      protocol: activeWarpProtocol,
+      httpUrl,
+      socksPort: activeWarp?.socksPort ?? snapshotPort(socksUrl),
+    }
+  }
+  if (snapshot.mode === "tor") {
+    const tor = activeTor ?? parseTorFromSnapshot(snapshot)
+    if (!tor) return undefined
+    return { mode: "tor", tunnelSeq: tunnelRequests, socksPort: tor.socksPort }
+  }
+  return undefined
+}
+
+/** True only while the exact tunnel generation the probe started against is still live. */
+function matchesWatchdogTunnel(captured: WatchdogTunnel, snapshot: EgressSnapshot): boolean {
+  if (snapshot.mode !== captured.mode) return false
+  if (snapshot.phase !== "ready" && snapshot.phase !== "active") return false
+  if (tunnelRequests !== captured.tunnelSeq) return false
+  if (captured.mode === "warp") {
+    if (activeWarpProtocol !== captured.protocol) return false
+    const httpUrl = activeWarp?.httpUrl ?? snapshot.warp?.httpUrl
+    if (httpUrl !== captured.httpUrl) return false
+    const socksUrl = activeWarp?.socksUrl ?? snapshot.warp?.socksUrl
+    const socksPort = activeWarp?.socksPort ?? snapshotPort(socksUrl)
+    return socksPort === captured.socksPort
+  }
+  const tor = activeTor ?? parseTorFromSnapshot(snapshot)
+  return tor?.socksPort === captured.socksPort
+}
+
+/**
+ * Serialize watchdog failure cleanup behind tunnel operations and re-check the
+ * tunnel generation before stopping children and before writing the snapshot,
+ * so a stale probe cannot kill or overwrite a newer tunnel or Direct switch.
+ */
+function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail: string): Promise<void> {
+  return enqueue(
+    async (token) => {
+      if (isCancelled(token)) return
+      if (!matchesWatchdogTunnel(captured, getEgressSnapshot())) return
+      if (captured.mode === "warp") {
+        try {
+          await operations.stopWarp(egressOwner())
+        } catch {
+          /* watchdog cleanup is best effort */
+        }
+        try {
+          await operations.stopMasque(egressOwner())
+        } catch {
+          /* watchdog cleanup is best effort */
+        }
+      } else {
+        try {
+          await operations.stopTor(egressOwner())
+        } catch {
+          /* watchdog cleanup is best effort */
+        }
+      }
+      if (isCancelled(token)) return
+      if (!matchesWatchdogTunnel(captured, getEgressSnapshot())) return
+      let applied = false
+      updateEgressSnapshot((snap) => {
+        if (!matchesWatchdogTunnel(captured, snap)) return snap
+        applied = true
+        return {
+          ...snap,
+          phase: "failed",
+          step: "watchdog",
+          error,
+          retryable: true,
+        }
+      })
+      if (!applied) return
+      if (captured.mode === "warp") {
+        activeWarp = undefined
+        activeWarpProtocol = undefined
+        writeDiag(`[egress] watchdog warp failed: ${detail}`)
+      } else {
+        activeTor = undefined
+        writeDiag(`[egress] watchdog tor failed: ${detail}`)
+      }
+    },
+    () => undefined,
+  )
+}
+
 export async function watchdogTick(): Promise<void> {
   if (watchdogRunning) return
   watchdogRunning = true
@@ -864,16 +1001,21 @@ export async function watchdogTick(): Promise<void> {
       resetWatchdogProgress()
       return
     }
-    if (watchdogMode !== snapshot.mode) {
+    const captured = watchdogTunnelFromSnapshot(snapshot)
+    if (!captured) {
+      resetWatchdogProgress()
+      return
+    }
+    const key = `${captured.mode}:${captured.tunnelSeq}:${captured.protocol ?? ""}:${captured.httpUrl ?? ""}:${captured.socksPort ?? ""}`
+    if (watchdogMode !== snapshot.mode || watchdogKey !== key) {
       watchdogMode = snapshot.mode
+      watchdogKey = key
       watchdogFailures = 0
     }
-    if (snapshot.mode === "warp") {
-      const httpUrl = activeWarp?.httpUrl ?? snapshot.warp?.httpUrl
-      if (!httpUrl) return
-      const trace = await probeWarpTrace(httpUrl, 5_000)
+    if (captured.mode === "warp") {
+      const trace = await probeWarpTrace(captured.httpUrl!, 5_000)
       const current = getEgressSnapshot()
-      if (current.mode !== "warp" || (current.phase !== "ready" && current.phase !== "active")) return
+      if (!matchesWatchdogTunnel(captured, current)) return
       if (!trace.ok) {
         watchdogFailures += 1
         writeDiag(
@@ -881,68 +1023,59 @@ export async function watchdogTick(): Promise<void> {
         )
         if (watchdogFailures < WATCHDOG_FAILURE_THRESHOLD) return
         watchdogFailures = 0
-        activeWarp = undefined
-        activeWarpProtocol = undefined
-        void stopWarp(egressOwner()).catch(() => undefined)
-        void stopMasque(egressOwner()).catch(() => undefined)
-        updateEgressSnapshot((snap) => ({
-          ...snap,
-          phase: "failed",
-          step: "watchdog",
-          error: `WARP health check failed: ${trace.error}`,
-          retryable: true,
-        }))
-        writeDiag(`[egress] watchdog warp failed: ${trace.error}`)
+        await scheduleWatchdogFailure(captured, `WARP health check failed: ${trace.error}`, trace.error)
         return
       }
       watchdogFailures = 0
       if (trace.ip !== current.exitIp) {
-        writeDiag(`[egress] watchdog warp ip changed ${current.exitIp ?? "unknown"} -> ${trace.ip}`)
-        if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
-        updateEgressSnapshot((snap) => ({
-          ...snap,
-          exitIp: trace.ip,
-          verifiedAt: Date.now(),
-          warp: snap.warp ? { ...snap.warp, exitIp: trace.ip } : snap.warp,
-        }))
+        let applied = false
+        updateEgressSnapshot((snap) => {
+          if (!matchesWatchdogTunnel(captured, snap) || snap.exitIp === trace.ip) return snap
+          applied = true
+          return {
+            ...snap,
+            exitIp: trace.ip,
+            verifiedAt: Date.now(),
+            warp: snap.warp ? { ...snap.warp, exitIp: trace.ip } : snap.warp,
+          }
+        })
+        if (applied) {
+          writeDiag(`[egress] watchdog warp ip changed ${current.exitIp ?? "unknown"} -> ${trace.ip}`)
+          if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
+        }
       }
       return
     }
-    if (snapshot.mode === "tor") {
-      const tor = activeTor ?? parseTorFromSnapshot(snapshot)
-      if (!tor) return
-      const proof = await probeTorExit(tor.socksPort, 5_000)
-      const current = getEgressSnapshot()
-      if (current.mode !== "tor" || (current.phase !== "ready" && current.phase !== "active")) return
-      if (!proof.ok) {
-        watchdogFailures += 1
-        writeDiag(
-          `[egress] watchdog tor probe failed (${watchdogFailures}/${WATCHDOG_FAILURE_THRESHOLD}): ${proof.error}`,
-        )
-        if (watchdogFailures < WATCHDOG_FAILURE_THRESHOLD) return
-        watchdogFailures = 0
-        activeTor = undefined
-        void stopTor(egressOwner()).catch(() => undefined)
-        updateEgressSnapshot((snap) => ({
-          ...snap,
-          phase: "failed",
-          step: "watchdog",
-          error: `Tor health check failed: ${proof.error}`,
-          retryable: true,
-        }))
-        writeDiag(`[egress] watchdog tor failed: ${proof.error}`)
-        return
-      }
+    if (!captured.socksPort) return
+    const proof = await probeTorExit(captured.socksPort, 5_000)
+    const current = getEgressSnapshot()
+    if (!matchesWatchdogTunnel(captured, current)) return
+    if (!proof.ok) {
+      watchdogFailures += 1
+      writeDiag(
+        `[egress] watchdog tor probe failed (${watchdogFailures}/${WATCHDOG_FAILURE_THRESHOLD}): ${proof.error}`,
+      )
+      if (watchdogFailures < WATCHDOG_FAILURE_THRESHOLD) return
       watchdogFailures = 0
-      if (proof.ip !== current.exitIp) {
-        writeDiag(`[egress] watchdog tor ip changed ${current.exitIp ?? "unknown"} -> ${proof.ip}`)
-        if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
-        updateEgressSnapshot((snap) => ({
+      await scheduleWatchdogFailure(captured, `Tor health check failed: ${proof.error}`, proof.error)
+      return
+    }
+    watchdogFailures = 0
+    if (proof.ip !== current.exitIp) {
+      let applied = false
+      updateEgressSnapshot((snap) => {
+        if (!matchesWatchdogTunnel(captured, snap) || snap.exitIp === proof.ip) return snap
+        applied = true
+        return {
           ...snap,
           exitIp: proof.ip,
           verifiedAt: Date.now(),
           tor: snap.tor ? { ...snap.tor, exitIp: proof.ip } : snap.tor,
-        }))
+        }
+      })
+      if (applied) {
+        writeDiag(`[egress] watchdog tor ip changed ${current.exitIp ?? "unknown"} -> ${proof.ip}`)
+        if (activeTor) activeTor = { ...activeTor, exitIp: proof.ip }
       }
     }
   } finally {
@@ -1033,7 +1166,7 @@ export async function setupEgress(): Promise<EgressOperationResult> {
 export async function stopEgress(): Promise<EgressOperationResult> {
   started = true
   let fallbackMode: EgressMode = getEgressSnapshot().mode
-  return enqueue(
+  return enqueuePreempting(
     async (token) => {
       const current = getEgressSnapshot()
       const mode = current.mode
@@ -1305,6 +1438,17 @@ export async function rotateEgress(
           mode,
           "mode-mismatch",
           `Cannot rotate ${badge(mode)} while the active egress mode is ${badge(current.mode)}.`,
+          current,
+          steps,
+        )
+      }
+      if (mode === "warp" && !live) {
+        // A stopped/failed/direct snapshot has no tunnel to rotate; leave its
+        // honest stopped state alone instead of starting a replacement.
+        return rotationFailure(
+          "warp",
+          "not-running",
+          "WARP is not running. Start WARP before rotating its identity.",
           current,
           steps,
         )
@@ -1683,6 +1827,7 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   operationTokens.clear()
   watchdogFailures = 0
   watchdogMode = undefined
+  watchdogKey = undefined
   watchdogRunning = false
   operations = { ...defaultOperations, ...overrides }
 }

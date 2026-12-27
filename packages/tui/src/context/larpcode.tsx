@@ -37,6 +37,7 @@ export type LarpcodeResetResult = {
 
 export type LarpcodeSettings = {
   autoRotate: boolean
+  autoReset?: boolean
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: LarpcodeEgress
@@ -47,7 +48,7 @@ export type LarpcodeSettings = {
   autoJbCatalogTtlHours?: number
 }
 
-export type LarpcodeSettingKey = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
+export type LarpcodeSettingKey = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol"
 export type LarpcodeSettingSource = "env" | "file" | "default"
 
 export type LarpcodeDependency = {
