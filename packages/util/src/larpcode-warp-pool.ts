@@ -37,6 +37,20 @@ export const WARP_ENDPOINTS = [
   "162.159.193.1:500",
   "162.159.193.1:4500",
   "162.159.192.1:854",
+  // Additional clean Anycast hosts/ports. More entry points give rotation
+  // more distinct paths without registering a new Cloudflare device.
+  "162.159.192.2:2408",
+  "162.159.193.5:2408",
+  "188.114.98.1:2408",
+  "188.114.99.1:2408",
+  "188.114.96.1:500",
+  "188.114.97.1:500",
+  "188.114.96.1:4500",
+  "188.114.98.1:4500",
+  "162.159.193.1:1701",
+  "162.159.193.1:854",
+  "162.159.192.1:880",
+  "162.159.193.1:880",
 ] as const
 
 /** The four endpoints the older LarpCode builds tried in order. */

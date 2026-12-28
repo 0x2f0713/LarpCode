@@ -5,12 +5,15 @@ import os from "node:os"
 import path from "node:path"
 import {
   _masqueConfigForTests,
+  isUsqueConfigKeyRotatable,
   masqueConfigPath,
   parseMasqueEndpoint,
+  regenerateUsqueDeviceKey,
   rewriteMasqueConfig,
   rotateMasque,
   setupMasque,
   stopMasque,
+  usqueEnrollArgs,
   usqueListenerReady,
   usqueProxyArgs,
   usqueRegisterArgs,
@@ -20,7 +23,12 @@ import { writePidRecord, readPidRecord } from "../src/larpcode-egress-supervisor
 import { warpStateDir } from "../src/larpcode-warp.js"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-masque-test-"))
-const envKeys = ["XDG_DATA_HOME", "LARPCODE_USQUE_BIN", "LARPCODE_EGRESS_OWNER"] as const
+const envKeys = [
+  "XDG_DATA_HOME",
+  "LARPCODE_USQUE_BIN",
+  "LARPCODE_EGRESS_OWNER",
+  "LARPCODE_WARP_UPSTREAM_PROXY",
+] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
   string | undefined
@@ -38,6 +46,7 @@ afterAll(() => {
 beforeEach(() => {
   delete process.env.LARPCODE_USQUE_BIN
   delete process.env.LARPCODE_EGRESS_OWNER
+  delete process.env.LARPCODE_WARP_UPSTREAM_PROXY
 })
 
 describe("usque sidecar arguments and readiness marker", () => {
@@ -159,6 +168,163 @@ describe("usque sidecar arguments and readiness marker", () => {
     expect(message).not.toContain("Config file not found")
     expect(message).toContain("invalid character 'e'")
   })
+})
+
+describe("MASQUE same-registration key rotation", () => {
+  const rotatableConfig = JSON.stringify({
+    id: "device-id",
+    access_token: "access-token",
+    private_key: "old-private-key",
+    endpoint_v4: "162.159.198.2",
+  })
+
+  test("uses usque enroll --regen-key and only accepts configs with identity fields", () => {
+    expect(usqueEnrollArgs("/state/usque-config.json")).toEqual([
+      "enroll",
+      "--regen-key",
+      "--config",
+      "/state/usque-config.json",
+    ])
+    expect(isUsqueConfigKeyRotatable(rotatableConfig)).toBe(true)
+    expect(isUsqueConfigKeyRotatable(JSON.stringify({ id: "only", access_token: "tok" }))).toBe(false)
+    expect(isUsqueConfigKeyRotatable(JSON.stringify({ ...JSON.parse(rotatableConfig), private_key: "" }))).toBe(false)
+    expect(isUsqueConfigKeyRotatable("[]")).toBe(false)
+    expect(isUsqueConfigKeyRotatable("not json")).toBe(false)
+  })
+
+  test("re-enrolls the existing device into the temp config and forwards the upstream proxy", async () => {
+    const dir = makeTestDir("regen-success")
+    const configPath = path.join(dir, "rotate.json")
+    fs.writeFileSync(configPath, rotatableConfig)
+    process.env.LARPCODE_WARP_UPSTREAM_PROXY = "http://127.0.0.1:8080"
+    const calls: Array<{
+      binary: string
+      args: ReadonlyArray<string>
+      env?: Record<string, string>
+    }> = []
+    const rotatedConfig = JSON.stringify({
+      id: "device-id",
+      access_token: "access-token",
+      private_key: "new-private-key",
+      endpoint_v4: "162.159.198.2",
+    })
+    const logs: string[] = []
+    const result = await regenerateUsqueDeviceKey("usque-bin", configPath, (line) => logs.push(line), {
+      runCommand: async (binary, args, _timeout, _cancelled, env) => {
+        calls.push({ binary, args, env })
+        fs.writeFileSync(configPath, rotatedConfig)
+        return { code: 0, stdout: "", stderr: "" }
+      },
+    })
+    expect(result).toEqual({ ok: true, configText: rotatedConfig })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.binary).toBe("usque-bin")
+    expect(calls[0]!.args).toEqual(["enroll", "--regen-key", "--config", configPath])
+    expect(calls[0]!.env?.HTTPS_PROXY).toBe("http://127.0.0.1:8080")
+    expect(logs.some((line) => line.includes("usque enroll --regen-key"))).toBe(true)
+  })
+
+  test("reports enroll failures, unchanged keys, missing configs, and cancellation", async () => {
+    const dir = makeTestDir("regen-fail")
+    const configPath = path.join(dir, "rotate.json")
+    const logs = () => undefined
+
+    const missing = await regenerateUsqueDeviceKey("usque-bin", configPath, logs, {
+      runCommand: async () => {
+        throw new Error("should not run without a saved config")
+      },
+    })
+    expect(missing).toMatchObject({ ok: false, step: "key-rotate" })
+
+    fs.writeFileSync(configPath, rotatableConfig)
+    const nonzero = await regenerateUsqueDeviceKey("usque-bin", configPath, logs, {
+      runCommand: async () => ({ code: 1, stdout: "", stderr: "enroll rejected" }),
+    })
+    expect(nonzero).toMatchObject({ ok: false, step: "key-rotate" })
+    if (!nonzero.ok) expect(nonzero.error).toContain("enroll rejected")
+
+    const cancelledRun = await regenerateUsqueDeviceKey("usque-bin", configPath, logs, {
+      runCommand: async () => ({ code: 1, stdout: "", stderr: "", cancelled: true }),
+    })
+    expect(cancelledRun).toMatchObject({ ok: false, step: "cancelled", retryable: true })
+
+    const unchanged = await regenerateUsqueDeviceKey("usque-bin", configPath, logs, {
+      runCommand: async () => {
+        fs.writeFileSync(configPath, rotatableConfig)
+        return { code: 0, stdout: "", stderr: "" }
+      },
+    })
+    expect(unchanged).toMatchObject({ ok: false, step: "key-rotate" })
+    if (!unchanged.ok) expect(unchanged.error).toContain("unchanged")
+
+    let ran = false
+    const preCancelled = await regenerateUsqueDeviceKey("usque-bin", configPath, logs, {
+      cancelled: () => true,
+      runCommand: async () => {
+        ran = true
+        return { code: 0, stdout: "", stderr: "" }
+      },
+    })
+    expect(preCancelled).toMatchObject({ ok: false, step: "cancelled" })
+    expect(ran).toBe(false)
+  })
+
+  test("continues to fresh registration when key rotation fails and preserves the live tunnel", async () => {
+    const owner = "rotate-rekey-fail"
+    const dir = warpStateDir(owner)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.mkdirSync(dir, { recursive: true })
+    const usque = path.join(dir, "usque.exe")
+    fs.writeFileSync(usque, "not an executable")
+    process.env.LARPCODE_USQUE_BIN = usque
+    const savedPath = path.join(dir, helpers.CONFIG_FILE)
+    const cachedPath = path.join(dir, helpers.CACHED_CONFIG_FILE)
+    const savedText = rotatableConfig
+    const cachedText = JSON.stringify({
+      id: "device-id",
+      access_token: "access-token",
+      private_key: "cached-private-key",
+    })
+    fs.writeFileSync(savedPath, savedText)
+    fs.writeFileSync(cachedPath, cachedText)
+    const child = spawnSleeper()
+    await waitForSpawn(child)
+    const pidFile = path.join(dir, "usque.pid")
+    try {
+      writePidRecord(pidFile, {
+        childPid: child.pid!,
+        configPath: savedPath,
+        command: "usque",
+        kind: "masque",
+      })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        log: () => undefined,
+      })
+      expect(outcome.status).toBe("failed")
+      if (outcome.status !== "failed") throw new Error("expected failed outcome")
+      expect(outcome.step).toBe("register")
+      expect(outcome.keptPrevious).toBe(true)
+      expect(outcome.steps).toContain("rotate usque device key")
+      expect(outcome.steps.some((line) => line.includes("device key rotation failed step=key-rotate"))).toBe(true)
+      expect(outcome.steps).toContain("register fresh usque identity")
+      expect(outcome.steps).not.toContain("stop current tunnel")
+      expect(readPidRecord(pidFile)).toMatchObject({ childPid: child.pid })
+      expect(() => process.kill(child.pid!, 0)).not.toThrow()
+      expect(fs.readFileSync(savedPath, "utf8")).toBe(savedText)
+      expect(fs.readFileSync(cachedPath, "utf8")).toBe(cachedText)
+      expect(fs.existsSync(path.join(dir, "usque-config.rotate.json"))).toBe(false)
+      expect(fs.existsSync(path.join(dir, "usque-config.fresh.json"))).toBe(false)
+    } finally {
+      try {
+        child.kill()
+      } catch {
+        /* already exited */
+      }
+    }
+  }, 15_000)
 })
 
 describe("MASQUE lifecycle without a live Cloudflare connection", () => {

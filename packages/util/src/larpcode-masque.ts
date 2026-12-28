@@ -58,6 +58,8 @@ const PID_FILE = "usque.pid"
 const LOG_FILE = "usque.log"
 const LISTENER_MARKER = "L4 HTTP proxy listening on"
 const READY_TIMEOUT_MS = 10_000
+const MAX_IN_PLACE_KEY_ROTATIONS = 2
+const MASQUE_RECONNECT_ATTEMPTS = 2
 
 type Failure = {
   readonly ok: false
@@ -93,6 +95,106 @@ export function masqueConfigPath(owner = "default"): string {
 /** usque flags for registering a fresh app-scoped identity into `configPath`. */
 export function usqueRegisterArgs(configPath: string): string[] {
   return ["register", "--accept-tos", "--config", configPath]
+}
+
+/** usque flags for rotating the device key on the existing registration. */
+export function usqueEnrollArgs(configPath: string): string[] {
+  return ["enroll", "--regen-key", "--config", configPath]
+}
+
+type UsqueConfigFields = {
+  readonly id: string
+  readonly accessToken: string
+  readonly privateKey: string
+}
+
+function usqueConfigFields(text: string): UsqueConfigFields | undefined {
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const config = value as Record<string, unknown>
+  const id = typeof config.id === "string" ? config.id.trim() : ""
+  const accessToken = typeof config.access_token === "string" ? config.access_token.trim() : ""
+  const privateKey = typeof config.private_key === "string" ? config.private_key.trim() : ""
+  if (!id || !accessToken || !privateKey) return undefined
+  return { id, accessToken, privateKey }
+}
+
+/** Whether an existing usque config can be re-enrolled with `usque enroll --regen-key`. */
+export function isUsqueConfigKeyRotatable(text: string): boolean {
+  return usqueConfigFields(text) !== undefined
+}
+
+/**
+ * Rotate the MASQUE device key on the existing usque registration without
+ * creating a new Cloudflare account. The temp config starts as a copy of the
+ * saved config; usque PATCHes the existing device, writes the new key/addresses
+ * back, and the caller only promotes it after a tunnel trace verifies.
+ */
+export async function regenerateUsqueDeviceKey(
+  usque: string,
+  configPath: string,
+  log: (line: string) => void,
+  options: { readonly cancelled?: () => boolean; readonly runCommand?: typeof run } = {},
+): Promise<{ ok: true; configText: string } | Failure> {
+  const cancelledFailure = (): Failure => ({
+    ok: false,
+    step: "cancelled",
+    error: "WARP device key rotation was cancelled",
+    retryable: true,
+  })
+  if (options.cancelled?.()) return cancelledFailure()
+  const beforeText = readConfigText(configPath)
+  const before = beforeText ? usqueConfigFields(beforeText) : undefined
+  if (!before) {
+    return {
+      ok: false,
+      step: "key-rotate",
+      error: "The saved usque config is missing id, access_token, or private_key.",
+    }
+  }
+  const upstreamProxy = LarpcodeSettings.resolved().warpUpstreamProxy
+  if (upstreamProxy) log("[masque] enroll via configured upstream proxy")
+  log("[masque] usque enroll --regen-key")
+  const runner = options.runCommand ?? run
+  const result = await runner(
+    usque,
+    usqueEnrollArgs(configPath),
+    45_000,
+    options.cancelled,
+    withUpstreamProxyEnv(upstreamProxy),
+  )
+  if (result.cancelled || options.cancelled?.()) return cancelledFailure()
+  if (result.code !== 0 || !existsSync(configPath)) {
+    const detail = clean(result.stderr || result.stdout || result.error || "enroll failed").slice(0, 500)
+    log(`[masque] enroll failed code=${result.code} ${detail.slice(0, 300)}`)
+    return {
+      ok: false,
+      step: "key-rotate",
+      error: `usque enroll --regen-key failed (${result.code}): ${detail}`,
+    }
+  }
+  const afterText = readConfigText(configPath)
+  const after = afterText ? usqueConfigFields(afterText) : undefined
+  if (!afterText || !after) {
+    return {
+      ok: false,
+      step: "key-rotate",
+      error: "usque enroll --regen-key did not write a usable config with id, access_token, and private_key.",
+    }
+  }
+  if (after.privateKey === before.privateKey) {
+    return {
+      ok: false,
+      step: "key-rotate",
+      error: "usque enroll --regen-key left the device private key unchanged.",
+    }
+  }
+  return { ok: true, configText: afterText }
 }
 
 /** usque flags for the supervised loopback HTTP CONNECT proxy. */
@@ -672,6 +774,32 @@ async function startProxyAcrossEndpoints(
   return lastFailure
 }
 
+export async function startProxyAcrossEndpointsWithReconnect(
+  usque: string,
+  options: WarpSetupOptions,
+  dir: string,
+  configPath: string,
+  label: string,
+  log: (line: string) => void,
+  reject?: (ip: string) => WarpIdentityRejection | undefined,
+): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
+  let lastFailure: Failure = { ok: false, step: "setup", error: "WARP MASQUE setup failed", retryable: true }
+  for (let attempt = 1; attempt <= MASQUE_RECONNECT_ATTEMPTS; attempt++) {
+    if (options.cancelled?.()) {
+      return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+    }
+    if (attempt > 1) log(`[masque] reconnect identity=${label} attempt=${attempt}/${MASQUE_RECONNECT_ATTEMPTS}`)
+    const result = await startProxyAcrossEndpoints(usque, options, dir, configPath, label, log, reject)
+    if (result.ok) return result
+    lastFailure = result
+    if (result.step === "cancelled" || result.step === "route") return result
+    // Only reconnect when the connection worked but Cloudflare handed back a
+    // rejected identity; config/network failures are not fixed by reconnecting.
+    if (result.step !== "same-ip" && result.step !== "burned") return result
+  }
+  return lastFailure
+}
+
 export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpSetupResult> {
   const log = (line: string) => logTo(options.log, line)
   const dir = warpStateDir(options.owner)
@@ -856,141 +984,252 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
 
   // The previous config stays in its stable file: CONFIG_FILE when present,
   // otherwise CACHED_CONFIG_FILE after rollback. The cached slot is used as the
-  // trial path for fresh/backup candidates and is restored when one fails, so
-  // cleanup never deletes a config a live proxy was started from.
+  // trial path for rotated/fresh/backup candidates and is restored when one
+  // fails, so cleanup never deletes a config a live proxy was started from.
   const savedText = readConfigText(savedPath)
   const cachedText = readConfigText(cachedPath)
   const previousText = savedText ?? cachedText
   const restorePath = savedText ? savedPath : previousText ? cachedPath : undefined
-
-  step("register fresh usque identity")
-  const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
-  if (!fresh.ok) {
-    rmSync(tempConfigPath(dir, "fresh"), { force: true })
-    if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(true)
-    step(`register failed step=${fresh.step} error=${fresh.error}`)
-    return {
-      status: "failed",
-      step: fresh.step,
-      error: fresh.error,
-      ip_before: ipBefore,
-      steps,
-      ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
-      ...(hadLiveTunnel ? { keptPrevious: true } : {}),
-    }
-  }
-  const freshText = readConfigText(fresh.configPath)
-  rmSync(fresh.configPath, { force: true })
-  if (!freshText) {
-    const failure = {
-      ok: false as const,
-      step: "register",
-      error: "usque register did not produce a usable config",
-      retryable: true,
-    }
-    step(`register failed step=${failure.step} error=${failure.error}`)
-    return {
-      status: "failed",
-      step: failure.step,
-      error: failure.error,
-      ip_before: ipBefore,
-      steps,
-      ...(hadLiveTunnel ? { keptPrevious: true } : {}),
-    }
-  }
-
+  const rotatePath = tempConfigPath(dir, "rotate")
+  let stoppedCurrent = false
+  const keptPrevious = () => hadLiveTunnel && !stoppedCurrent
   let firstFailure: Failure | undefined
   let identityFailure: Failure | undefined
   let retryAfterMs: number | undefined
   const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
+  let rekeyed = false
+  let lastRotatedText: string | undefined
+
   try {
-    step("stop current tunnel")
-    await stopSupervisedPid(pidFile)
-    removePidFile(pidFile)
-    if (cancelled()) return cancelledOutcome()
-
-    const freshTrial = stageTrialConfig(dir, "fresh", freshText)
-    const freshResult: { ok: true; tunnel: WarpTunnel } | Failure = freshTrial.ok
-      ? await startProxyAcrossEndpoints(
-          deps.usque,
-          options,
-          dir,
-          freshTrial.configPath,
-          "fresh",
-          log,
-          rejectIdentity,
-        )
-      : { ok: false, step: "config", error: freshTrial.error, retryable: true }
-    if (freshResult.ok) {
-      promoteConfig(dir, freshText)
-      return rotationResult(ipBefore, freshResult.tunnel, steps)
-    }
-    rollbackConfig(cachedPath, cachedText)
-    if (freshResult.step === "cancelled" || cancelled()) return cancelledOutcome()
-    firstFailure = freshResult
-    if (isIdentityFailure(freshResult)) identityFailure = freshResult
-    step(`fresh identity failed step=${freshResult.step} error=${freshResult.error}`)
-
-    step("register backup usque identity")
-    const backup = await registerIdentity(deps.usque, dir, "backup", log, options.cancelled)
-    if (!backup.ok) {
-      rmSync(tempConfigPath(dir, "backup"), { force: true })
-      if (cancelled() || backup.step === "cancelled") return cancelledOutcome()
-      if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
-      step(`backup register failed step=${backup.step} error=${backup.error}`)
-    } else {
-      const backupText = readConfigText(backup.configPath)
-      rmSync(backup.configPath, { force: true })
-      if (!backupText) {
-        step("backup register failed step=register error=usque register did not produce a usable config")
-      } else {
-        const backupTrial = stageTrialConfig(dir, "backup", backupText)
-        const backupResult: { ok: true; tunnel: WarpTunnel } | Failure = backupTrial.ok
-          ? await startProxyAcrossEndpoints(
+    // First try Cloudflare's same-registration key rotation (`usque enroll
+    // --regen-key`), which mirrors `warp-cli tunnel rotate-keys`: it PATCHes
+    // the existing device and often yields a fresh /64 without registering a
+    // new account, including while fresh registration is rate-limited.
+    if (previousText && isUsqueConfigKeyRotatable(previousText)) {
+      let sourceText = previousText
+      for (let attempt = 1; attempt <= MAX_IN_PLACE_KEY_ROTATIONS; attempt++) {
+        if (cancelled()) return cancelledOutcome(keptPrevious())
+        step(attempt === 1 ? "rotate usque device key" : `rotate usque device key attempt=${attempt}`)
+        const lock = await acquireRegistrationLock(dir)
+        if (!lock.ok) {
+          log(`[masque] registration lock busy during key rotation: ${lock.error}`)
+          step(`device key rotation skipped step=register error=${lock.error}`)
+          break
+        }
+        let rotated: { ok: true; configText: string } | Failure
+        try {
+          if (cancelled()) return cancelledOutcome(keptPrevious())
+          try {
+            writeFileSync(rotatePath, sourceText, { encoding: "utf8", mode: 0o600 })
+            rotated = await regenerateUsqueDeviceKey(deps.usque, rotatePath, log, {
+              cancelled: options.cancelled,
+            })
+          } catch (error) {
+            rotated = {
+              ok: false,
+              step: "config",
+              error: `could not prepare MASQUE rotated config: ${error instanceof Error ? error.message : String(error)}`,
+            }
+          }
+        } finally {
+          lock.release()
+        }
+        if (!rotated.ok) {
+          rmSync(rotatePath, { force: true })
+          if (rotated.step === "cancelled" || cancelled()) return cancelledOutcome(keptPrevious())
+          step(`device key rotation failed step=${rotated.step} error=${rotated.error}`)
+          break
+        }
+        rekeyed = true
+        sourceText = rotated.configText
+        lastRotatedText = rotated.configText
+        if (!stoppedCurrent) {
+          step("stop current tunnel")
+          await stopSupervisedPid(pidFile)
+          removePidFile(pidFile)
+          stoppedCurrent = true
+        }
+        if (cancelled()) return cancelledOutcome()
+        const rotatedTrial = stageTrialConfig(dir, "rotated", lastRotatedText)
+        const rotatedResult: { ok: true; tunnel: WarpTunnel } | Failure = rotatedTrial.ok
+          ? await startProxyAcrossEndpointsWithReconnect(
               deps.usque,
               options,
               dir,
-              backupTrial.configPath,
-              "backup",
+              rotatedTrial.configPath,
+              "rotated-key",
               log,
               rejectIdentity,
             )
-          : { ok: false, step: "config", error: backupTrial.error, retryable: true }
-        if (backupResult.ok) {
-          promoteConfig(dir, backupText)
-          return rotationResult(ipBefore, backupResult.tunnel, steps)
+          : { ok: false, step: "config", error: rotatedTrial.error, retryable: true }
+        if (rotatedResult.ok) {
+          promoteConfig(dir, lastRotatedText)
+          return rotationResult(ipBefore, rotatedResult.tunnel, steps)
         }
         rollbackConfig(cachedPath, cachedText)
-        if (backupResult.step === "cancelled" || cancelled()) return cancelledOutcome()
-        if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
-        if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
-        step(`backup identity failed step=${backupResult.step} error=${backupResult.error}`)
+        if (rotatedResult.step === "cancelled" || cancelled()) return cancelledOutcome()
+        if (isIdentityFailure(rotatedResult)) identityFailure = rotatedResult
+        if (rotatedResult.retryAfterMs !== undefined) retryAfterMs = rotatedResult.retryAfterMs
+        step(`rotated profile failed step=${rotatedResult.step} error=${rotatedResult.error}`)
+        // Another key rotation only helps when Cloudflare rejected the identity;
+        // a tunnel/config failure will not be fixed by enrolling another key.
+        if (!isIdentityFailure(rotatedResult)) break
       }
     }
 
-    if (cancelled()) return cancelledOutcome()
-    if (restorePath) {
-      step("restore previous identity")
-      const restored = await startProxyAcrossEndpoints(deps.usque, options, dir, restorePath, "previous", log)
-      if (restored.ok) {
-        if (previousText) promoteConfig(dir, previousText)
-        const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
-        return restoredWarpRotation(
-          ipBefore,
-          restored.tunnel,
-          identityFailure ?? firstFailure,
-          retryAfterMs,
-          steps,
-          restoredRejection,
+    if (cancelled()) return cancelledOutcome(keptPrevious())
+
+    step("register fresh usque identity")
+    const fresh = await registerIdentity(deps.usque, dir, "fresh", log, options.cancelled)
+    if (!fresh.ok) {
+      rmSync(tempConfigPath(dir, "fresh"), { force: true })
+      if (cancelled() || fresh.step === "cancelled") return cancelledOutcome(keptPrevious())
+      step(`register failed step=${fresh.step} error=${fresh.error}`)
+      return {
+        status: "failed",
+        step: fresh.step,
+        error: fresh.error,
+        ip_before: ipBefore,
+        steps,
+        ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+        ...(keptPrevious() ? { keptPrevious: true } : {}),
+      }
+    }
+    const freshText = readConfigText(fresh.configPath)
+    rmSync(fresh.configPath, { force: true })
+    if (!freshText) {
+      const failure = {
+        ok: false as const,
+        step: "register",
+        error: "usque register did not produce a usable config",
+        retryable: true,
+      }
+      step(`register failed step=${failure.step} error=${failure.error}`)
+      return {
+        status: "failed",
+        step: failure.step,
+        error: failure.error,
+        ip_before: ipBefore,
+        steps,
+        ...(keptPrevious() ? { keptPrevious: true } : {}),
+      }
+    }
+
+    try {
+      if (!stoppedCurrent) {
+        step("stop current tunnel")
+        await stopSupervisedPid(pidFile)
+        removePidFile(pidFile)
+        stoppedCurrent = true
+      }
+      if (cancelled()) return cancelledOutcome()
+
+      const freshTrial = stageTrialConfig(dir, "fresh", freshText)
+      const freshResult: { ok: true; tunnel: WarpTunnel } | Failure = freshTrial.ok
+        ? await startProxyAcrossEndpointsWithReconnect(
+            deps.usque,
+            options,
+            dir,
+            freshTrial.configPath,
+            "fresh",
+            log,
+            rejectIdentity,
+          )
+        : { ok: false, step: "config", error: freshTrial.error, retryable: true }
+      if (freshResult.ok) {
+        promoteConfig(dir, freshText)
+        return rotationResult(ipBefore, freshResult.tunnel, steps)
+      }
+      rollbackConfig(cachedPath, cachedText)
+      if (freshResult.step === "cancelled" || cancelled()) return cancelledOutcome()
+      firstFailure = freshResult
+      if (isIdentityFailure(freshResult)) identityFailure = freshResult
+      step(`fresh identity failed step=${freshResult.step} error=${freshResult.error}`)
+
+      step("register backup usque identity")
+      const backup = await registerIdentity(deps.usque, dir, "backup", log, options.cancelled)
+      if (!backup.ok) {
+        rmSync(tempConfigPath(dir, "backup"), { force: true })
+        if (cancelled() || backup.step === "cancelled") return cancelledOutcome()
+        if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
+        step(`backup register failed step=${backup.step} error=${backup.error}`)
+      } else {
+        const backupText = readConfigText(backup.configPath)
+        rmSync(backup.configPath, { force: true })
+        if (!backupText) {
+          step("backup register failed step=register error=usque register did not produce a usable config")
+        } else {
+          const backupTrial = stageTrialConfig(dir, "backup", backupText)
+          const backupResult: { ok: true; tunnel: WarpTunnel } | Failure = backupTrial.ok
+            ? await startProxyAcrossEndpointsWithReconnect(
+                deps.usque,
+                options,
+                dir,
+                backupTrial.configPath,
+                "backup",
+                log,
+                rejectIdentity,
+              )
+            : { ok: false, step: "config", error: backupTrial.error, retryable: true }
+          if (backupResult.ok) {
+            promoteConfig(dir, backupText)
+            return rotationResult(ipBefore, backupResult.tunnel, steps)
+          }
+          rollbackConfig(cachedPath, cachedText)
+          if (backupResult.step === "cancelled" || cancelled()) return cancelledOutcome()
+          if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
+          if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
+          step(`backup identity failed step=${backupResult.step} error=${backupResult.error}`)
+        }
+      }
+
+      if (cancelled()) return cancelledOutcome()
+      // After a successful in-place key rotation the old account key is no
+      // longer valid server-side, so restore the latest rotated config instead.
+      const rotatedText = lastRotatedText
+      const restoredRotated = rekeyed && rotatedText !== undefined
+      let restoreText = restoredRotated ? rotatedText : previousText
+      let restoreCandidatePath = restorePath
+      if (restoredRotated && rotatedText) {
+        const restoreTrial = stageTrialConfig(dir, "restore", rotatedText)
+        restoreCandidatePath = restoreTrial.ok ? restoreTrial.configPath : undefined
+        if (!restoreTrial.ok) step(`restore rotated config failed step=config error=${restoreTrial.error}`)
+      }
+      if (restoreCandidatePath && restoreText) {
+        step(restoredRotated ? "restore rotated identity" : "restore previous identity")
+        const restored = await startProxyAcrossEndpoints(
+          deps.usque,
+          options,
+          dir,
+          restoreCandidatePath,
+          "previous",
+          log,
+        )
+        if (restored.ok) {
+          promoteConfig(dir, restoreText)
+          const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
+          return restoredWarpRotation(
+            ipBefore,
+            restored.tunnel,
+            identityFailure ?? firstFailure,
+            retryAfterMs,
+            steps,
+            restoredRejection,
+          )
+        }
+        if (restoredRotated) rollbackConfig(cachedPath, cachedText)
+        if (restored.step === "cancelled" || cancelled()) return cancelledOutcome()
+        if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
+        step(
+          `${restoredRotated ? "rotated" : "previous"} identity failed step=${restored.step} error=${restored.error}`,
         )
       }
-      if (restored.step === "cancelled" || cancelled()) return cancelledOutcome()
-      if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
-      step(`previous identity failed step=${restored.step} error=${restored.error}`)
+    } finally {
+      rmSync(tempConfigPath(dir, "fresh"), { force: true })
+      rmSync(tempConfigPath(dir, "backup"), { force: true })
     }
   } finally {
-    rmSync(tempConfigPath(dir, "fresh"), { force: true })
-    rmSync(tempConfigPath(dir, "backup"), { force: true })
+    rmSync(rotatePath, { force: true })
   }
 
   await stopSupervisedPid(pidFile)

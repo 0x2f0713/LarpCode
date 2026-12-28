@@ -47,6 +47,7 @@ describe("WARP endpoint pool", () => {
     expect(WARP_KEEPALIVE_SECS).toBe(15)
     expect(DEFAULT_WARP_ENDPOINT).toBe("engage.cloudflareclient.com:2408")
     expect(WARP_ENDPOINTS.length).toBeGreaterThan(LEGACY_WARP_ENDPOINTS.length)
+    expect(new Set(WARP_ENDPOINTS).size).toBe(WARP_ENDPOINTS.length)
     for (const endpoint of LEGACY_WARP_ENDPOINTS) expect(WARP_ENDPOINTS).toContain(endpoint)
     for (const endpoint of WARP_ENDPOINTS) expect(validWarpEndpoint(endpoint), endpoint).toBe(true)
   })

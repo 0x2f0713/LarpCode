@@ -1,11 +1,18 @@
 import { afterAll, beforeEach, describe, expect, test } from "bun:test"
 import { spawn } from "node:child_process"
+import { createPrivateKey, createPublicKey } from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  ROTATION_ENDPOINT_ATTEMPTS,
   WARP_VERSIONS,
+  WGCF_API_VERSION,
+  generateWireGuardKeyPair,
   parseTrace,
+  parseWgcfAccount,
+  rotateWgcfAccountKey,
+  updateWgcfAccountPrivateKey,
   portTaken,
   probeWarpReadyz,
   probeWarpTrace,
@@ -34,6 +41,7 @@ const envKeys = [
   "LARPCODE_WGCF_BIN",
   "LARPCODE_EGRESS_OWNER",
   "LARPCODE_WARP_ENDPOINTS",
+  "LARPCODE_WARP_UPSTREAM_PROXY",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
@@ -54,6 +62,7 @@ beforeEach(() => {
   delete process.env.LARPCODE_WGCF_BIN
   delete process.env.LARPCODE_EGRESS_OWNER
   delete process.env.LARPCODE_WARP_ENDPOINTS
+  delete process.env.LARPCODE_WARP_UPSTREAM_PROXY
 })
 
 describe("WARP profile and wireproxy config", () => {
@@ -426,6 +435,256 @@ describe("WARP rotation failure honesty", () => {
       ip_before: "203.0.113.55",
     })
     expect(outcome.steps).toEqual(["ip_before=203.0.113.55"])
+  })
+})
+
+describe("WARP same-registration key rotation", () => {
+  const accountToml = [
+    "# saved account",
+    'device_id = "device-123"',
+    'access_token = "token-abc"',
+    'private_key = "old-private-key"',
+    "",
+  ].join("\r\n")
+
+  const savedAccountToml = accountToml
+
+  const fakeResponse = (body: string, status = 200) =>
+    new Response(body, { status, headers: { "content-type": "application/json" } })
+
+  test("parses wgcf account fields from quoted and bare TOML values", () => {
+    expect(parseWgcfAccount(accountToml)).toEqual({
+      deviceId: "device-123",
+      accessToken: "token-abc",
+      privateKey: "old-private-key",
+    })
+    expect(
+      parseWgcfAccount("device_id = bare-id\naccess_token = 'single-token'\nprivate_key = bare-key\n"),
+    ).toEqual({
+      deviceId: "bare-id",
+      accessToken: "single-token",
+      privateKey: "bare-key",
+    })
+    expect(parseWgcfAccount("device_id = \"only-device\"\n")).toBeUndefined()
+    expect(parseWgcfAccount("")).toBeUndefined()
+  })
+
+  test("replaces only private_key while preserving CRLF, comments, and other values", () => {
+    const updated = updateWgcfAccountPrivateKey(accountToml, "new-private-key")
+    expect(updated).toBe(accountToml.replace('"old-private-key"', '"new-private-key"'))
+    expect(updated).toContain("\r\n")
+    expect(updated).toContain("# saved account")
+    expect(parseWgcfAccount(updated!)?.deviceId).toBe("device-123")
+    expect(updateWgcfAccountPrivateKey("device_id = \"x\"\r\n", "key")).toBeUndefined()
+  })
+
+  test("generates a valid X25519 key pair", () => {
+    const pair = generateWireGuardKeyPair()
+    const decode = (value: string) =>
+      Buffer.from(value.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""), "base64url")
+    expect(decode(pair.privateKey)).toHaveLength(32)
+    expect(decode(pair.publicKey)).toHaveLength(32)
+    const toBase64Url = (value: string) => value.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
+    const priv = createPrivateKey({
+      key: {
+        kty: "OKP",
+        crv: "X25519",
+        d: toBase64Url(pair.privateKey),
+        x: toBase64Url(pair.publicKey),
+      },
+      format: "jwk",
+    })
+    const pub = createPublicKey(priv).export({ format: "jwk" }) as { x?: string }
+    expect(Buffer.from(pub.x ?? "", "base64url").toString("base64")).toBe(pair.publicKey)
+    expect(generateWireGuardKeyPair().privateKey).not.toBe(pair.privateKey)
+  })
+
+  test("PATCHes the existing device registration and updates the saved account", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = []
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), init })
+      return fakeResponse(JSON.stringify({ success: true, result: {} }))
+    }) as unknown as typeof fetch
+    const logs: string[] = []
+    const result = await rotateWgcfAccountKey(accountToml, {
+      fetchImpl,
+      log: (line) => logs.push(line),
+    })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error("expected rotation to succeed")
+    expect(result.privateKey).not.toBe("old-private-key")
+    expect(result.accountText).toBe(accountToml.replace('"old-private-key"', `"${result.privateKey}"`))
+    expect(result.accountText).toContain("\r\n")
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe(`https://api.cloudflareclient.com/${WGCF_API_VERSION}/reg/device-123`)
+    expect(calls[0]!.init?.method).toBe("PATCH")
+    const headers = new Headers(calls[0]!.init?.headers)
+    expect(headers.get("authorization")).toBe("Bearer token-abc")
+    expect(headers.get("user-agent")).toBe("1.1.1.1/6.38.9-5641 (Android 16.0.0)")
+    expect(headers.get("cf-client-version")).toBe("a-6.38.9-5641")
+    expect(headers.get("content-type")).toBe("application/json")
+    expect(JSON.parse(String(calls[0]!.init?.body))).toEqual({
+      key: result.publicKey,
+      key_type: "curve25519",
+      tunnel_type: "wireguard",
+    })
+    expect(logs.some((line) => line.includes("PATCH device key"))).toBe(true)
+  })
+
+  test("leaves the account unchanged and reports the failure on HTTP errors or rejections", async () => {
+    const httpFailure = (async () => fakeResponse("device not found", 404)) as unknown as typeof fetch
+    const failed = await rotateWgcfAccountKey(accountToml, { fetchImpl: httpFailure })
+    expect(failed).toMatchObject({ ok: false, step: "key-rotate" })
+    if (failed.ok) throw new Error("expected failure")
+    expect(failed.error).toContain("HTTP 404")
+    expect("accountText" in failed).toBe(false)
+
+    const rejected = (async () =>
+      fakeResponse(JSON.stringify({ success: false, errors: [{ message: "bad key" }] }), 200)) as unknown as typeof fetch
+    const rejectedResult = await rotateWgcfAccountKey(accountToml, { fetchImpl: rejected })
+    expect(rejectedResult).toMatchObject({ ok: false, step: "key-rotate" })
+    if (!rejectedResult.ok) expect(rejectedResult.error).toContain("rejected")
+  })
+
+  test("rejects malformed accounts and pre-cancelled calls without issuing a request", async () => {
+    let calls = 0
+    const fetchImpl = (async () => {
+      calls += 1
+      return fakeResponse("{}")
+    }) as unknown as typeof fetch
+
+    const missing = await rotateWgcfAccountKey("device_id = \"only\"\r\n", { fetchImpl })
+    expect(missing).toMatchObject({ ok: false, step: "key-rotate" })
+    const cancelled = await rotateWgcfAccountKey(accountToml, {
+      fetchImpl,
+      cancelled: () => true,
+    })
+    expect(cancelled).toMatchObject({ ok: false, step: "cancelled", retryable: true })
+    expect(calls).toBe(0)
+  })
+
+  test("tries more rotation endpoints than the normal setup budget", () => {
+    expect(ROTATION_ENDPOINT_ATTEMPTS).toBe(8)
+  })
+
+  const writeFakeBinaries = (dir: string, tag: string) => {
+    fs.mkdirSync(dir, { recursive: true })
+    const fakeWireproxy = path.join(root, `wireproxy-${tag}.exe`)
+    const fakeWgcf = path.join(root, `wgcf-${tag}.exe`)
+    fs.writeFileSync(fakeWireproxy, "not an executable")
+    fs.writeFileSync(fakeWgcf, "not an executable")
+    process.env.LARPCODE_WIREPROXY_BIN = fakeWireproxy
+    process.env.LARPCODE_WGCF_BIN = fakeWgcf
+    return { fakeWireproxy, fakeWgcf }
+  }
+
+  test("falls back to fresh registration when key rotation fails without stopping or mutating state", async () => {
+    const owner = "owner-rekey-api-fail"
+    const dir = path.join(larpcodeDataDir(), "egress", owner, "warp")
+    fs.rmSync(dir, { recursive: true, force: true })
+    writeFakeBinaries(dir, "rekey-api-fail")
+    const profile = "[Interface]\nPrivateKey = old-private-key\n\n[Peer]\nEndpoint = 162.159.192.1:2408\n"
+    fs.writeFileSync(path.join(dir, "wgcf-account.toml"), savedAccountToml)
+    fs.writeFileSync(path.join(dir, "wgcf-profile.conf"), profile)
+    let fetchCalls = 0
+    const keyRotateFetch = (async () => {
+      fetchCalls += 1
+      return fakeResponse("keep out", 403)
+    }) as unknown as typeof fetch
+
+    const outcome = await rotateWarp({
+      owner,
+      ipBefore: "203.0.113.55",
+      skipDependencies: true,
+      keyRotateFetch,
+      log: () => undefined,
+      readyTimeoutMs: 500,
+      traceTimeoutMs: 500,
+    })
+    expect(outcome.status).toBe("failed")
+    if (outcome.status !== "failed") throw new Error("expected failed outcome")
+    expect(fetchCalls).toBe(1)
+    expect(outcome.steps).toContain("rotate wgcf device key")
+    expect(outcome.steps.some((line) => line.includes("device key rotation failed step=key-rotate"))).toBe(true)
+    expect(outcome.steps).toContain("register fresh wgcf identity")
+    expect(outcome.steps).not.toContain("stop current tunnel")
+    expect(outcome.keptPrevious).toBeUndefined()
+    expect(fs.readFileSync(path.join(dir, "wgcf-account.toml"), "utf8")).toBe(savedAccountToml)
+    expect(fs.readFileSync(path.join(dir, "wgcf-profile.conf"), "utf8")).toBe(profile)
+    for (const name of [
+      "wgcf-account.rotate.toml",
+      "wgcf-profile.rotate.conf",
+      "wgcf-account.fresh.toml",
+      "wgcf-profile.fresh.conf",
+    ]) {
+      expect(fs.existsSync(path.join(dir, name)), name).toBe(false)
+    }
+  })
+
+  test("does not promote a rotated key when the generated profile cannot be verified", async () => {
+    const owner = "owner-rekey-generate-fail"
+    const dir = path.join(larpcodeDataDir(), "egress", owner, "warp")
+    fs.rmSync(dir, { recursive: true, force: true })
+    writeFakeBinaries(dir, "rekey-generate-fail")
+    const profile = "[Interface]\nPrivateKey = old-private-key\n\n[Peer]\nEndpoint = 162.159.192.1:2408\n"
+    fs.writeFileSync(path.join(dir, "wgcf-account.toml"), savedAccountToml)
+    fs.writeFileSync(path.join(dir, "wgcf-profile.conf"), profile)
+    let fetchCalls = 0
+    const keyRotateFetch = (async () => {
+      fetchCalls += 1
+      return fakeResponse(JSON.stringify({ success: true }))
+    }) as unknown as typeof fetch
+
+    const outcome = await rotateWarp({
+      owner,
+      ipBefore: "203.0.113.55",
+      skipDependencies: true,
+      keyRotateFetch,
+      log: () => undefined,
+      readyTimeoutMs: 500,
+      traceTimeoutMs: 500,
+    })
+    expect(outcome.status).toBe("failed")
+    if (outcome.status !== "failed") throw new Error("expected failed outcome")
+    expect(fetchCalls).toBe(1)
+    expect(outcome.steps).toContain("rotate wgcf device key")
+    expect(outcome.steps.some((line) => line.includes("rotated profile generation failed"))).toBe(true)
+    expect(outcome.steps).not.toContain("stop current tunnel")
+    expect(fs.readFileSync(path.join(dir, "wgcf-account.toml"), "utf8")).toBe(savedAccountToml)
+    expect(fs.readFileSync(path.join(dir, "wgcf-profile.conf"), "utf8")).toBe(profile)
+    expect(fs.existsSync(path.join(dir, "wgcf-account.rotate.toml"))).toBe(false)
+    expect(fs.existsSync(path.join(dir, "wgcf-profile.rotate.conf"))).toBe(false)
+  })
+
+  test("skips native key rotation when an upstream proxy is configured", async () => {
+    const owner = "owner-rekey-upstream-proxy"
+    const dir = path.join(larpcodeDataDir(), "egress", owner, "warp")
+    fs.rmSync(dir, { recursive: true, force: true })
+    writeFakeBinaries(dir, "rekey-upstream-proxy")
+    process.env.LARPCODE_WARP_UPSTREAM_PROXY = "http://127.0.0.1:8080"
+    fs.writeFileSync(path.join(dir, "wgcf-account.toml"), savedAccountToml)
+    fs.writeFileSync(path.join(dir, "wgcf-profile.conf"), "[Interface]\n[Peer]\nEndpoint = 162.159.192.1:2408\n")
+    let fetchCalls = 0
+    const keyRotateFetch = (async () => {
+      fetchCalls += 1
+      return fakeResponse(JSON.stringify({ success: true }))
+    }) as unknown as typeof fetch
+    const logs: string[] = []
+
+    const outcome = await rotateWarp({
+      owner,
+      ipBefore: "203.0.113.55",
+      skipDependencies: true,
+      keyRotateFetch,
+      log: (line) => logs.push(line),
+      readyTimeoutMs: 500,
+      traceTimeoutMs: 500,
+    })
+    expect(outcome.status).toBe("failed")
+    expect(fetchCalls).toBe(0)
+    expect(outcome.steps).not.toContain("rotate wgcf device key")
+    expect(outcome.steps).toContain("register fresh wgcf identity")
+    expect(logs.some((line) => line.includes("skipping in-place key rotation"))).toBe(true)
   })
 })
 
