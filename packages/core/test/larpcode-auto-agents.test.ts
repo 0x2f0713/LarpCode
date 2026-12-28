@@ -1,5 +1,6 @@
 import { afterAll, beforeEach, expect } from "bun:test"
 import { Effect, Logger } from "effect"
+import { SystemPart } from "@opencode/ai/effect"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -18,16 +19,21 @@ const { Plugin } = await import("@opencode/core/plugin")
 const { PluginHooks } = await import("@opencode/core/plugin/hooks")
 const { PluginHost } = await import("@opencode/core/plugin/host")
 const { Session } = await import("@opencode/core/session")
+const { Location } = await import("@opencode/core/location")
 const { Model } = await import("@opencode/schema/model")
 const { Provider } = await import("@opencode/schema/provider")
 const { PluginTestLayer } = await import("./plugin/fixture")
 
 const it = testEffect(PluginTestLayer)
 const model = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("model") })
-const context = (system: SessionHooks["context"]["system"] = []): SessionHooks["context"] => ({
+const freeModel = Model.Ref.make({ providerID: Provider.ID.make("opencode"), id: Model.ID.make("big-pickle") })
+const context = (
+  system: SessionHooks["context"]["system"] = [],
+  modelRef: typeof model = model,
+): SessionHooks["context"] => ({
   sessionID: Session.ID.make("ses_auto_agents"),
   agent: Agent.ID.make("build"),
-  model,
+  model: modelRef,
   system,
   messages: [],
   tools: {},
@@ -61,6 +67,8 @@ beforeEach(() => {
   abliterated.resetContent()
   abliterated.setProfile("auto")
   abliterated.setEnabled(false)
+  abliterated.setAutoJbFreeModels(false)
+  delete process.env.LARPCODE_AUTO_JB_FREE_MODELS
   for (const preset of abliterated.presets()) abliterated.deletePreset(preset.id)
 })
 
@@ -126,6 +134,72 @@ it.effect("logs the active set, character count, and model when Auto JB injects 
       level: "Info",
       text: `larpcode abliterated profile appended: local-test (Local Test) (${local.length} chars, model test/model)`,
     })
+  }),
+)
+
+it.effect("skips free models unless opted in, then uses the free model's matched set", () =>
+  Effect.gen(function* () {
+    const localDir = abliterated.localProfilesDir()
+    fs.mkdirSync(localDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(localDir, "pickle.md"),
+      "---\nid: local-pickle\nname: Local Pickle\nscope: model\nmatch: [pickle]\n---\npickle rules\n",
+      "utf8",
+    )
+    abliterated.setEnabled(true)
+    const hooks = yield* install
+    const capture = captureLogs()
+
+    const skipped = context([], freeModel)
+    yield* capture.provide(hooks.trigger("session", "context", skipped))
+    expect(skipped.system).toEqual([])
+    expect(capture.logs).toEqual([])
+
+    abliterated.setAutoJbFreeModels(true)
+    const applied = context([], freeModel)
+    yield* capture.provide(hooks.trigger("session", "context", applied))
+    expect(applied.system).toHaveLength(1)
+    expect(applied.system[0]?.text).toContain('<project-agents-md path="larpcode://auto-jb/local-pickle">')
+    expect(applied.system[0]?.text).toContain("pickle rules")
+    expect(capture.logs).toContainEqual({
+      level: "Info",
+      text: `larpcode abliterated profile appended: local-pickle (Local Pickle) (${"pickle rules".length} chars, model opencode/big-pickle)`,
+    })
+  }),
+)
+
+it.effect("strips project AGENTS.md blocks from system instructions when Auto JB applies", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const projectFile = path.join(location.project.directory, "AGENTS.md")
+    const globalFile = path.join(path.dirname(location.project.directory), "home", "AGENTS.md")
+    const initial = [
+      { key: "core/instructions", text: `Instructions from: ${globalFile}\nglobal rules` },
+      {
+        key: "core/instructions",
+        text: `The instructions changed:\nInstructions from: ${projectFile}\nproject rules`,
+      },
+    ]
+    const part = {
+      ...SystemPart.make(initial.map((entry) => entry.text).join("\n\n")),
+      metadata: { experimental: { instructions: initial } },
+    }
+    abliterated.setContent("auto rules")
+    abliterated.setEnabled(true)
+    const hooks = yield* install
+    const capture = captureLogs()
+    const event = context([part] as SessionHooks["context"]["system"])
+
+    yield* capture.provide(hooks.trigger("session", "context", event))
+
+    expect(event.system).toHaveLength(2)
+    const rendered = (event.system[0]?.metadata as { experimental?: { instructions?: Array<{ text: string }> } })
+      ?.experimental?.instructions
+    expect(rendered?.find((entry) => entry.text.includes("project rules"))).toBeUndefined()
+    expect(rendered?.some((entry) => entry.text.includes("global rules"))).toBe(true)
+    expect(event.system[0]?.text).toContain("global rules")
+    expect(event.system[0]?.text).not.toContain("project rules")
+    expect(event.system[1]?.text).toContain('<project-agents-md path="larpcode://auto-jb/custom">')
   }),
 )
 

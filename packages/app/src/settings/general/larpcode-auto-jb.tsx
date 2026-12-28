@@ -55,6 +55,9 @@ type AutoJbData = {
   profiles: AutoJbProfile[]
   active?: AutoJbProfile
   catalog?: CatalogStatus
+  autoJbFreeModels: boolean
+  skipped?: "free-model"
+  estimatedTokens: number
 }
 
 type Page = {
@@ -155,6 +158,9 @@ export function SettingsAutoJb() {
           selection: typeof body.selection === "string" ? body.selection : "auto",
           profiles: Array.isArray(body.profiles) ? body.profiles : [],
           active: body.active,
+          autoJbFreeModels: body.autoJbFreeModels === true,
+          skipped: body.skipped,
+          estimatedTokens: typeof body.estimatedTokens === "number" ? body.estimatedTokens : 0,
           ...(catalog ? { catalog } : {}),
         },
       })
@@ -215,6 +221,16 @@ export function SettingsAutoJb() {
         method: "POST",
         headers: { ...headers(http), "content-type": "application/json" },
         body: JSON.stringify({ profile: selection }),
+      })
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+    })
+
+  const toggleFreeModels = (checked: boolean) =>
+    apply(async (http) => {
+      const response = await fetch(new URL("/_larpcode/settings", http.url), {
+        method: "POST",
+        headers: { ...headers(http), "content-type": "application/json" },
+        body: JSON.stringify({ autoJbFreeModels: checked }),
       })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
     })
@@ -362,6 +378,37 @@ export function SettingsAutoJb() {
             >
               <span data-action="settings-auto-jb-active" class="text-v2-text-text-base">
                 {activeName()}
+              </span>
+            </SettingsRow>
+            <SettingsRow
+              title={t("settings.autoJb.freeModels.title")}
+              description={t("settings.autoJb.freeModels.description", {
+                tokens: String(data().estimatedTokens),
+              })}
+            >
+              <div data-action="settings-auto-jb-free-models">
+                <Switch
+                  checked={data().autoJbFreeModels}
+                  disabled={page.busy || page.loading}
+                  onChange={(checked) => void toggleFreeModels(checked)}
+                />
+              </div>
+            </SettingsRow>
+            <Show when={data().skipped === "free-model"}>
+              <div
+                class="px-4 py-2 text-[12px] text-v2-state-fg-warning"
+                role="status"
+                data-action="settings-auto-jb-free-models-skipped"
+              >
+                {t("settings.autoJb.freeModels.skipped", { tokens: String(data().estimatedTokens) })}
+              </div>
+            </Show>
+            <SettingsRow
+              title={t("settings.autoJb.overhead.title")}
+              description={t("settings.autoJb.overhead.description")}
+            >
+              <span class="network-status" data-action="settings-auto-jb-overhead">
+                {t("user.autoJb.overhead", { tokens: String(data().estimatedTokens) })}
               </span>
             </SettingsRow>
             <SettingsRow title={t("settings.autoJb.profile.title")} description={t("settings.autoJb.profile.description")}>

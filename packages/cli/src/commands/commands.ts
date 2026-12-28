@@ -472,6 +472,72 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         Spec.make("stop", {
           description: "Stop the tunnel; the selected mode stays saved",
         }),
+        Spec.make("logs", {
+          description: "Show the persistent network diagnostics log",
+          params: {
+            tail: Flag.Int("tail").pipe(
+              Flag.withDescription("Number of trailing log lines to show"),
+              Flag.withDefault(200),
+            ),
+            json: Flag.Boolean("json").pipe(
+              Flag.withDescription("Output log lines as JSON"),
+              Flag.withDefault(false),
+            ),
+            copy: Flag.Boolean("copy").pipe(
+              Flag.withDescription("Copy the log lines to the clipboard"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+        Spec.make("report", {
+          description: "Build a redacted debug report for troubleshooting",
+          params: {
+            out: Flag.String("out").pipe(
+              Flag.withDescription("Write the report to a file"),
+              Flag.optional,
+            ),
+            includeBridges: Flag.Boolean("include-bridges").pipe(
+              Flag.withDescription("Include raw bridge lines instead of redacting them"),
+              Flag.withDefault(false),
+            ),
+            copy: Flag.Boolean("copy").pipe(
+              Flag.withDescription("Copy the report to the clipboard"),
+              Flag.withDefault(false),
+            ),
+          },
+        }),
+        Spec.make("bridges", {
+          description: "Manage Tor bridge lines",
+          commands: [
+            Spec.make("list", {
+              description: "List saved Tor bridges",
+            }),
+            Spec.make("add", {
+              description: "Add one or more Tor bridge lines",
+              params: {
+                bridge: Argument.String("bridge").pipe(
+                  Argument.withDescription("Bridge line(s) to add"),
+                  Argument.variadic({ min: 1 }),
+                ),
+              },
+            }),
+            Spec.make("remove", {
+              description: "Remove a saved Tor bridge by 1-based index, or all",
+              params: {
+                index: Argument.String("index").pipe(Argument.withDescription("1-based bridge index or 'all'")),
+              },
+            }),
+            Spec.make("import", {
+              description: "Replace saved Tor bridges with the lines from a file",
+              params: {
+                file: Argument.String("file").pipe(Argument.withDescription("Bridge list file")),
+              },
+            }),
+            Spec.make("test", {
+              description: "Validate Tor bridge lines, transport binaries, and the generated torrc",
+            }),
+          ],
+        }),
       ],
     }),
     Spec.make("mini", {

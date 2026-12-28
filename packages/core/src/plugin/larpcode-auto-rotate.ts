@@ -15,6 +15,7 @@ import {
   type EgressMode,
   type EgressSnapshot,
 } from "@opencode/util/larpcode-egress-state"
+import { TRACE_VERIFY_TIMEOUT_MS, waitForWarpTrace } from "@opencode/util/larpcode-warp"
 import { Cause, Effect, Exit } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -22,6 +23,7 @@ import { burnCurrentEgressIp, burnEgressIp, rotateEgress, type RotationOutcome }
 import { resetUsageAndRotate } from "../larpcode-usage-reset.js"
 import { Database } from "../database/database.js"
 import { SessionExecution } from "../session/execution.js"
+import { clearLocalLimitState } from "../larpcode-limit-state.js"
 
 // LarpCode auto-rotate on opencode.ai free-pool refusal.
 //
@@ -102,8 +104,12 @@ export const AUTO_SETTLE_POLL_MS = 100
 export const AUTO_PARTICIPANT_CAP = 32
 export const AUTO_PARENT_MAX_DEPTH = 16
 export const AUTO_PROMPT_TEXT = "continue"
+export const IP_COOLDOWN_MS = 10 * 60_000
+export const TURN_LATCH_MS = 10 * 60_000
+export const TRACE_VERIFY_WAIT_MS = TRACE_VERIFY_TIMEOUT_MS
 
 export type ProbeState = "ok" | "limit" | "retry" | "unknown" | "failed" | "stopped"
+export type ProbeMode = "none" | "pool"
 
 export type AutoRotateOutcome = RotationOutcome & {
   readonly probe?: ProbeState
@@ -155,6 +161,9 @@ export type AutoRotateTiming = {
   readonly autoSettlePollMs: number
   readonly autoParticipantCap: number
   readonly autoParentMaxDepth: number
+  readonly probeMode: ProbeMode
+  readonly ipCooldownMs: number
+  readonly turnLatchMs: number
 }
 
 const DEFAULT_TIMING: AutoRotateTiming = {
@@ -193,9 +202,17 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   autoSettlePollMs: AUTO_SETTLE_POLL_MS,
   autoParticipantCap: AUTO_PARTICIPANT_CAP,
   autoParentMaxDepth: AUTO_PARENT_MAX_DEPTH,
+  probeMode: "none",
+  ipCooldownMs: IP_COOLDOWN_MS,
+  turnLatchMs: TURN_LATCH_MS,
 }
 
-let timing: AutoRotateTiming = { ...DEFAULT_TIMING }
+function defaultProbeMode(): ProbeMode {
+  const value = process.env.LARPCODE_AUTO_ROTATE_PROBE?.trim().toLowerCase()
+  return value === "1" || value === "true" || value === "yes" || value === "on" ? "pool" : "none"
+}
+
+let timing: AutoRotateTiming = { ...DEFAULT_TIMING, probeMode: defaultProbeMode() }
 
 type ProbeContext = Pick<PluginContext, "session">
 
@@ -227,6 +244,19 @@ type RoundResult = {
 
 type EffectResult<A> = { readonly ok: true; readonly value: A } | { readonly ok: false; readonly error: unknown }
 
+type TurnLatchEntry = {
+  readonly model?: string
+  readonly at: number
+  rotated: boolean
+}
+
+type TraceCheck = {
+  readonly ok: boolean
+  readonly ip?: string
+  readonly warpOn?: boolean
+  readonly error?: string
+}
+
 const state = {
   generation: 0,
   last: 0,
@@ -243,6 +273,9 @@ const state = {
   probing: new Set<string>(),
   probeDone: new Map<string, number>(),
   probeModel: undefined as Model.Ref | undefined,
+  turnLatch: new Map<string, TurnLatchEntry>(),
+  ipCooldown: new Map<string, number>(),
+  roundSessions: new Set<string>(),
 }
 
 type ProbeLastSpent = {
@@ -271,6 +304,7 @@ let probeStore: ProbeStore | undefined
 
 const sleepers = new Set<() => void>()
 let rotateOverride: (() => Promise<RotationOutcome>) | undefined
+let traceOverride: ((proxyHttpUrl: string) => Promise<TraceCheck>) | undefined
 let controllerFailure: string | undefined
 
 type AutoResetServices = {
@@ -321,6 +355,10 @@ function plainSleep(ms: number): Promise<void> {
     const timer = setTimeout(resolve, ms)
     ;(timer as unknown as { unref?: () => void }).unref?.()
   })
+}
+
+function diag(line: string): void {
+  writeDiag(`[auto-rotate] ${line}`)
 }
 
 function cancellableSleep(ms: number): Promise<boolean> {
@@ -449,13 +487,53 @@ function pruneProbeDone(current: number): void {
   }
 }
 
+function pruneTurnLatch(current: number): void {
+  for (const [id, entry] of state.turnLatch) {
+    if (current - entry.at >= timing.turnLatchMs) state.turnLatch.delete(id)
+  }
+}
+
+function pruneIpCooldown(current: number): void {
+  for (const [key, until] of state.ipCooldown) {
+    if (until <= current) state.ipCooldown.delete(key)
+  }
+}
+
+function ipCooldownKey(sessionID: string, identity: string): string {
+  return `${sessionID}\u0000${identity}`
+}
+
+function noteIpCooldown(sessionID: string, identity: string | undefined, current = Date.now()): void {
+  if (!sessionID || !identity || timing.ipCooldownMs <= 0) return
+  const key = ipCooldownKey(sessionID, identity)
+  const until = current + timing.ipCooldownMs
+  if ((state.ipCooldown.get(key) ?? 0) < until) state.ipCooldown.set(key, until)
+}
+
+function ipInCooldown(sessionID: string, identity: string | undefined, current = Date.now()): boolean {
+  if (!sessionID || !identity || timing.ipCooldownMs <= 0) return false
+  const key = ipCooldownKey(sessionID, identity)
+  const until = state.ipCooldown.get(key)
+  if (until === undefined) return false
+  if (until <= current) {
+    state.ipCooldown.delete(key)
+    return false
+  }
+  return true
+}
+
+/** Whether a refusal type names opencode.ai's shared free pool (new or legacy wire name). */
+export function isFreePoolLimit(type: string | undefined): boolean {
+  return type === "provider.free-limit" || type === "provider.shared-pool-limit"
+}
+
 /** Whether a refused provider request should be retried once rotation proves a new address. */
 export function resumeDecision(
   errorType: string,
   outcome: Pick<RotationOutcome, "status"> & { readonly probe?: ProbeState },
   settings: { readonly resumeAfterRotation: boolean; readonly egress: string },
 ): { retry: true; delay: number } | undefined {
-  if (errorType !== "provider.free-limit") return undefined
+  if (!isFreePoolLimit(errorType)) return undefined
   if (!settings.resumeAfterRotation) return undefined
   if (settings.egress === "direct") return undefined
   if (outcome.status === "failed") return undefined
@@ -540,7 +618,7 @@ export function classifyProbeError(error: ProbeError): "limit" | "retry" | "fail
   const type = typeof error?.type === "string" ? error.type : ""
   const message = typeof error?.message === "string" ? error.message.toLowerCase() : ""
   if (
-    type.includes("free-limit") ||
+    isFreePoolLimit(type) ||
     message.includes("free usage limit") ||
     message.includes("rate limit") ||
     message.includes("too many requests")
@@ -640,7 +718,7 @@ function probeVerdict(
     const error = message.error
     if (error && typeof error === "object") {
       const value = error as Record<string, unknown>
-      if (value.type === "provider.free-limit") {
+      if (isFreePoolLimit(typeof value.type === "string" ? value.type : undefined)) {
         const retry =
           typeof value.retryAfterMs === "number" && value.retryAfterMs > 0
             ? value.retryAfterMs
@@ -938,6 +1016,79 @@ async function probeState(ctx: ProbeContext, model: Model.Ref, gen: number, ip: 
   return result
 }
 
+type AddressVerdict =
+  | { readonly ok: true; readonly ip: string }
+  | { readonly ok: false; readonly reason: string; readonly stopped?: boolean }
+
+/**
+ * Wait until the live snapshot shows the selected tunnel ready, without
+ * sending any provider request. Used by the default no-probe rotation path:
+ * a fresh exit is verified from the rotation outcome and the WARP trace.
+ */
+async function waitForVerifiedReadiness(
+  mode: RotationMode,
+  gen: number,
+): Promise<"ready" | "direct" | "mode" | "not-ready" | "stopped"> {
+  const deadline = Date.now() + timing.readinessWaitMs
+  while (gen === state.generation) {
+    const settings = LarpcodeSettings.resolved()
+    if (settings.egress === "direct") return "direct"
+    if (settings.egress !== mode) return "mode"
+    const snapshot = getEgressSnapshot()
+    if (snapshot.mode !== mode) return "mode"
+    if (snapshot.phase === "ready" || snapshot.phase === "active") return "ready"
+    if (snapshot.phase === "failed" || snapshot.phase === "off") return "not-ready"
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return "not-ready"
+    const cancelled = await cancellableSleep(Math.min(timing.readinessPollMs, remaining))
+    if (cancelled) return "stopped"
+  }
+  return "stopped"
+}
+
+async function verifyRotatedAddress(
+  mode: RotationMode,
+  outcome: RotationOutcome,
+  before: ReadonlySet<string>,
+  gen: number,
+): Promise<AddressVerdict> {
+  const ready = await waitForVerifiedReadiness(mode, gen)
+  if (gen !== state.generation || ready === "stopped") return { ok: false, reason: "verification stopped", stopped: true }
+  if (ready === "direct") return { ok: false, reason: "Direct mode has no tunnel to verify." }
+  if (ready === "mode") return { ok: false, reason: `Egress changed while verifying ${mode}.` }
+  if (ready === "not-ready") return { ok: false, reason: "Egress is not ready after rotation." }
+
+  const snapshot = getEgressSnapshot()
+  const candidate = outcome.ip_after ?? snapshot.exitIp ?? ""
+  let identity = canonicalEgressIdentity(candidate)
+  if (!identity) return { ok: false, reason: "Rotation reported no exit address." }
+  if (before.has(identity)) return { ok: false, reason: `Exit address ${identity} was already used this round.` }
+  if (isBurnedIp(identity)) return { ok: false, reason: `Exit address ${identity} is burned.` }
+
+  if (snapshot.mode === "warp" && snapshot.warp?.httpUrl) {
+    let trace: TraceCheck
+    try {
+      trace = traceOverride
+        ? await traceOverride(snapshot.warp.httpUrl)
+        : await waitForWarpTrace(snapshot.warp.httpUrl, TRACE_VERIFY_WAIT_MS)
+    } catch (error) {
+      return { ok: false, reason: `WARP trace failed: ${errorText(error)}` }
+    }
+    if (gen !== state.generation) return { ok: false, reason: "verification stopped", stopped: true }
+    if (!trace.ok) return { ok: false, reason: `WARP trace did not confirm the new exit: ${trace.error ?? "unknown"}` }
+    if (trace.warpOn === false) return { ok: false, reason: "WARP trace reported warp=off." }
+    if (trace.ip) {
+      const traced = canonicalEgressIdentity(trace.ip)
+      if (!traced) return { ok: false, reason: "WARP trace reported an invalid exit address." }
+      if (before.has(traced) || isBurnedIp(traced)) {
+        return { ok: false, reason: `WARP trace still reports spent address ${traced}.` }
+      }
+      identity = traced
+    }
+  }
+  return { ok: true, ip: identity }
+}
+
 function fallbackFailure(mode: RotationMode, error: unknown): RotationOutcome {
   return {
     status: "failed",
@@ -1145,6 +1296,36 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number, mode: RotationM
       if (paused) return paused
       continue
     }
+    if (timing.probeMode === "none") {
+      // Default path: do not spend another anonymous request on a probe chat.
+      // Confirm the tunnel is ready and the exit identity changed, and let a
+      // WARP trace prove the new address before the refused chat is resumed.
+      const verified = await verifyRotatedAddress(mode, outcome, seen, gen)
+      if ((!verified.ok && verified.stopped === true) || gen !== state.generation) return stoppedWith(outcome, "stopped")
+      if (verified.ok) {
+        if (identity) seen.add(identity)
+        seen.add(verified.ip)
+        lastProbe = "unknown"
+        diag(`verified mode=${mode} ip_before=${outcome.ip_before ?? "none"} ip_after=${verified.ip}`)
+        return { ok: true, outcome: { ...outcome, probe: "unknown", tries }, probe: "unknown", tries }
+      }
+      if (identity) seen.add(identity)
+      diag(`verify-failed mode=${mode} ip=${identity ?? "unknown"} reason=${verified.reason}`)
+      lastProbe = "failed"
+      const failedVerify: RotationOutcome = {
+        ...outcome,
+        status: "failed",
+        step: "verify",
+        error: verified.reason,
+      }
+      lastOutcome = failedVerify
+      fails += 1
+      limitStreak = 0
+      if (routeIsSpent(fails, limitStreak, autoRoute)) break
+      const paused = await pauseBeforeNext(failedVerify)
+      if (paused) return paused
+      continue
+    }
     if (identity) seen.add(identity)
     let probe = await probeState(ctx, model, gen, ip)
     if (gen !== state.generation || probe.state === "stopped") return stoppedWith(outcome, "stopped")
@@ -1237,23 +1418,34 @@ function pruneReady(current: number): void {
 }
 
 function settlePending(outcome: AutoRotateOutcome | undefined, mode?: RotationMode): void {
-  if (state.pending.size === 0) return
   const waiters = [...state.pending.values()]
-  state.pending.clear()
   const at = Date.now()
-  for (const waiter of waiters) {
-    if (waiter.settled) continue
-    waiter.settled = true
-    // Never hand a different tunnel's outcome to a waiter: that would resume
-    // the chat under the wrong egress mode.
-    if (outcome && (mode === undefined || waiter.mode === mode)) {
-      state.ready.set(waiter.sessionID, { outcome, mode: waiter.mode, at })
-      waiter.resolve(outcome)
-    } else {
-      waiter.resolve(undefined)
+  if (waiters.length > 0) {
+    state.pending.clear()
+    for (const waiter of waiters) {
+      if (waiter.settled) continue
+      waiter.settled = true
+      // Never hand a different tunnel's outcome to a waiter: that would resume
+      // the chat under the wrong egress mode.
+      if (outcome && (mode === undefined || waiter.mode === mode)) {
+        state.ready.set(waiter.sessionID, { outcome, mode: waiter.mode, at })
+        waiter.resolve(outcome)
+      } else {
+        waiter.resolve(undefined)
+      }
     }
+    pruneReady(at)
   }
-  pruneReady(at)
+  const freshIdentity =
+    outcome && outcome.status !== "failed"
+      ? canonicalEgressIdentity(outcome.ip_after ?? getEgressSnapshot().exitIp)
+      : undefined
+  for (const sessionID of state.roundSessions) {
+    const latch = state.turnLatch.get(sessionID)
+    if (latch && outcome) latch.rotated = true
+    if (freshIdentity) noteIpCooldown(sessionID, freshIdentity, at)
+  }
+  state.roundSessions.clear()
 }
 
 function abandonWaiter(sessionID: string): void {
@@ -1404,6 +1596,7 @@ async function runController(ctx: ProbeContext, gen: number): Promise<void> {
     state.last = Date.now()
     state.streak += 1
     state.roundActive = true
+    diag(`rotate-start mode=${mode} streak=${state.streak} pending=${state.pending.size}`)
     let result: RoundResult
     try {
       result = await rotateUntilAnswer(ctx, gen, mode)
@@ -1413,9 +1606,30 @@ async function runController(ctx: ProbeContext, gen: number): Promise<void> {
     if (gen !== state.generation) return
     if (result.ok) {
       state.retries = 0
+      diag(
+        `rotate-outcome ok=true status=${result.outcome?.status ?? "unknown"} mode=${mode} ` +
+          `probe=${result.probe ?? result.outcome?.probe ?? "unknown"} tries=${result.tries} ` +
+          `ip_before=${result.outcome?.ip_before ?? "none"} ip_after=${result.outcome?.ip_after ?? "none"}`,
+      )
+      try {
+        const cleared = await clearLocalLimitState()
+        diag(
+          `limits-cleared json=${cleared.json_keys} kv=${cleared.kv_keys} ` +
+            `drafts=${cleared.draft_keys} files=${cleared.files}`,
+        )
+      } catch (error) {
+        diag(`limits-clear-failed error=${errorText(error)}`)
+      }
+      if (gen !== state.generation) return
       settlePending(result.outcome, mode)
       return
     }
+    diag(
+      `rotate-outcome ok=false status=${result.outcome?.status ?? "none"} mode=${mode} ` +
+        `probe=${result.probe ?? result.outcome?.probe ?? "unknown"} tries=${result.tries} ` +
+        `step=${result.outcome?.step ?? "none"} rateLimited=${result.rateLimited === true} ` +
+        `paused=${result.paused === true} error=${result.outcome?.error ?? "none"}`,
+    )
     if (result.rateLimited || result.paused) {
       state.rotationRequested = false
       state.retries = 0
@@ -1475,6 +1689,8 @@ function requestRotation(
   pruneReady(current)
   pruneProbeDone(current)
   prunePending(current)
+  pruneTurnLatch(current)
+  pruneIpCooldown(current)
   if (model) state.probeModel = model
   const live = rotationMode(LarpcodeSettings.resolved(), getEgressSnapshot(), {
     allowRotating: state.roundActive,
@@ -1881,6 +2097,7 @@ async function collectAutoResetParticipants(
 export type AutoRotateTestOverrides = {
   readonly timing?: Partial<AutoRotateTiming>
   readonly rotate?: () => Promise<RotationOutcome>
+  readonly traceOverride?: (proxyHttpUrl: string) => Promise<TraceCheck>
   readonly failController?: string
 }
 
@@ -1910,6 +2127,9 @@ function clearAutoRotateState(): void {
   state.ready.clear()
   state.probing.clear()
   state.probeDone.clear()
+  state.turnLatch.clear()
+  state.ipCooldown.clear()
+  state.roundSessions.clear()
   resetProbeStore()
 }
 
@@ -1927,8 +2147,9 @@ export function resetAutoRotateState(): void {
 export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}): void {
   clearAutoRotateState()
   clearAutoResetState()
-  timing = { ...DEFAULT_TIMING, ...overrides.timing }
+  timing = { ...DEFAULT_TIMING, probeMode: defaultProbeMode(), ...overrides.timing }
   rotateOverride = overrides.rotate
+  traceOverride = overrides.traceOverride
   controllerFailure = overrides.failController
 }
 
@@ -1976,14 +2197,45 @@ export const Plugin = define({
           return
         }
 
+        const current = Date.now()
+        pruneTurnLatch(current)
+        pruneIpCooldown(current)
+        const eventModel = (event as { readonly model?: Model.Ref }).model
+        const modelName = eventModel ? modelKey(eventModel) : undefined
+
+        const latched = state.turnLatch.get(sessionID)
+        if (latched && current - latched.at < timing.turnLatchMs) {
+          if (!latched.model || !modelName || latched.model === modelName) {
+            diag(
+              `suppress session=${sessionID} reason=turn-latch model=${modelName ?? "unknown"} ` +
+                `rotated=${latched.rotated}`,
+            )
+            return
+          }
+          // A different model in the same turn is a separate refusal event.
+          state.turnLatch.delete(sessionID)
+        } else if (latched) {
+          state.turnLatch.delete(sessionID)
+        }
+
+        const triggerIdentity = canonicalEgressIdentity(snapshot.exitIp)
+        if (ipInCooldown(sessionID, triggerIdentity, current)) {
+          diag(`suppress session=${sessionID} reason=ip-cooldown ip=${triggerIdentity} mode=${mode}`)
+          abandonWaiter(sessionID)
+          return
+        }
+
+        state.turnLatch.set(sessionID, {
+          ...(modelName ? { model: modelName } : {}),
+          at: current,
+          rotated: false,
+        })
+        if (triggerIdentity) noteIpCooldown(sessionID, triggerIdentity, current)
+        state.roundSessions.add(sessionID)
+        diag(`trigger session=${sessionID} mode=${mode} ip=${triggerIdentity ?? "unknown"} model=${modelName ?? "unknown"}`)
+
         burnCurrentEgressIp("quota limit")
-        requestRotation(
-          ctx,
-          sessionID,
-          (event as { readonly model?: Model.Ref }).model,
-          settings.resumeAfterRotation,
-          mode,
-        )
+        requestRotation(ctx, sessionID, eventModel, settings.resumeAfterRotation, mode)
       }).pipe(Effect.catch(() => Effect.void))
 
     const retry = (event: SessionHooks["retry"]) =>
@@ -1997,7 +2249,7 @@ export const Plugin = define({
           abandonWaiter(sessionID)
           return
         }
-        if (event.error.type !== "provider.free-limit") {
+        if (!isFreePoolLimit(event.error.type)) {
           abandonWaiter(sessionID)
           return
         }
@@ -2020,15 +2272,30 @@ export const Plugin = define({
           const outcome = yield* Effect.promise(() => waitForWaiter(waiter))
           const ready = state.ready.get(sessionID)
           if (ready && ready.outcome === outcome) state.ready.delete(sessionID)
-          if (!outcome) return
+          if (!outcome) {
+            diag(`resume-skipped session=${sessionID} mode=${waiter.mode} reason=no-outcome source=waiter`)
+            return
+          }
           const latest = LarpcodeSettings.resolved()
           const live = getEgressSnapshot()
           if (!latest.resumeAfterRotation || latest.egress !== waiter.mode || live.mode !== waiter.mode) {
+            diag(`resume-skipped session=${sessionID} mode=${waiter.mode} reason=mode-changed source=waiter`)
             abandonWaiter(sessionID)
             return
           }
           const decision = resumeDecision(event.error.type, outcome, latest)
-          if (decision) event.decision = decision
+          if (decision) {
+            event.decision = decision
+            diag(
+              `resume session=${sessionID} mode=${waiter.mode} status=${outcome.status} ` +
+                `probe=${outcome.probe ?? "unknown"} source=waiter`,
+            )
+          } else {
+            diag(
+              `resume-skipped session=${sessionID} mode=${waiter.mode} status=${outcome.status} ` +
+                `probe=${outcome.probe ?? "unknown"} source=waiter`,
+            )
+          }
           return
         }
         const mode = rotationMode(settings, snapshot)
@@ -2044,10 +2311,38 @@ export const Plugin = define({
         }
         state.ready.delete(sessionID)
         const decision = resumeDecision(event.error.type, ready.outcome, settings)
-        if (decision) event.decision = decision
+        if (decision) {
+          event.decision = decision
+          diag(
+            `resume session=${sessionID} mode=${ready.mode} status=${ready.outcome.status} ` +
+              `probe=${ready.outcome.probe ?? "unknown"} source=ready`,
+          )
+        } else {
+          diag(
+            `resume-skipped session=${sessionID} mode=${ready.mode} status=${ready.outcome.status} ` +
+              `probe=${ready.outcome.probe ?? "unknown"} source=ready`,
+          )
+        }
+      }).pipe(Effect.catch(() => Effect.void))
+
+    const prompt = (event: SessionHooks["prompt"]) =>
+      Effect.sync(() => {
+        const sessionID = String(event.sessionID)
+        state.turnLatch.delete(sessionID)
+        state.ready.delete(sessionID)
+        diag(`reset session=${sessionID} reason=prompt`)
+      }).pipe(Effect.catch(() => Effect.void))
+
+    const idle = (event: SessionHooks["experimental.idle"]) =>
+      Effect.sync(() => {
+        const sessionID = String(event.sessionID)
+        state.turnLatch.delete(sessionID)
+        diag(`reset session=${sessionID} reason=idle`)
       }).pipe(Effect.catch(() => Effect.void))
 
     yield* ctx.session.hook("http.response", hook)
     yield* ctx.session.hook("retry", retry)
+    yield* ctx.session.hook("prompt", prompt)
+    yield* ctx.session.hook("experimental.idle", idle)
   }),
 })

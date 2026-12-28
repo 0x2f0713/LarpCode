@@ -337,6 +337,7 @@ describe("auto-rotate decision helpers", () => {
 
   test("classifyProbeError separates limit, transport retry, and other failures", () => {
     expect(plugin.classifyProbeError({ type: "provider.free-limit" })).toBe("limit")
+    expect(plugin.classifyProbeError({ type: "provider.shared-pool-limit" })).toBe("limit")
     expect(plugin.classifyProbeError({ message: "Free Usage Limit reached" })).toBe("limit")
     expect(plugin.classifyProbeError({ message: "rate limit" })).toBe("limit")
     expect(plugin.classifyProbeError({ message: "Too Many Requests" })).toBe("limit")

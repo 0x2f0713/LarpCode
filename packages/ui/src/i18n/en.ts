@@ -88,6 +88,11 @@ const source = {
   "ui.sessionTurn.freeLimit.title": "You've used today's free messages.",
   "ui.sessionTurn.freeLimit.lineReset": "You've used today's free messages. They reset at {{time}}.",
   "ui.sessionTurn.freeLimit.switchWarp": "Switch to WARP mode → Network settings",
+  "ui.sessionTurn.freeLimit.sharedPool": "Shared free pool with stock OpenCode",
+  "ui.sessionTurn.errorActions.switchModel": "Switch model",
+  "ui.sessionTurn.errorActions.retryOnce": "Retry once",
+  "ui.sessionTurn.errorActions.resetAndRotate": "Reset & rotate",
+  "ui.sessionTurn.errorActions.copyDebugReport": "Copy debug report",
   "ui.sessionTurn.budgetLimit.all":
     "Workspace budget reached · paid models paused until {{time}} · free models still work",
   "ui.sessionTurn.budgetLimit.allUntilReset":

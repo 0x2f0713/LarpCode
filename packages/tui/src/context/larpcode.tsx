@@ -98,6 +98,10 @@ export type LarpcodePayload = {
     active?: LarpcodeProfileInfo
     length: number
     max: number
+    autoJbFreeModels: boolean
+    freeModel: boolean
+    skipped?: "free-model"
+    estimatedTokens: number
     catalog?: LarpcodeCatalogStatus
   }
   dependencies: LarpcodeDependency[]
@@ -187,6 +191,12 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
         await refresh()
       })
 
+    const setAutoJbFreeModels = (enabled: boolean) =>
+      mutate(async () => {
+        await call(`/_larpcode/abliterated?autoJbFreeModels=${enabled ? 1 : 0}`, { method: "POST" })
+        await refresh()
+      })
+
     const setProfile = (profile: string) =>
       mutate(async () => {
         await call("/_larpcode/abliterated/content", {
@@ -271,6 +281,7 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
       refresh,
       update,
       setAutoJb,
+      setAutoJbFreeModels,
       setProfile,
       resetInstructions,
       refreshCatalog,

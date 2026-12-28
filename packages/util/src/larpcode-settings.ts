@@ -1,12 +1,16 @@
 import fs from "node:fs"
 import path from "node:path"
 import { roots } from "#global-roots"
+import { resolveWarpProtocol } from "./larpcode-egress-manifest.js"
+import { validWarpEndpoint } from "./larpcode-warp-pool.js"
 
 // Persistent LarpCode switches that are not part of OpenCode's config schema.
 // Environment variables win when set, so existing launch scripts keep working;
 // otherwise the file lets the desktop and TUI change behavior without a
 // restart. Missing file means the defaults below.
-const FILE = path.join(roots("opencode").data, "larpcode-settings.json")
+function file() {
+  return path.join(roots("opencode").data, "larpcode-settings.json")
+}
 
 export type Egress = "direct" | "warp" | "tor"
 export type WarpProtocol = "wireguard" | "masque"
@@ -15,6 +19,11 @@ export type Source = "env" | "file" | "default"
 
 export const DEFAULT_AUTO_JB_CATALOG_URL =
   "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json"
+
+export const TOR_BRIDGE_TRANSPORT_IDS = ["obfs4", "snowflake", "meek_lite", "meek", "webtunnel"] as const
+export const MAX_TOR_BRIDGES = 64
+export const MAX_TOR_BRIDGE_LENGTH = 1024
+export const MAX_WARP_ENDPOINTS = 16
 
 export type Stored = {
   autoRotate?: boolean
@@ -27,6 +36,12 @@ export type Stored = {
   egressIdentity?: boolean
   autoJbCatalogUrl?: string
   autoJbCatalogTtlHours?: number
+  torBridges?: string[]
+  warpUpstreamProxy?: string
+  warpEndpoints?: string[]
+  streamFirstByteTimeoutMs?: number
+  streamIdleTimeoutMs?: number
+  toolWaitTimeoutMs?: number
 }
 
 export type Resolved = {
@@ -40,6 +55,12 @@ export type Resolved = {
   egressIdentity: boolean
   autoJbCatalogUrl: string
   autoJbCatalogTtlHours: number
+  torBridges: string[]
+  warpUpstreamProxy: string
+  warpEndpoints: string[]
+  streamFirstByteTimeoutMs: number
+  streamIdleTimeoutMs: number
+  toolWaitTimeoutMs: number
 }
 
 export type Patch = Partial<Resolved>
@@ -55,15 +76,128 @@ export const Defaults: Resolved = {
   egressIdentity: false,
   autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
   autoJbCatalogTtlHours: 6,
+  torBridges: [],
+  warpUpstreamProxy: "",
+  warpEndpoints: [],
+  streamFirstByteTimeoutMs: 90_000,
+  streamIdleTimeoutMs: 120_000,
+  toolWaitTimeoutMs: 600_000,
+}
+
+/**
+ * Normalize pasted/imported bridge lines: one per line, comments and blanks
+ * dropped, optional leading `Bridge ` stripped, transport prefix required.
+ * Returns errors instead of silently discarding invalid entries.
+ */
+export function normalizeTorBridges(input: string | readonly string[]): { bridges: string[]; errors: string[] } {
+  const raw = typeof input === "string" ? input.split(/\r?\n|;/) : input.flatMap((line) => line.split(/\r?\n/))
+  const bridges: string[] = []
+  const errors: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    let line = item.trim()
+    if (!line || line.startsWith("#")) continue
+    line = line.replace(/^bridge\s+/i, "").trim()
+    if (line.length > MAX_TOR_BRIDGE_LENGTH) {
+      errors.push(`bridge line exceeds ${MAX_TOR_BRIDGE_LENGTH} characters`)
+      continue
+    }
+    if (/[\u0000-\u001f\u007f]/.test(line)) {
+      errors.push("bridge line contains control characters")
+      continue
+    }
+    const parts = line.split(/\s+/)
+    const transport = parts[0] ?? ""
+    if (!/^[A-Za-z][A-Za-z0-9_-]*$/.test(transport) || parts.length < 2) {
+      errors.push(`bridge line must start with a transport and arguments: ${line.slice(0, 48)}`)
+      continue
+    }
+    if (seen.has(line)) continue
+    seen.add(line)
+    bridges.push(line)
+    if (bridges.length > MAX_TOR_BRIDGES) {
+      errors.push(`at most ${MAX_TOR_BRIDGES} bridges are supported`)
+      break
+    }
+  }
+  return { bridges, errors }
+}
+
+/**
+ * Normalize custom WARP endpoint entries (host:port). Accepts an array or a
+ * comma/newline separated string; invalid entries are reported, not silently
+ * dropped. The same list feeds WireGuard endpoints and MASQUE IP endpoints.
+ */
+export function normalizeWarpEndpoints(input: string | readonly string[]): { endpoints: string[]; errors: string[] } {
+  const raw = typeof input === "string" ? input.split(/[\s,]+/) : input.flatMap((item) => item.split(/[\s,]+/))
+  const endpoints: string[] = []
+  const errors: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    const value = item.trim()
+    if (!value) continue
+    if (!validWarpEndpoint(value)) {
+      errors.push(`invalid WARP endpoint (expected host:port, e.g. 162.159.192.1:2408): ${value.slice(0, 64)}`)
+      continue
+    }
+    if (seen.has(value)) continue
+    seen.add(value)
+    endpoints.push(value)
+    if (endpoints.length > MAX_WARP_ENDPOINTS) {
+      errors.push(`at most ${MAX_WARP_ENDPOINTS} WARP endpoints are supported`)
+      break
+    }
+  }
+  return { endpoints, errors }
+}
+
+/** Empty, or an http/https/socks5/socks5h URL with a host. */
+export function validWarpUpstreamProxy(value: string): boolean {
+  const trimmed = value.trim()
+  if (trimmed === "") return true
+  try {
+    const url = new URL(trimmed)
+    return (
+      (url.protocol === "http:" || url.protocol === "https:" || url.protocol === "socks5:" || url.protocol === "socks5h:") &&
+      url.hostname.length > 0
+    )
+  } catch {
+    return false
+  }
+}
+
+function storedWarpEndpoints(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const { endpoints } = normalizeWarpEndpoints(value.filter((item): item is string => typeof item === "string"))
+  return endpoints.length > 0 ? endpoints : undefined
+}
+
+function envWarpEndpoints(): string[] | undefined {
+  const value = process.env.LARPCODE_WARP_ENDPOINTS
+  if (!value || !value.trim()) return undefined
+  const { endpoints } = normalizeWarpEndpoints(value)
+  return endpoints.length > 0 ? endpoints : undefined
+}
+
+function storedWarpUpstreamProxy(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined
+  const trimmed = value.trim()
+  return validWarpUpstreamProxy(trimmed) ? trimmed : undefined
+}
+
+function envWarpUpstreamProxy(): string | undefined {
+  const value = envString("LARPCODE_WARP_UPSTREAM_PROXY")
+  if (value === undefined) return undefined
+  return validWarpUpstreamProxy(value) ? value : undefined
 }
 
 export function filePath() {
-  return FILE
+  return file()
 }
 
 function read(): Stored {
   try {
-    const value = JSON.parse(fs.readFileSync(FILE, "utf8")) as unknown
+    const value = JSON.parse(fs.readFileSync(file(), "utf8")) as unknown
     return value && typeof value === "object" ? (value as Stored) : {}
   } catch {
     return {}
@@ -71,10 +205,11 @@ function read(): Stored {
 }
 
 function write(state: Stored) {
-  fs.mkdirSync(path.dirname(FILE), { recursive: true })
-  const temp = `${FILE}.${process.pid}.tmp`
+  const target = file()
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  const temp = `${target}.${process.pid}.tmp`
   fs.writeFileSync(temp, JSON.stringify(state, null, 2), "utf8")
-  fs.renameSync(temp, FILE)
+  fs.renameSync(temp, target)
 }
 
 function envBool(name: string): boolean | undefined {
@@ -133,6 +268,28 @@ function envString(name: string): string | undefined {
   return value === undefined ? undefined : value.trim()
 }
 
+function storedTorBridges(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const { bridges } = normalizeTorBridges(value.filter((item): item is string => typeof item === "string"))
+  return bridges.length > 0 ? bridges : undefined
+}
+
+function envTorBridges(): string[] | undefined {
+  const inline = process.env.LARPCODE_TOR_BRIDGES
+  const file = process.env.LARPCODE_TOR_BRIDGES_FILE
+  let text = inline
+  if (file) {
+    try {
+      text = (text ?? "") + "\n" + fs.readFileSync(file, "utf8")
+    } catch {
+      /* missing bridge file falls back to inline entries */
+    }
+  }
+  if (!text || !text.trim()) return undefined
+  const { bridges } = normalizeTorBridges(text)
+  return bridges.length > 0 ? bridges : undefined
+}
+
 function validCatalogUrl(value: string): boolean {
   if (value === "") return true
   try {
@@ -171,8 +328,9 @@ export function resolved(): Resolved {
       Defaults.autoRotateMaxPerHour,
     forceTor: egress === "tor",
     egress,
-    warpProtocol:
+    warpProtocol: resolveWarpProtocol(
       envWarpProtocol("LARPCODE_WARP_PROTOCOL") ?? storedWarpProtocol(state.warpProtocol) ?? Defaults.warpProtocol,
+    ),
     resumeAfterRotation:
       envBool("LARPCODE_RESUME_AFTER_ROTATION") ??
       storedBool(state.resumeAfterRotation) ??
@@ -184,6 +342,22 @@ export function resolved(): Resolved {
       envNumber("LARPCODE_AUTO_JB_CATALOG_TTL_HOURS") ??
       storedNumber(state.autoJbCatalogTtlHours) ??
       Defaults.autoJbCatalogTtlHours,
+    torBridges: envTorBridges() ?? storedTorBridges(state.torBridges) ?? Defaults.torBridges,
+    warpUpstreamProxy:
+      envWarpUpstreamProxy() ?? storedWarpUpstreamProxy(state.warpUpstreamProxy) ?? Defaults.warpUpstreamProxy,
+    warpEndpoints: envWarpEndpoints() ?? storedWarpEndpoints(state.warpEndpoints) ?? Defaults.warpEndpoints,
+    streamFirstByteTimeoutMs:
+      envNumber("LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS") ??
+      storedNumber(state.streamFirstByteTimeoutMs) ??
+      Defaults.streamFirstByteTimeoutMs,
+    streamIdleTimeoutMs:
+      envNumber("LARPCODE_STREAM_IDLE_TIMEOUT_MS") ??
+      storedNumber(state.streamIdleTimeoutMs) ??
+      Defaults.streamIdleTimeoutMs,
+    toolWaitTimeoutMs:
+      envNumber("LARPCODE_TOOL_WAIT_TIMEOUT_MS") ??
+      storedNumber(state.toolWaitTimeoutMs) ??
+      Defaults.toolWaitTimeoutMs,
   }
 }
 
@@ -227,9 +401,21 @@ export function set(patch: Patch): Resolved {
     egressIdentity: storedBool(current.egressIdentity),
     autoJbCatalogUrl: storedString(current.autoJbCatalogUrl),
     autoJbCatalogTtlHours: storedNumber(current.autoJbCatalogTtlHours),
+    torBridges: storedTorBridges(current.torBridges),
+    warpUpstreamProxy: storedString(current.warpUpstreamProxy),
+    warpEndpoints: storedWarpEndpoints(current.warpEndpoints),
+    streamFirstByteTimeoutMs: storedNumber(current.streamFirstByteTimeoutMs),
+    streamIdleTimeoutMs: storedNumber(current.streamIdleTimeoutMs),
+    toolWaitTimeoutMs: storedNumber(current.toolWaitTimeoutMs),
   }
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
   if (patch.autoReset !== undefined) next.autoReset = Boolean(patch.autoReset)
+  if (patch.torBridges !== undefined) {
+    if (!Array.isArray(patch.torBridges)) throw new Error("torBridges must be an array of bridge lines")
+    const normalized = normalizeTorBridges(patch.torBridges)
+    if (normalized.errors.length > 0) throw new Error(`invalid torBridges: ${normalized.errors[0]}`)
+    next.torBridges = normalized.bridges
+  }
   if (patch.resumeAfterRotation !== undefined) next.resumeAfterRotation = Boolean(patch.resumeAfterRotation)
   if (patch.egressIdentity !== undefined) next.egressIdentity = Boolean(patch.egressIdentity)
   if (patch.autoJbCatalogUrl !== undefined) {
@@ -254,10 +440,29 @@ export function set(patch: Patch): Resolved {
     if (!isWarpProtocol(patch.warpProtocol)) throw new Error("warpProtocol must be wireguard or masque")
     next.warpProtocol = patch.warpProtocol
   }
+  if (patch.warpUpstreamProxy !== undefined) {
+    const value = String(patch.warpUpstreamProxy).trim()
+    if (!validWarpUpstreamProxy(value))
+      throw new Error("warpUpstreamProxy must be empty or an http(s), socks5, or socks5h proxy URL")
+    next.warpUpstreamProxy = value
+  }
+  if (patch.warpEndpoints !== undefined) {
+    if (!Array.isArray(patch.warpEndpoints)) throw new Error("warpEndpoints must be an array of host:port entries")
+    const normalized = normalizeWarpEndpoints(patch.warpEndpoints)
+    if (normalized.errors.length > 0) throw new Error(`invalid warpEndpoints: ${normalized.errors[0]}`)
+    next.warpEndpoints = normalized.endpoints
+  }
   if (patch.autoRotateMaxPerHour !== undefined) {
     const value = Number(patch.autoRotateMaxPerHour)
     if (!Number.isFinite(value) || value < 1) throw new Error("autoRotateMaxPerHour must be at least 1")
     next.autoRotateMaxPerHour = Math.floor(value)
+  }
+  for (const key of ["streamFirstByteTimeoutMs", "streamIdleTimeoutMs", "toolWaitTimeoutMs"] as const) {
+    const raw = patch[key]
+    if (raw === undefined) continue
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 1) throw new Error(`${key} must be at least 1`)
+    next[key] = Math.floor(value)
   }
   write(next)
   return resolved()

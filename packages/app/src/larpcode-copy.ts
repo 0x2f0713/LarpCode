@@ -81,6 +81,14 @@ export const LARPCODE_COPY = {
   "user.autoJb.unsavedChanges": "Unsaved changes",
   "user.autoJb.customOverride": "Custom override",
   "user.autoJb.saveSet": "Save as custom set",
+  "user.autoJb.freeModels.label": "Apply to free models",
+  "user.autoJb.freeModels.description":
+    "Free models share opencode.ai's free quota. Auto JB adds about {{tokens}} tokens to each request, so it stays off for them unless you turn this on.",
+  "user.autoJb.freeModels.skipped":
+    "Skipped for this free model: Auto JB would add about {{tokens}} tokens to every request on the shared pool.",
+  "user.autoJb.freeModels.skippedHint":
+    "Auto JB is on but skipped for this free model (adds about {{tokens}} tokens on the shared pool). Click to turn off.",
+  "user.autoJb.overhead": "≈ {{tokens}} tokens per request",
 
   "home.providerTipFree": "Start free with LarpCode",
   "home.larpcodeCard.title": "Start free with LarpCode",
@@ -112,6 +120,13 @@ export const LARPCODE_COPY = {
   "settings.autoJb.active.description": "The set the next request will use for the selected model.",
   "settings.autoJb.active.custom": "Custom override",
   "settings.autoJb.active.none": "No Auto JB set available",
+  "settings.autoJb.freeModels.title": "Apply to free models",
+  "settings.autoJb.freeModels.description":
+    "Free models share opencode.ai's free quota. Auto JB adds about {{tokens}} tokens per request, so it is skipped for them unless this is on.",
+  "settings.autoJb.freeModels.skipped":
+    "Skipped for this free model: auto JB would add about {{tokens}} tokens to every request on the shared pool.",
+  "settings.autoJb.overhead.title": "Token overhead",
+  "settings.autoJb.overhead.description": "Rough extra request size from the active Auto JB instruction set.",
   "settings.autoJb.noSets":
     "No sets are available yet. Refresh the catalog, add a local drop-in, or create a custom set.",
   "settings.autoJb.instructions.title": "Instruction sets",
@@ -193,7 +208,6 @@ export const LARPCODE_COPY = {
   "settings.network.mode.warp.description":
     "All LarpCode requests use WARP. Other apps are not affected. Stops when LarpCode closes.",
   "settings.network.mode.tor": "Tor",
-  "settings.network.mode.tor.label": "PATCHED",
   "settings.network.mode.tor.description": "Only opencode.ai requests use Tor. Other LarpCode traffic is direct.",
   "settings.network.protocol.title": "WARP protocol",
   "settings.network.protocol.masque": "MASQUE",
@@ -205,6 +219,19 @@ export const LARPCODE_COPY = {
     "Uses wireproxy and wgcf. Select this if MASQUE exit IPs keep hitting limits.",
   "settings.network.protocol.hint":
     "MASQUE is the default. If MASQUE exit IPs start getting limited, try switching to WireGuard.",
+  "settings.network.warpRoute.title": "WARP route",
+  "settings.network.warpRoute.description":
+    "Optional. Route WARP registration through an upstream HTTP(S) or SOCKS proxy, and prefer specific Cloudflare WARP endpoints (host:port, one per line). Leave blank to use the default anycast pool.",
+  "settings.network.warpRoute.proxyLabel": "Upstream proxy",
+  "settings.network.warpRoute.proxyPlaceholder": "http://127.0.0.1:8080 or socks5h://host:1080",
+  "settings.network.warpRoute.endpointsLabel": "Custom endpoints",
+  "settings.network.warpRoute.endpointsPlaceholder": "162.159.192.1:2408\n[2606:4700:103::1]:2408",
+  "settings.network.warpRoute.save": "Save WARP route",
+  "settings.network.warpRoute.saving": "Saving WARP route.",
+  "settings.network.warpRoute.saved": "WARP route saved.",
+  "settings.network.warpRoute.saveError": "Couldn't save WARP route: {{error}}",
+  "settings.network.warpRoute.endpointDefault": "Using the default anycast endpoint pool.",
+  "settings.network.warpRoute.endpointCount": "{{count}} custom endpoint(s) configured.",
   "settings.network.status.title": "Tunnel",
   "settings.network.status.direct": "Direct",
   "settings.network.status.starting": "WARP starting…",
@@ -340,6 +367,35 @@ export const LARPCODE_COPY = {
   "settings.network.notice.unverified": "Rotation finished but the new exit could not be verified.",
   "settings.network.notice.testOk": "Connection verified.",
   "settings.network.notice.dismiss": "Dismiss",
+  "settings.network.bridges.title": "Tor bridges",
+  "settings.network.bridges.description":
+    "Unlisted entry points for when your ISP blocks Tor. Paste one bridge per line from the Tor Browser or a bridge provider, or import a bridge file. Saving restarts Tor.",
+  "settings.network.bridges.placeholder":
+    "obfs4 192.0.2.1:443 FINGERPRINT cert=... iat-mode=0\nsnowflake 192.0.2.2:80 FINGERPRINT url=https://...",
+  "settings.network.bridges.import": "Import file",
+  "settings.network.bridges.save": "Save bridges",
+  "settings.network.bridges.saving": "Saving bridges.",
+  "settings.network.bridges.saved": "Bridges saved.",
+  "settings.network.bridges.count": "{{count}} bridge(s) saved.",
+  "settings.network.bridges.empty": "No bridges saved. Tor connects directly.",
+  "settings.network.bridges.saveError": "Couldn't save bridges: {{error}}",
+  "settings.network.bridges.readError": "Couldn't read the bridge file: {{error}}",
+  "settings.network.bridges.test": "Test with bridges",
+  "settings.network.bridges.testing": "Testing bridges.",
+  "settings.network.bridges.testOk": "Tor config valid with {{count}} bridge(s); transports: {{transports}}.",
+  "settings.network.bridges.testError": "Bridge test failed: {{error}}",
+  "settings.network.bridges.transports": "Pluggable transports: {{list}}",
+  "settings.network.diagnostics.title": "Diagnostics",
+  "settings.network.diagnostics.description":
+    "Show the recent network log to troubleshoot connection errors, or copy a redacted debug report to share with the maintainer.",
+  "settings.network.diagnostics.showLog": "Show log",
+  "settings.network.diagnostics.hideLog": "Hide log",
+  "settings.network.diagnostics.empty": "No log entries yet.",
+  "settings.network.diagnostics.loadError": "Couldn't load the network log: {{error}}",
+  "settings.network.diagnostics.copyReport": "Copy debug report",
+  "settings.network.diagnostics.copied": "Debug report copied.",
+  "settings.network.diagnostics.copyError": "Couldn't copy the debug report: {{error}}",
+  "settings.network.diagnostics.clipboardUnavailable": "clipboard is not available in this window",
 
   "user.theme.graphite.label": "Graphite",
   "user.theme.graphite.tagline": "Neutral, made for focus",

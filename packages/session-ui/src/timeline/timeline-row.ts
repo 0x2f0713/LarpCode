@@ -67,7 +67,7 @@ export namespace TimelineRow {
   export class Error extends Data.TaggedClass("Error")<{
     userMessageID: string
     text: string
-    kind?: "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
+    kind?: "free-limit" | "shared-pool-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
     resetAt?: number
   }> {}
 
@@ -222,7 +222,7 @@ export type TimelineRowMap = {
   Error: {
     userMessageID: string
     text: string
-    kind?: "free-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
+    kind?: "free-limit" | "shared-pool-limit" | "go-limit" | "budget-limit" | "model-budget-limit"
     resetAt?: number
   }
   CompactionQueued: { userMessageID: string; inboxID: string }

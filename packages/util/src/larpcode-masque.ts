@@ -11,10 +11,12 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { findUsque } from "./larpcode-dependencies.js"
-import { installDependency } from "./larpcode-deps-install.js"
+import { ensureDependencies, findUsque } from "./larpcode-dependencies.js"
+import { withUpstreamProxyEnv } from "./larpcode-egress-env.js"
 import { runEgressCommand as run } from "./larpcode-egress-run.js"
+import { checkWarpRoute } from "./larpcode-egress-route.js"
 import { rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
+import * as LarpcodeSettings from "./larpcode-settings.js"
 import { missingAssetMessage, resolveAsset, USQUE_VERSION } from "./larpcode-egress-manifest.js"
 import {
   cleanupStalePid,
@@ -29,6 +31,7 @@ import {
   pickFreePort,
   randomCredential,
   restoredWarpRotation,
+  TRACE_VERIFY_TIMEOUT_MS,
   waitForWarpTrace,
   warpIdentityRejection,
   warpRotationStatus,
@@ -41,6 +44,7 @@ import {
   type WarpTunnel,
 } from "./larpcode-warp.js"
 import {
+  acquireRegistrationLock,
   classifyRegistrationFailure,
   clearRegistrationBackoff,
   noteRegistrationBackoff,
@@ -53,7 +57,6 @@ const CACHED_CONFIG_FILE = "usque-config.last-good.json"
 const PID_FILE = "usque.pid"
 const LOG_FILE = "usque.log"
 const LISTENER_MARKER = "L4 HTTP proxy listening on"
-const TRACE_VERIFY_TIMEOUT_MS = 10_000
 const READY_TIMEOUT_MS = 10_000
 
 type Failure = {
@@ -98,6 +101,8 @@ export function usqueProxyArgs(options: {
   readonly port: number
   readonly username: string
   readonly password: string
+  /** Custom MASQUE endpoint port; omitted keeps usque's default (443). */
+  readonly connectPort?: number
 }): string[] {
   return [
     "l4-http-proxy",
@@ -111,7 +116,67 @@ export function usqueProxyArgs(options: {
     options.username,
     "--password",
     options.password,
+    ...(options.connectPort !== undefined ? ["--connect-port", String(options.connectPort)] : []),
   ]
+}
+
+export type MasqueEndpoint = {
+  readonly host: string
+  readonly port: number
+  readonly family: "v4" | "v6" | "host"
+}
+
+function isIpv4(host: string): boolean {
+  const parts = host.split(".")
+  if (parts.length !== 4) return false
+  return parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) >= 0 && Number(part) <= 255)
+}
+
+/** Parse a `host:port` / `[v6]:port` custom MASQUE endpoint. */
+export function parseMasqueEndpoint(value: string): MasqueEndpoint | undefined {
+  const trimmed = value.trim()
+  if (!/^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):\d{1,5}$/.test(trimmed)) return undefined
+  const index = trimmed.lastIndexOf(":")
+  const port = Number(trimmed.slice(index + 1))
+  if (!Number.isInteger(port) || port <= 0 || port > 65_535) return undefined
+  let host = trimmed.slice(0, index)
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1)
+  if (isIpv4(host)) return { host, port, family: "v4" }
+  if (host.includes(":")) return { host, port, family: "v6" }
+  // Numeric dotted hosts that failed IPv4 validation are malformed IPs, not DNS names.
+  if (/^[\d.]+$/.test(host)) return undefined
+  return { host, port, family: "host" }
+}
+
+/**
+ * Rewrite a usque config for a per-attempt custom IP endpoint. Hostname
+ * endpoints are WireGuard-only (usque's config expects IPs), so they return
+ * undefined and are skipped by the MASQUE candidate list. The registered
+ * identity, keys and tunnel addresses are preserved.
+ */
+export function rewriteMasqueConfig(text: string, endpoint: string): string | undefined {
+  const parsed = parseMasqueEndpoint(endpoint)
+  if (!parsed || parsed.family === "host") return undefined
+  let value: unknown
+  try {
+    value = JSON.parse(text)
+  } catch {
+    return undefined
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
+  const config = { ...(value as Record<string, unknown>) }
+  if (parsed.family === "v4") {
+    config.endpoint_v4 = parsed.host
+    config.endpoint_h2_v4 = parsed.host
+    config.endpoint_v6 = ""
+    config.endpoint_h2_v6 = ""
+  } else {
+    config.endpoint_v6 = parsed.host
+    config.endpoint_h2_v6 = parsed.host
+    config.endpoint_v4 = ""
+    config.endpoint_h2_v4 = ""
+  }
+  return `${JSON.stringify(config, null, 2)}\n`
 }
 
 /** Whether the supervised usque proxy logged that its loopback listener is up. */
@@ -210,21 +275,36 @@ async function resolveDeps(
   if (!usque) {
     const asset = resolveAsset("usque")
     if (!asset) return { ok: false, step: "dependency", error: missingAssetMessage("usque") }
-    options.onInstalling?.({ id: "usque", name: "usque", version: USQUE_VERSION })
-    try {
-      const result = await installDependency("usque")
-      if (!result.ok) return { ok: false, step: "install-usque", error: result.error }
-      usque = result.path
-    } finally {
-      options.onInstalling?.(undefined)
+    const ensured = await ensureDependencies(["usque"], {
+      onInstalling: (info) => options.onInstalling?.(info),
+    })
+    const result = ensured.results[0]
+    if (!result?.ok || !result.path) {
+      return {
+        ok: false,
+        step: result?.attemptedUrls?.length ? "install-usque" : "dependency",
+        error: result?.error ?? "Could not install usque",
+      }
     }
+    usque = result.path
   }
   return { ok: true, usque }
 }
 
+/** Drop usque's harmless missing-config warning so the real API failure leads. */
+export function cleanUsqueRegisterDetail(detail: string): string {
+  const marker = /Failed to register:/i.exec(detail)
+  const trimmed = (marker ? detail.slice(marker.index) : detail)
+    .replace(/Config file not found:[^]*?The system cannot find the file specified\.\s*/i, "")
+    .replace(/You may only use the register command to generate one\.?\s*/i, "")
+    .trim()
+  return trimmed || detail.trim()
+}
+
 /** User-facing error for a failed `usque register`, distinguishing rate limits from HTTPS interception. */
 export function usqueRegisterFailureMessage(code: number, detail: string): string {
-  const kind = classifyRegistrationFailure(detail)
+  const cleaned = cleanUsqueRegisterDetail(detail)
+  const kind = classifyRegistrationFailure(cleaned)
   const hint =
     kind === "rate-limit"
       ? "Cloudflare is rate-limiting registrations; try again later, switch the WARP protocol to WireGuard, or use Direct."
@@ -233,7 +313,7 @@ export function usqueRegisterFailureMessage(code: number, detail: string): strin
         : kind === "proxy"
           ? "The proxy connection to Cloudflare failed before reaching the API; check proxy/VPN settings, then retry or use Direct."
           : "Cloudflare did not report a rate limit; check the error above, retry, or switch the WARP protocol to WireGuard or use Direct."
-  return `usque register failed (${code}): ${detail}. ${hint}`
+  return `usque register failed (${code}): ${cleaned}. ${hint}`
 }
 
 async function registerIdentity(
@@ -252,39 +332,57 @@ async function registerIdentity(
     retryable: true,
   })
   if (cancelled?.()) return cancelledFailure()
-  const backoff = registrationBackoffRemaining(dir)
-  if (backoff > 0) {
-    const minutes = Math.max(1, Math.ceil(backoff / 60_000))
-    return {
-      ok: false,
-      step: "register",
-      retryAfterMs: backoff,
-      error: `usque register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. You can switch the WARP protocol to WireGuard in Network settings, or use Direct.`,
+  const lock = await acquireRegistrationLock(dir)
+  if (!lock.ok) {
+    log(`[masque] registration lock busy: ${lock.error}`)
+    return { ok: false, step: "register", error: lock.error }
+  }
+  try {
+    if (cancelled?.()) return cancelledFailure()
+    const backoff = registrationBackoffRemaining(dir)
+    if (backoff > 0) {
+      const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+      return {
+        ok: false,
+        step: "register",
+        retryAfterMs: backoff,
+        error: `usque register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. You can switch the WARP protocol to WireGuard in Network settings, or use Direct.`,
+      }
     }
-  }
-  log("[masque] usque register")
-  const registered = await run(usque, usqueRegisterArgs(configPath), 45_000, cancelled)
-  if (registered.cancelled || cancelled?.()) {
-    rmSync(configPath, { force: true })
-    return cancelledFailure()
-  }
-  if (registered.code !== 0 || !existsSync(configPath)) {
-    rmSync(configPath, { force: true })
-    const detail = clean(
-      registered.stderr || registered.stdout || registered.error || "register failed",
+    log("[masque] usque register")
+    const upstreamProxy = LarpcodeSettings.resolved().warpUpstreamProxy
+    if (upstreamProxy) log("[masque] register via configured upstream proxy")
+    const result = await run(
+      usque,
+      usqueRegisterArgs(configPath),
+      45_000,
+      cancelled,
+      withUpstreamProxyEnv(upstreamProxy),
     )
-    const kind = classifyRegistrationFailure(detail)
-    if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
-    log(`[masque] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
-    return {
-      ok: false,
-      step: "register",
-      ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
-      error: usqueRegisterFailureMessage(registered.code, detail),
+    if (result.cancelled || cancelled?.()) {
+      rmSync(configPath, { force: true })
+      return cancelledFailure()
     }
+    if (result.code !== 0 || !existsSync(configPath)) {
+      rmSync(configPath, { force: true })
+      const detail = cleanUsqueRegisterDetail(
+        clean(result.stderr || result.stdout || result.error || "register failed"),
+      )
+      const kind = classifyRegistrationFailure(detail)
+      if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+      log(`[masque] register failed kind=${kind} code=${result.code} ${detail.slice(0, 300)}`)
+      return {
+        ok: false,
+        step: "register",
+        ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+        error: usqueRegisterFailureMessage(result.code, detail),
+      }
+    }
+    clearRegistrationBackoff(dir)
+    return { ok: true, configPath }
+  } finally {
+    lock.release()
   }
-  clearRegistrationBackoff(dir)
-  return { ok: true, configPath }
 }
 
 function resetAttemptLog(path: string): number {
@@ -309,6 +407,31 @@ type ListenerWait =
   | { readonly kind: "listening" }
   | { readonly kind: "cancelled" }
   | { readonly kind: "exited" | "timeout"; readonly tail: string[] }
+
+/**
+ * Ordered custom MASQUE endpoint candidates from explicit override + user
+ * settings. Hostname entries cannot be written into usque's IP config and are
+ * skipped here (they remain valid for WireGuard).
+ */
+function masqueEndpointCandidates(options: WarpSetupOptions): string[] {
+  const seen = new Set<string>()
+  const candidates: string[] = []
+  const push = (value: string | undefined) => {
+    const trimmed = value?.trim()
+    if (!trimmed || seen.has(trimmed)) return
+    const parsed = parseMasqueEndpoint(trimmed)
+    if (!parsed || parsed.family === "host") return
+    seen.add(trimmed)
+    candidates.push(trimmed)
+  }
+  push(options.endpoint)
+  for (const endpoint of LarpcodeSettings.resolved().warpEndpoints) push(endpoint)
+  return candidates
+}
+
+function attemptLimit(options: WarpSetupOptions, desired: number): number {
+  return Math.max(1, Math.min(desired, options.maxEndpointAttempts ?? desired))
+}
 
 async function waitForListener(
   pidFile: string,
@@ -338,6 +461,7 @@ async function startProxy(
   label: string,
   log: (line: string) => void,
   reject?: (ip: string) => WarpIdentityRejection | undefined,
+  connectPort?: number,
 ): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
   const pidFile = join(dir, PID_FILE)
   const logPath = join(dir, LOG_FILE)
@@ -365,7 +489,7 @@ async function startProxy(
     const spec: SupervisorSpec = {
       kind: "masque",
       binary: usque,
-      args: usqueProxyArgs({ configPath, port, username, password }),
+      args: usqueProxyArgs({ configPath, port, username, password, connectPort }),
       configPath,
       parentPid: process.pid,
       pidFile,
@@ -411,18 +535,42 @@ async function startProxy(
       await stopSupervisedPid(pidFile)
       return cancelledFailure()
     }
-    const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl, { cancelled: options.cancelled })
-    if (options.cancelled?.()) {
-      await stopSupervisedPid(pidFile)
-      return cancelledFailure()
-    }
+    const traceStartedAt = Date.now()
+    const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl, {
+      log,
+      cancelled: options.cancelled,
+    })
     if (!trace.ok) {
+      const elapsed = Date.now() - traceStartedAt
       const tail = tailLogLines(logPath, 5)
       await stopSupervisedPid(pidFile)
+      log(`[masque] trace failed identity=${label} elapsed=${elapsed}ms: ${trace.error}`)
+      if (options.cancelled?.() || trace.error === "trace probe cancelled") return cancelledFailure()
       return {
         ok: false,
         step: "trace",
         error: trace.error,
+        retryable: true,
+        ...(tail.length > 0 ? { logTail: tail } : {}),
+      }
+    }
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledFailure()
+    }
+    const route = await checkWarpRoute(trace.ip, { log })
+    if (options.cancelled?.()) {
+      await stopSupervisedPid(pidFile)
+      return cancelledFailure()
+    }
+    if (!route.ok) {
+      const tail = tailLogLines(logPath, 5)
+      await stopSupervisedPid(pidFile)
+      log(`[masque] wrong route ip=${trace.ip} kind=${route.problem.kind}`)
+      return {
+        ok: false,
+        step: "route",
+        error: route.problem.error,
         retryable: true,
         ...(tail.length > 0 ? { logTail: tail } : {}),
       }
@@ -467,6 +615,63 @@ async function startProxy(
   }
 }
 
+async function startProxyAcrossEndpoints(
+  usque: string,
+  options: WarpSetupOptions,
+  dir: string,
+  configPath: string,
+  label: string,
+  log: (line: string) => void,
+  reject?: (ip: string) => WarpIdentityRejection | undefined,
+): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
+  const candidates = masqueEndpointCandidates(options)
+  if (candidates.length === 0) {
+    return startProxy(usque, options, dir, configPath, label, log, reject)
+  }
+  const baseText = readConfigText(configPath)
+  if (!baseText) {
+    return startProxy(usque, options, dir, configPath, label, log, reject)
+  }
+  const endpoints = candidates.slice(0, attemptLimit(options, candidates.length))
+  let lastFailure: Failure = { ok: false, step: "setup", error: "WARP MASQUE setup failed", retryable: true }
+  for (let attempt = 0; attempt < endpoints.length; attempt++) {
+    if (options.cancelled?.()) {
+      return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+    }
+    const endpoint = endpoints[attempt]!
+    const parsed = parseMasqueEndpoint(endpoint)
+    const rewritten = parsed ? rewriteMasqueConfig(baseText, endpoint) : undefined
+    if (!parsed || parsed.family === "host" || rewritten === undefined) {
+      log(`[masque] skip unsupported endpoint=${endpoint}`)
+      continue
+    }
+    log(`[masque] endpoint=${endpoint} attempt=${attempt + 1}/${endpoints.length} identity=${label}`)
+    const attemptPath = tempConfigPath(dir, "attempt")
+    try {
+      writeFileSync(attemptPath, rewritten, { encoding: "utf8", mode: 0o600 })
+      const result = await startProxy(
+        usque,
+        options,
+        dir,
+        attemptPath,
+        label,
+        log,
+        reject,
+        parsed.port,
+      )
+      if (result.ok) return result
+      if (result.step === "cancelled") return result
+      // A route problem is machine-wide, not endpoint-specific; trying another
+      // endpoint would only repeat the same wrong-route failure.
+      if (result.step === "route") return result
+      lastFailure = result
+    } finally {
+      rmSync(attemptPath, { force: true })
+    }
+  }
+  return lastFailure
+}
+
 export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpSetupResult> {
   const log = (line: string) => logTo(options.log, line)
   const dir = warpStateDir(options.owner)
@@ -496,7 +701,7 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
   let firstFailure: Failure | undefined
   if (options.freshIdentity !== true) {
     if (savedText) {
-      const result = await startProxy(deps.usque, options, dir, savedPath, "saved", log)
+      const result = await startProxyAcrossEndpoints(deps.usque, options, dir, savedPath, "saved", log)
       if (result.ok) {
         if (cachedText !== savedText) {
           try {
@@ -514,7 +719,7 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
       firstFailure = result
     }
     if (cachedText && cachedText !== savedText) {
-      const result = await startProxy(deps.usque, options, dir, cachedPath, "cached", log)
+      const result = await startProxyAcrossEndpoints(deps.usque, options, dir, cachedPath, "cached", log)
       if (result.ok) {
         promoteConfig(dir, cachedText)
         return { ok: true, tunnel: result.tunnel }
@@ -560,7 +765,7 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
       if (!trial.ok) {
         if (!firstFailure) firstFailure = { ok: false, step: "config", error: trial.error, retryable: true }
       } else {
-        const result = await startProxy(deps.usque, options, dir, trial.configPath, "fresh", log)
+        const result = await startProxyAcrossEndpoints(deps.usque, options, dir, trial.configPath, "fresh", log)
         if (result.ok) {
           promoteConfig(dir, candidateText)
           return { ok: true, tunnel: result.tunnel }
@@ -706,7 +911,15 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
 
     const freshTrial = stageTrialConfig(dir, "fresh", freshText)
     const freshResult: { ok: true; tunnel: WarpTunnel } | Failure = freshTrial.ok
-      ? await startProxy(deps.usque, options, dir, freshTrial.configPath, "fresh", log, rejectIdentity)
+      ? await startProxyAcrossEndpoints(
+          deps.usque,
+          options,
+          dir,
+          freshTrial.configPath,
+          "fresh",
+          log,
+          rejectIdentity,
+        )
       : { ok: false, step: "config", error: freshTrial.error, retryable: true }
     if (freshResult.ok) {
       promoteConfig(dir, freshText)
@@ -733,7 +946,15 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
       } else {
         const backupTrial = stageTrialConfig(dir, "backup", backupText)
         const backupResult: { ok: true; tunnel: WarpTunnel } | Failure = backupTrial.ok
-          ? await startProxy(deps.usque, options, dir, backupTrial.configPath, "backup", log, rejectIdentity)
+          ? await startProxyAcrossEndpoints(
+              deps.usque,
+              options,
+              dir,
+              backupTrial.configPath,
+              "backup",
+              log,
+              rejectIdentity,
+            )
           : { ok: false, step: "config", error: backupTrial.error, retryable: true }
         if (backupResult.ok) {
           promoteConfig(dir, backupText)
@@ -750,7 +971,7 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
     if (cancelled()) return cancelledOutcome()
     if (restorePath) {
       step("restore previous identity")
-      const restored = await startProxy(deps.usque, options, dir, restorePath, "previous", log)
+      const restored = await startProxyAcrossEndpoints(deps.usque, options, dir, restorePath, "previous", log)
       if (restored.ok) {
         if (previousText) promoteConfig(dir, previousText)
         const restoredRejection = rejectIdentity(restored.tunnel.exitIp)

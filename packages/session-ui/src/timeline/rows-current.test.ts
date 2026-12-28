@@ -1681,6 +1681,25 @@ describe("current session timeline rows", () => {
         resetAt: 1_000 + 25 * 86_400_000,
       }),
     )
+    const sharedPool = [
+      user,
+      {
+        ...assistant,
+        error: {
+          type: "provider.shared-pool-limit",
+          message: "Free pool for opencode/big-pickle refused this request.",
+          retryAfterMs: 60_000,
+        },
+      },
+    ] satisfies SessionMessageInfo[]
+    expect(errors(sharedPool).at(-1)).toEqual(
+      new TimelineRow.Error({
+        userMessageID: "msg_user",
+        text: "Free pool for opencode/big-pickle refused this request.",
+        kind: "shared-pool-limit",
+        resetAt: 61_000,
+      }),
+    )
     expect(errors(quota).at(-1)).toEqual(
       new TimelineRow.Error({ userMessageID: "msg_user", text: "Credit limit exceeded." }),
     )

@@ -22,6 +22,9 @@ import { showToast } from "@/shell/notifications/toast"
 import { errorMessage } from "@/shell/layout/helpers"
 import { useLocal } from "@/providers/models/selection"
 import { usePlatform } from "@/runtime/platform/platform"
+import { writeClipboard } from "@opencode/session-ui/copy"
+import { authTokenFromCredentials } from "@/runtime/server/api"
+import { requestResetLimits } from "@/larpcode-reset-request"
 import { uuid } from "@opencode/util/uuid"
 import { contextItemKey } from "@/composer/schema"
 import type { QuoteSource } from "@/composer/quote-source"
@@ -264,7 +267,8 @@ export function createActiveSessionRegion(input: {
 
       if (!sessionID || event.data.sessionID !== sessionID) return
 
-      if (type !== "provider.free-limit" && type !== "provider.go-limit") return
+      if (type !== "provider.free-limit" && type !== "provider.shared-pool-limit" && type !== "provider.go-limit")
+        return
 
       if (recalled.has(event.data.assistantMessageID)) return
       recalled.add(event.data.assistantMessageID)
@@ -378,6 +382,59 @@ export function createActiveSessionRegion(input: {
     setCursorPosition(promptRef, prompt.cursor() ?? promptLength(prompt.current()))
   }
 
+  // User-clicked recovery actions for usage-limit rows. None of these switch models or run on their own.
+  const retryOnce: NonNullable<SessionUserActions["retryOnce"]> = ({ sessionID, messageID }) => {
+    if (sessionID !== input.session.identity.params.id) return
+    const composer = active()?.composer
+    if (!composer) return
+    if (composer.view.submit.available?.() === false || composer.view.submit.canSubmit?.() === false) return
+
+    const source = input.session.history.messages().find((item) => item.type === "user" && item.id === messageID)
+    if (!source || source.type !== "user") return
+
+    revert.recall(source)
+    if (!composer.canSubmit()) return
+    composer.submit()
+  }
+
+  const resetAndRotate: NonNullable<SessionUserActions["resetAndRotate"]> = async () => {
+    try {
+      await requestResetLimits(server.http.url, server.http.password)
+      showToast({ title: language.t("shell.reset.done") })
+    } catch (error) {
+      showToast({
+        title: language.t("shell.reset.failed"),
+        description: errorMessage(error, language.t("common.requestFailed")),
+      })
+    }
+  }
+
+  const copyDebugReport: NonNullable<SessionUserActions["copyDebugReport"]> = async () => {
+    try {
+      const headers = server.http.password
+        ? { authorization: `Basic ${authTokenFromCredentials({ password: server.http.password })}` }
+        : undefined
+      const response = await fetch(new URL("/_larpcode/egress/diagnostics", server.http.url), { headers })
+      // SAFETY: the diagnostics route returns `{ ok, report, logPath, settingsPath }`; report is checked below.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+      const report = body.report
+      if (!response.ok || body.ok !== true || typeof report !== "string")
+        throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`)
+      const written = await Promise.try(() =>
+        platform.writeClipboardText ? platform.writeClipboardText(report).then(() => true) : writeClipboard(report),
+      )
+      if (!written) throw new Error(language.t("settings.network.diagnostics.clipboardUnavailable"))
+      showToast({ title: language.t("settings.network.diagnostics.copied") })
+    } catch (error) {
+      showToast({
+        title: language.t("settings.network.diagnostics.copyError", {
+          error: errorMessage(error, language.t("common.requestFailed")),
+        }),
+      })
+    }
+  }
+
   return {
     active,
     focused: () => !!promptRef?.contains(document.activeElement),
@@ -413,6 +470,9 @@ export function createActiveSessionRegion(input: {
             return egressMode()
           },
           openNetworkSettings: () => showNetworkSettings(),
+          retryOnce,
+          resetAndRotate,
+          copyDebugReport,
           openAttachment,
         }),
     },

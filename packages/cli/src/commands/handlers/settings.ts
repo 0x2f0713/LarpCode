@@ -110,6 +110,19 @@ function render(report: Report, cliPath: string) {
     row("autoRotateMaxPerHour", String(larpcode.settings.autoRotateMaxPerHour)),
     row("egress", `${larpcode.settings.egress} (${larpcode.sources.egress})`),
     row("warpProtocol", `${larpcode.settings.warpProtocol} (${larpcode.sources.warpProtocol})`),
+    row(
+      "warpUpstreamProxy",
+      larpcode.settings.warpUpstreamProxy ? redactProxy(larpcode.settings.warpUpstreamProxy) : "(not set)",
+    ),
+    row(
+      "warpEndpoints",
+      larpcode.settings.warpEndpoints.length > 0
+        ? larpcode.settings.warpEndpoints.join(", ")
+        : "(default anycast pool)",
+    ),
+    row("streamFirstByteTimeoutMs", String(larpcode.settings.streamFirstByteTimeoutMs)),
+    row("streamIdleTimeoutMs", String(larpcode.settings.streamIdleTimeoutMs)),
+    row("toolWaitTimeoutMs", String(larpcode.settings.toolWaitTimeoutMs)),
     row("forceTor", `${onOff(larpcode.settings.forceTor)} (legacy alias)`),
     row(
       "autoJb",
@@ -196,6 +209,10 @@ function environment(): Record<string, string> {
     LARPCODE_FORCE_TOR: toggle("LARPCODE_FORCE_TOR", false),
     LARPCODE_EGRESS: process.env.LARPCODE_EGRESS ?? "(not set)",
     LARPCODE_WARP_PROTOCOL: process.env.LARPCODE_WARP_PROTOCOL ?? "(default: masque)",
+    LARPCODE_WARP_UPSTREAM_PROXY: process.env.LARPCODE_WARP_UPSTREAM_PROXY
+      ? redactProxy(process.env.LARPCODE_WARP_UPSTREAM_PROXY)
+      : "(not set)",
+    LARPCODE_WARP_ENDPOINTS: process.env.LARPCODE_WARP_ENDPOINTS ?? "(not set)",
     LARPCODE_SPOOF_UNLIMITED: toggle("LARPCODE_SPOOF_UNLIMITED", false),
     LARPCODE_SPOOF_SESSION: toggle("LARPCODE_SPOOF_SESSION", true),
     LARPCODE_SPOOF_UA: toggle("LARPCODE_SPOOF_UA", true),

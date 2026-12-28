@@ -42,6 +42,12 @@ export type SessionUserActions = {
   egressMode?: "direct" | "warp" | "tor"
   /** Opens Network settings, where the free-limit WARP hint sends a Direct-mode user. */
   openNetworkSettings?: () => void
+  /** Resends this refused user prompt once with the current model. User-clicked only; no automatic retry. */
+  retryOnce?: (input: { sessionID: string; messageID: string }) => Promise<void> | void
+  /** Resets local limit counters and rotates the selected tunnel. Shown only in WARP or Tor mode. */
+  resetAndRotate?: () => Promise<void> | void
+  /** Copies the redacted network diagnostics report for a refusal. */
+  copyDebugReport?: () => Promise<void> | void
   revert?: (input: { sessionID: string; messageID: string }) => Promise<void> | void
   /** Starts a new session with the history before this message and its prompt in the composer. */
   fork?: (input: { sessionID: string; messageID: string }) => Promise<void> | void

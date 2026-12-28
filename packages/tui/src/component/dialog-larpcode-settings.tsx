@@ -190,6 +190,19 @@ export function DialogLarpcodeSettings() {
         open: true,
       },
       {
+        title: "Free models",
+        category: "Auto JB",
+        value: "autoJbFreeModels",
+        description: `Free models share opencode.ai's free quota. Auto JB adds about ${data.autoJb.estimatedTokens.toLocaleString(
+          "en-US",
+        )} tokens per request, so it is skipped for them unless this is on.${
+          data.autoJb.skipped === "free-model" ? " Currently skipped for this free model." : ""
+        }`,
+        keywords: "auto jb free models shared pool quota tokens opt-in",
+        footer: onOff(data.autoJb.autoJbFreeModels),
+        choice: true,
+      },
+      {
         title: "Refresh catalog",
         category: "Auto JB",
         value: "refreshCatalog",
@@ -423,6 +436,7 @@ export function DialogLarpcodeSettings() {
     if (!current || !value || larpcode.saving()) return
     try {
       if (value === "autoJb") return void toggleAutoJb()
+      if (value === "autoJbFreeModels") return void toggleAutoJbFreeModels()
       if (value === "profile") return void cycleProfile(direction)
       if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
       if (value === "autoReset") return void (await larpcode.update({ autoReset: current.settings.autoReset === false }))
@@ -486,6 +500,21 @@ export function DialogLarpcodeSettings() {
     try {
       await larpcode.setAutoJb(next)
       toast.show({ message: `Auto JB ${next ? "enabled" : "disabled"}`, variant: next ? "success" : "info" })
+    } catch (error) {
+      toast.error(error)
+    }
+  }
+
+  async function toggleAutoJbFreeModels() {
+    const current = data()
+    if (!current || larpcode.saving()) return
+    const next = !current.autoJb.autoJbFreeModels
+    try {
+      await larpcode.setAutoJbFreeModels(next)
+      toast.show({
+        message: `Auto JB on free models ${next ? "enabled" : "disabled"}`,
+        variant: next ? "success" : "info",
+      })
     } catch (error) {
       toast.error(error)
     }
@@ -714,6 +743,7 @@ export function DialogLarpcodeSettings() {
       return
     }
     if (value === "autoJb") return void toggleAutoJb()
+    if (value === "autoJbFreeModels") return void toggleAutoJbFreeModels()
     if (value === "profile") return openProfilePicker()
     if (value === "instructions") return confirmResetInstructions()
     if (value === "refreshCatalog") return void refreshCatalog()

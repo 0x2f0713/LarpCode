@@ -47,6 +47,9 @@ type StubState = {
   exportBody: Record<string, unknown>
   restoreStatus: number
   restoreBody: Record<string, unknown>
+  bridges: string[]
+  bridgeTestStatus: number
+  bridgeTestBody: Record<string, unknown>
 }
 
 async function stubServer(initial: Partial<StubState> = {}) {
@@ -56,6 +59,9 @@ async function stubServer(initial: Partial<StubState> = {}) {
     exportBody: {},
     restoreStatus: 200,
     restoreBody: {},
+    bridges: [],
+    bridgeTestStatus: 200,
+    bridgeTestBody: {},
     ...initial,
   }
   const server = Bun.serve({
@@ -66,6 +72,20 @@ async function stubServer(initial: Partial<StubState> = {}) {
         return Response.json({ version: OPENCODE_VERSION, pid: process.pid, urls: [], paths: { tmp: "/tmp/opencode" } })
       }
       if (url.pathname === "/_larpcode/egress/client") return Response.json({ ok: false }, { status: 404 })
+      if (url.pathname === "/_larpcode/settings") {
+        if (request.method === "GET") return Response.json({ ok: true, settings: { torBridges: state.bridges } })
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+        state.requests.push({ path: url.pathname, body })
+        if (Array.isArray(body.torBridges)) {
+          state.bridges = body.torBridges.filter((item): item is string => typeof item === "string")
+        }
+        return Response.json({ ok: true, settings: { torBridges: state.bridges } })
+      }
+      if (url.pathname === "/_larpcode/egress/bridges/test") {
+        const parsed: unknown = await request.json().catch(() => undefined)
+        state.requests.push({ path: url.pathname, body: parsed ?? {} })
+        return Response.json(state.bridgeTestBody, { status: state.bridgeTestStatus })
+      }
       if (url.pathname === "/_larpcode/backup/export" || url.pathname === "/_larpcode/backup/restore") {
         const body: unknown = await request.json().catch(() => undefined)
         state.requests.push({ path: url.pathname, body })
@@ -422,4 +442,137 @@ describe("CLI backup commands", () => {
       await server.stop(true)
     }
   })
+})
+
+describe("CLI Tor bridge commands", () => {
+  test("list/add/remove/import/test use the running server and honor bridge validation", async () => {
+    const seed = "snowflake 192.0.2.2:80 BB url=https://x"
+    const first = "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"
+    const second = "webtunnel 192.0.2.3:443 CC url=https://y"
+    const stub = await stubServer({ bridges: [seed] })
+    try {
+      const listed = await runCli(["--server", stub.url, "egress", "bridges", "list"])
+      expect(listed.exitCode).toBe(0)
+      expect(listed.stdout).toContain(`server ${stub.url}`)
+      expect(listed.stdout).toContain(seed)
+
+      const added = await runCli([
+        "--server",
+        stub.url,
+        "egress",
+        "bridges",
+        "add",
+        "obfs4",
+        "192.0.2.1:443",
+        "AA",
+        "cert=abc",
+        "iat-mode=0",
+      ])
+      expect(added.exitCode).toBe(0)
+      expect(added.stdout).toContain("2 bridge(s) saved:")
+      expect(added.stdout).toContain(first)
+      expect(stub.state.requests[0]).toEqual({ path: "/_larpcode/settings", body: { torBridges: [seed, first] } })
+
+      const removed = await runCli(["--server", stub.url, "egress", "bridges", "remove", "1"])
+      expect(removed.exitCode).toBe(0)
+      expect(removed.stdout).toContain("1 bridge(s) saved:")
+      expect(stub.state.requests[1]).toEqual({ path: "/_larpcode/settings", body: { torBridges: [first] } })
+
+      const outOfRange = await runCli(["--server", stub.url, "egress", "bridges", "remove", "9"])
+      expect(outOfRange.exitCode).toBe(1)
+      expect(outOfRange.stderr).toContain("Bridge index must be between 1 and 1, or 'all'.")
+      expect(stub.state.requests).toHaveLength(2)
+
+      const invalidAdd = await runCli(["--server", stub.url, "egress", "bridges", "add", "nonsense"])
+      expect(invalidAdd.exitCode).toBe(1)
+      expect(stub.state.requests).toHaveLength(2)
+
+      const file = path.join(root, "bridges.txt")
+      fs.writeFileSync(file, `${first}\n\n${second}\n`, "utf8")
+      const imported = await runCli(["--server", stub.url, "egress", "bridges", "import", file])
+      expect(imported.exitCode).toBe(0)
+      expect(imported.stdout).toContain("2 bridge(s) saved:")
+      expect(stub.state.requests[2]).toEqual({ path: "/_larpcode/settings", body: { torBridges: [first, second] } })
+
+      const cleared = await runCli(["--server", stub.url, "egress", "bridges", "remove", "all"])
+      expect(cleared.exitCode).toBe(0)
+      expect(cleared.stdout).toContain("No Tor bridges saved.")
+      expect(stub.state.requests[3]).toEqual({ path: "/_larpcode/settings", body: { torBridges: [] } })
+
+      stub.state.bridgeTestBody = {
+        ok: true,
+        bridges: 2,
+        torrcPath: "/tmp/torrc",
+        transports: { obfs4: "/deps/tor/lyrebird", webtunnel: "/deps/tor/lyrebird" },
+      }
+      const tested = await runCli(["--server", stub.url, "egress", "bridges", "test"])
+      expect(tested.exitCode).toBe(0)
+      expect(tested.stdout).toContain("Tor config valid (2 bridge(s)).")
+      expect(tested.stdout).toContain("torrc: /tmp/torrc")
+      expect(tested.stdout).toContain("transports: obfs4, webtunnel")
+      expect(stub.state.requests[4]).toEqual({ path: "/_larpcode/egress/bridges/test", body: {} })
+
+      stub.state.bridgeTestStatus = 400
+      stub.state.bridgeTestBody = { ok: false, error: "invalid torBridges: bad line", logTail: ["[err] torrc rejected"] }
+      const failed = await runCli(["--server", stub.url, "egress", "bridges", "test"])
+      expect(failed.exitCode).toBe(1)
+      expect(failed.stderr).toContain("invalid torBridges: bad line")
+      expect(failed.stderr).toContain("[err] torrc rejected")
+    } finally {
+      await stub.stop()
+    }
+  }, 120_000)
+
+  test("local fallback saves bridges to settings and checks PT binaries next to tor", async () => {
+    const first = "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"
+    const second = "snowflake 192.0.2.2:80 BB url=https://x"
+    const env = cleanEnv()
+
+    const addOne = await runCli(["egress", "bridges", "add", first], env)
+    expect(addOne.exitCode).toBe(0)
+    expect(addOne.stdout).toContain("1 bridge(s) saved:")
+    const settingsFile = path.join(root, "data", "opencode", "larpcode-settings.json")
+    expect(JSON.parse(fs.readFileSync(settingsFile, "utf8")).torBridges).toEqual([first])
+
+    const addTwo = await runCli(["egress", "bridges", "add", second], env)
+    expect(addTwo.exitCode).toBe(0)
+    expect(addTwo.stdout).toContain("2 bridge(s) saved:")
+    const listed = await runCli(["egress", "bridges", "list"], env)
+    expect(listed.exitCode).toBe(0)
+    expect(listed.stdout).toContain(first)
+    expect(listed.stdout).toContain(second)
+
+    const fakeDir = path.join(root, "fake-tor")
+    fs.mkdirSync(fakeDir, { recursive: true })
+    const tor = path.join(fakeDir, process.platform === "win32" ? "tor.exe" : "tor")
+    const lyrebird = path.join(fakeDir, process.platform === "win32" ? "lyrebird.exe" : "lyrebird")
+    fs.writeFileSync(tor, "")
+    fs.writeFileSync(lyrebird, "")
+    const torEnv = cleanEnv({ LARPCODE_TOR_BIN: tor, PATH: fakeDir })
+
+    const tested = await runCli(["egress", "bridges", "test"], torEnv)
+    expect(tested.exitCode).toBe(0)
+    expect(tested.stdout).toContain(`ok  obfs4  ${lyrebird}`)
+    expect(tested.stdout).toContain(`ok  snowflake  ${lyrebird}`)
+    expect(tested.stdout).toContain("Saved 2 bridge(s)")
+
+    const removed = await runCli(["egress", "bridges", "remove", "1"], env)
+    expect(removed.exitCode).toBe(0)
+    expect(JSON.parse(fs.readFileSync(settingsFile, "utf8")).torBridges).toEqual([second])
+
+    const emptyBin = path.join(root, "empty-bin")
+    fs.mkdirSync(emptyBin, { recursive: true })
+    const noTor = await runCli(
+      ["egress", "bridges", "test"],
+      cleanEnv({ LARPCODE_TOR_BIN: path.join(root, "absent-tor"), PATH: emptyBin }),
+    )
+    expect(noTor.exitCode).toBe(1)
+    expect(noTor.stderr).toContain("Tor binary was not found")
+
+    fs.rmSync(lyrebird, { force: true })
+    const missingPt = await runCli(["egress", "bridges", "test"], torEnv)
+    expect(missingPt.exitCode).toBe(1)
+    expect(missingPt.stderr).toContain("No pluggable transport binary found for: snowflake")
+    expect(missingPt.stdout).toContain("missing  snowflake")
+  }, 120_000)
 })

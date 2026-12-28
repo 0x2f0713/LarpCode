@@ -12,10 +12,12 @@ import { createServer } from "node:net"
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { findWgcf, findWireproxy } from "./larpcode-dependencies.js"
-import { installDependency } from "./larpcode-deps-install.js"
+import { ensureDependencies, findWgcf, findWireproxy } from "./larpcode-dependencies.js"
+import { withUpstreamProxyEnv } from "./larpcode-egress-env.js"
 import { runEgressCommand as run } from "./larpcode-egress-run.js"
+import { checkWarpRoute } from "./larpcode-egress-route.js"
 import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
+import * as LarpcodeSettings from "./larpcode-settings.js"
 import { isBurnedIp } from "./larpcode-egress-history.js"
 import {
   canonicalEgressIdentity,
@@ -34,6 +36,7 @@ import { WGCF_VERSION, WIREPROXY_VERSION, missingAssetMessage, resolveAsset } fr
 import {
   DEFAULT_WARP_ENDPOINT,
   WARP_KEEPALIVE_SECS,
+  acquireRegistrationLock,
   chooseWarpEndpoint,
   classifyRegistrationFailure,
   clearRegistrationBackoff,
@@ -105,7 +108,9 @@ const TUNNEL_DEADLINE_MS = 10_000
 const HANDSHAKE_WAIT_MS = 5_500
 const HANDSHAKE_UNANSWERED_AFTER_MS = 5_000
 const IO_TIMEOUT_AFTER_MS = 7_000
-const TRACE_VERIFY_TIMEOUT_MS = 10_000
+export const TRACE_VERIFY_TIMEOUT_MS = 30_000
+const TRACE_ATTEMPT_TIMEOUT_MS = 8_000
+const TRACE_RETRY_DELAY_MS = 500
 const MAX_ENDPOINT_ATTEMPTS = 5
 const PORT_TAKEN_RETRY_DELAY_MS = 500
 const HANDSHAKE_RESPONSE_MARKER = "Received handshake response"
@@ -290,24 +295,48 @@ export async function waitForWarpTrace(
   proxyHttpUrl: string,
   timeoutMs = TRACE_VERIFY_TIMEOUT_MS,
   fetchImpl: typeof fetch = rawFetch(),
-  options: { retryDelayMs?: number; attemptTimeoutMs?: number; cancelled?: () => boolean } = {},
+  options: {
+    retryDelayMs?: number
+    attemptTimeoutMs?: number
+    log?: (line: string) => void
+    cancelled?: () => boolean
+  } = {},
 ): Promise<WarpTraceProbe> {
-  const deadline = Date.now() + Math.max(0, timeoutMs)
-  const retryDelayMs = Math.max(0, options.retryDelayMs ?? 250)
-  const attemptTimeoutMs = Math.max(100, options.attemptTimeoutMs ?? 4_000)
+  const log = (line: string) => logTo(options.log, line)
+  const startedAt = Date.now()
+  const deadline = startedAt + Math.max(0, timeoutMs)
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? TRACE_RETRY_DELAY_MS)
+  const attemptTimeoutMs = Math.max(100, options.attemptTimeoutMs ?? TRACE_ATTEMPT_TIMEOUT_MS)
   let last: WarpTraceProbe = { ok: false, error: "trace probe timed out" }
   let first = true
+  let attempts = 0
+  log(
+    `[trace] start timeout=${Math.max(0, timeoutMs)}ms attemptTimeout=${attemptTimeoutMs}ms retryDelay=${retryDelayMs}ms`,
+  )
+  const cancelledProbe = (): WarpTraceProbe => {
+    if (attempts <= 1) return { ok: false, error: "trace probe was cancelled" }
+    log(`[trace] cancelled attempts=${attempts} elapsed=${Date.now() - startedAt}ms`)
+    return { ok: false, error: "trace probe cancelled" }
+  }
   while (first || Date.now() < deadline) {
+    if (options.cancelled?.()) return cancelledProbe()
     first = false
-    if (options.cancelled?.()) return { ok: false, error: "trace probe was cancelled" }
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
+    attempts += 1
+    log(`[trace] attempt=${attempts} elapsed=${Date.now() - startedAt}ms`)
     last = await probeWarpTrace(proxyHttpUrl, Math.min(attemptTimeoutMs, remaining), fetchImpl)
-    if (last.ok) return last
-    if (options.cancelled?.()) return { ok: false, error: "trace probe was cancelled" }
+    if (last.ok) {
+      if (options.cancelled?.()) return cancelledProbe()
+      log(`[trace] ok attempts=${attempts} elapsed=${Date.now() - startedAt}ms ip=${last.ip}`)
+      return last
+    }
+    log(`[trace] attempt=${attempts} failed error=${last.error} elapsed=${Date.now() - startedAt}ms`)
+    if (options.cancelled?.()) return cancelledProbe()
     if (Date.now() + retryDelayMs >= deadline) break
     await sleep(retryDelayMs)
   }
+  log(`[trace] failed attempts=${attempts} elapsed=${Date.now() - startedAt}ms error=${last.error}`)
   return last
 }
 
@@ -326,36 +355,29 @@ async function resolveDeps(
     }
     return { ok: true, wireproxy, wgcf }
   }
-  if (!wireproxy) {
-    const asset = resolveAsset("wireproxy")
-    if (!asset) return { ok: false, step: "dependency", error: missingAssetMessage("wireproxy") }
-    options.onInstalling?.({ id: wireproxyAssetId(), name: "wireproxy", version: WIREPROXY_VERSION })
-    try {
-      const result = await installDependency("wireproxy")
-      if (!result.ok) return { ok: false, step: "install-wireproxy", error: result.error }
-      wireproxy = result.path
-    } finally {
-      options.onInstalling?.(undefined)
+  const missing: ("wireproxy" | "wgcf")[] = []
+  if (!wireproxy) missing.push("wireproxy")
+  if (!wgcf) missing.push("wgcf")
+  if (missing.length > 0) {
+    for (const id of missing) {
+      if (!resolveAsset(id)) return { ok: false, step: "dependency", error: missingAssetMessage(id) }
     }
-  }
-  if (!wgcf) {
-    options.onInstalling?.({ id: wgcfAssetId(), name: "wgcf", version: WGCF_VERSION })
-    try {
-      const result = await installDependency("wgcf")
-      if (!result.ok) return { ok: false, step: "install-wgcf", error: result.error }
-      wgcf = result.path
-    } finally {
-      options.onInstalling?.(undefined)
+    const ensured = await ensureDependencies(missing, {
+      onInstalling: (info) => options.onInstalling?.(info),
+    })
+    for (const result of ensured.results) {
+      if (!result.ok || !result.path) {
+        return {
+          ok: false,
+          step: `install-${result.id}`,
+          error: result.error ?? `Could not install ${result.id}`,
+        }
+      }
+      if (result.id === "wireproxy") wireproxy = result.path
+      else wgcf = result.path
     }
   }
   return { ok: true, wireproxy: wireproxy!, wgcf: wgcf! }
-}
-
-function wireproxyAssetId(): string {
-  return "wireproxy"
-}
-function wgcfAssetId(): string {
-  return "wgcf"
 }
 
 const ACCOUNT_FILE = "wgcf-account.toml"
@@ -484,41 +506,56 @@ async function registerFreshIdentity(
   if (cancelled?.()) {
     return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
   }
-  const backoff = registrationBackoffRemaining(dir)
-  if (backoff > 0) {
-    const minutes = Math.max(1, Math.ceil(backoff / 60_000))
-    return {
-      ok: false,
-      step: "register",
-      retryAfterMs: backoff,
-      error: `wgcf register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min, or use Tor or Direct.`,
+  const lock = await acquireRegistrationLock(dir)
+  if (!lock.ok) {
+    log(`[warp] registration lock busy: ${lock.error}`)
+    return { ok: false, step: "register", error: lock.error }
+  }
+  try {
+    if (cancelled?.()) {
+      return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
     }
-  }
-  log("[warp] wgcf register")
-  const registered = await run(
-    wgcfBin,
-    ["register", "--accept-tos", "--config", paths.accountPath],
-    45_000,
-    cancelled,
-  )
-  if (registered.cancelled || cancelled?.()) {
-    cleanupTempIdentity(dir, tag)
-    return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
-  }
-  if (registered.code !== 0) {
-    cleanupTempIdentity(dir, tag)
-    const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
-    const kind = classifyRegistrationFailure(detail)
-    if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
-    log(`[warp] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
-    return {
-      ok: false,
-      step: "register",
-      ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
-      error: wgcfRegisterFailureMessage(registered.code, detail),
+    const backoff = registrationBackoffRemaining(dir)
+    if (backoff > 0) {
+      const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+      return {
+        ok: false,
+        step: "register",
+        retryAfterMs: backoff,
+        error: `wgcf register is cooling down after Cloudflare rate limiting. Try again in ${minutes} min, or use Tor or Direct.`,
+      }
     }
+    log("[warp] wgcf register")
+    const upstreamProxy = LarpcodeSettings.resolved().warpUpstreamProxy
+    if (upstreamProxy) log("[warp] register via configured upstream proxy")
+    const registered = await run(
+      wgcfBin,
+      ["register", "--accept-tos", "--config", paths.accountPath],
+      45_000,
+      cancelled,
+      withUpstreamProxyEnv(upstreamProxy),
+    )
+    if (registered.cancelled || cancelled?.()) {
+      cleanupTempIdentity(dir, tag)
+      return { ok: false, step: "cancelled", error: "WARP registration was cancelled", retryable: true }
+    }
+    if (registered.code !== 0) {
+      cleanupTempIdentity(dir, tag)
+      const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
+      const kind = classifyRegistrationFailure(detail)
+      if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+      log(`[warp] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
+      return {
+        ok: false,
+        step: "register",
+        ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+        error: wgcfRegisterFailureMessage(registered.code, detail),
+      }
+    }
+    clearRegistrationBackoff(dir)
+  } finally {
+    lock.release()
   }
-  clearRegistrationBackoff(dir)
   const generated = await generateProfile(wgcfBin, paths.accountPath, paths.profilePath, log, endpoint, cancelled)
   if (!generated.ok) {
     cleanupTempIdentity(dir, tag)
@@ -562,15 +599,16 @@ function warpEndpointCandidates(options: WarpSetupOptions, preferred: ReadonlyAr
     seen.add(endpoint)
     candidates.push(endpoint)
   }
-  const pushSaved = (value: string | undefined) => {
-    const endpoint = value?.trim()
-    if (!endpoint || endpoint === DEFAULT_WARP_ENDPOINT) return
-    push(endpoint)
-  }
+  const custom = LarpcodeSettings.resolved().warpEndpoints
+  const pool = custom.length > 0 ? custom : warpEndpointPool()
   push(options.endpoint)
-  for (const endpoint of preferred) pushSaved(endpoint)
-  push(chooseWarpEndpoint())
-  for (const endpoint of warpEndpointPool()) push(endpoint)
+  for (const endpoint of preferred) {
+    const trimmed = endpoint?.trim()
+    if (!trimmed || trimmed === DEFAULT_WARP_ENDPOINT) continue
+    push(trimmed)
+  }
+  push(chooseWarpEndpoint(Math.random, pool))
+  for (const endpoint of pool) push(endpoint)
   return candidates
 }
 
@@ -802,6 +840,7 @@ async function tryProfileEndpoints(
       const httpUrl = `http://${encodeURIComponent(httpUsername)}:${encodeURIComponent(httpPassword)}@127.0.0.1:${httpPort}`
       const socksUrl = `socks5://${encodeURIComponent(socksUsername)}:${encodeURIComponent(socksPassword)}@127.0.0.1:${socksPort}`
       const trace = await waitForWarpTrace(httpUrl, traceTimeoutMs, fetchImpl, {
+        log,
         cancelled: options.cancelled,
       })
       if (options.cancelled?.()) {
@@ -811,6 +850,9 @@ async function tryProfileEndpoints(
       if (!trace.ok) {
         const tail = tailLogLines(logPath, 5)
         await stopSupervisedPid(pidFile)
+        if (options.cancelled?.()) {
+          return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+        }
         lastFailure = {
           ok: false,
           step: "trace",
@@ -825,6 +867,24 @@ async function tryProfileEndpoints(
       if (options.cancelled?.()) {
         await stopSupervisedPid(pidFile)
         return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+      }
+      const route = await checkWarpRoute(trace.ip, { log })
+      if (options.cancelled?.()) {
+        await stopSupervisedPid(pidFile)
+        return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
+      }
+      if (!route.ok) {
+        const tail = tailLogLines(logPath, 5)
+        await stopSupervisedPid(pidFile)
+        lastFailure = {
+          ok: false,
+          step: "route",
+          error: route.problem.error,
+          retryable: true,
+          ...(tail.length > 0 ? { logTail: tail } : {}),
+        }
+        log(`[warp] wrong route ip=${trace.ip} kind=${route.problem.kind}`)
+        return lastFailure
       }
       const rejection = reject?.(trace.ip)
       if (rejection) {
@@ -1157,8 +1217,19 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
           `http://${parsed.httpUser}:${parsed.httpPass}@127.0.0.1:${parsed.httpPort}`,
           options.traceTimeoutMs ?? TRACE_VERIFY_TIMEOUT_MS,
           options.probeFetch ?? rawFetch(),
+          { log, cancelled: options.cancelled },
         )
         if (trace.ok) ipBefore = trace.ip
+        if (options.cancelled?.()) {
+          return {
+            status: "failed",
+            step: "cancelled",
+            error: "WARP rotation was cancelled",
+            ip_before: ipBefore,
+            steps,
+            ...(hadLiveTunnel ? { keptPrevious: true } : {}),
+          }
+        }
       }
     }
   }

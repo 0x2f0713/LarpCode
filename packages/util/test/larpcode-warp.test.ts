@@ -259,6 +259,27 @@ describe("WARP readiness and trace probes", () => {
       await waitForWarpTrace("http://127.0.0.1:41001", 40, failing, { retryDelayMs: 5, attemptTimeoutMs: 20 }),
     ).toEqual({ ok: false, error: "trace returned HTTP 502" })
   })
+
+  test("waitForWarpTrace logs attempts and stops promptly when cancelled", async () => {
+    let attempts = 0
+    const log: string[] = []
+    const failing = (async () => {
+      attempts += 1
+      return new Response("error", { status: 502 })
+    }) as unknown as typeof fetch
+    expect(
+      await waitForWarpTrace("http://127.0.0.1:41001", 500, failing, {
+        retryDelayMs: 5,
+        attemptTimeoutMs: 20,
+        log: (line) => log.push(line),
+        cancelled: () => attempts >= 2,
+      }),
+    ).toEqual({ ok: false, error: "trace probe cancelled" })
+    expect(attempts).toBe(2)
+    expect(log.some((line) => line.includes("[trace] start"))).toBeTrue()
+    expect(log.some((line) => line.includes("[trace] attempt=2 failed error=trace returned HTTP 502"))).toBeTrue()
+    expect(log.some((line) => line.includes("[trace] cancelled attempts=2"))).toBeTrue()
+  })
 })
 
 describe("WARP rotation classification", () => {

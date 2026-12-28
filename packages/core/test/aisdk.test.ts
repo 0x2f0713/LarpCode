@@ -7,6 +7,7 @@ import { SessionRunnerRetry } from "@opencode/core/session/runner/retry"
 import { toSessionError } from "@opencode/core/session/to-session-error"
 import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
+import { EgressNotReadyError } from "@opencode/util/larpcode-egress-state"
 import {
   ai,
   AIError,
@@ -1195,6 +1196,60 @@ it.effect("classifies native fetch failures as request transport errors", () =>
     expect(error.message).toBe("connect ECONNREFUSED 127.0.0.1:443")
     expect(error.reason.cause).toBe(cause)
     expect(SessionRunnerRetry.isRetryable(error)).toBeTrue()
+  }),
+)
+
+it.effect("fails closed without session retries when the egress tunnel is not ready", () =>
+  Effect.gen(function* () {
+    const cause = new EgressNotReadyError({
+      mode: "warp",
+      phase: "failed",
+      step: "trace",
+      error: "trace probe timed out",
+    })
+    const direct = yield* streamFailure(cause)
+    expect(direct.reason).toMatchObject({
+      _tag: "Transport",
+      transport: "http",
+      operation: "request",
+      phase: "prepare",
+      delivery: "rejected",
+      recovery: "fail",
+    })
+    expect(direct.message).toBe(cause.message)
+    expect(direct.reason.cause).toBe(cause)
+    expect(direct.isRetryable).toBeFalse()
+    expect(SessionRunnerRetry.isRetryable(direct)).toBeFalse()
+  }),
+)
+
+it.effect("fails closed when an API SDK error wraps an egress failure", () =>
+  Effect.gen(function* () {
+    const cause = new EgressNotReadyError({
+      mode: "warp",
+      phase: "failed",
+      step: "trace",
+      error: "trace probe timed out",
+    })
+    const wrapped = yield* streamFailure(
+      apiCallError({
+        message: "Cannot connect to API: WARP is not ready",
+        isRetryable: true,
+        cause,
+      }),
+    )
+    expect(wrapped.reason).toMatchObject({
+      _tag: "Transport",
+      transport: "http",
+      operation: "request",
+      phase: "prepare",
+      delivery: "rejected",
+      recovery: "fail",
+    })
+    expect(wrapped.message).toBe(cause.message)
+    expect(wrapped.reason.cause).toBeInstanceOf(APICallError)
+    expect(wrapped.isRetryable).toBeFalse()
+    expect(SessionRunnerRetry.isRetryable(wrapped)).toBeFalse()
   }),
 )
 

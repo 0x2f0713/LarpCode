@@ -8,6 +8,7 @@ import {
   type PublicEgressState,
 } from "@opencode/util/larpcode-egress-state"
 import { Effect, Option, Redacted } from "effect"
+import { spawnSync } from "node:child_process"
 import { EOL } from "node:os"
 import { Server as ServerFlag } from "../../commands"
 import { Env } from "../../../env"
@@ -221,4 +222,26 @@ export function attempt<A>(run: () => Promise<A>) {
     try: run,
     catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
   })
+}
+
+/** Best-effort clipboard copy for CLI output; returns false when no tool works. */
+export function copyToClipboard(text: string): boolean {
+  const candidates =
+    process.platform === "win32"
+      ? [{ command: "clip.exe", args: [] as string[] }]
+      : process.platform === "darwin"
+        ? [{ command: "pbcopy", args: [] as string[] }]
+        : [
+            { command: "wl-copy", args: [] as string[] },
+            { command: "xclip", args: ["-selection", "clipboard"] },
+          ]
+  for (const candidate of candidates) {
+    try {
+      const result = spawnSync(candidate.command, candidate.args, { input: text, timeout: 3_000 })
+      if (result.status === 0) return true
+    } catch {
+      /* try the next clipboard tool */
+    }
+  }
+  return false
 }

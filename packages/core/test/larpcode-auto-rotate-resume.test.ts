@@ -7,18 +7,42 @@ import path from "node:path"
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-auto-rotate-resume-test-"))
 const envKeys = [
   "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CONFIG_HOME",
+  "LARPCODE_DESKTOP_XDG_ROOT",
+  "OPENCODE_DESKTOP_TEST_ROOT",
+  "LARPCODE_OPENCODE_DB",
+  "OPENCODE_DB",
   "LARPCODE_EGRESS",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
+  "LARPCODE_AUTO_ROTATE_PROBE",
   "LARPCODE_RESUME_AFTER_ROTATION",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
   string | undefined
 >
-process.env.XDG_DATA_HOME = root
-for (const key of envKeys.slice(1)) delete process.env[key]
+function applyTestEnv() {
+  process.env.XDG_DATA_HOME = root
+  process.env.XDG_STATE_HOME = path.join(root, "state")
+  process.env.XDG_CONFIG_HOME = path.join(root, "config")
+  process.env.LARPCODE_DESKTOP_XDG_ROOT = path.join(root, "desktop", "xdg")
+  process.env.OPENCODE_DESKTOP_TEST_ROOT = path.join(root, "desktop-test")
+  for (const key of [
+    "LARPCODE_OPENCODE_DB",
+    "OPENCODE_DB",
+    "LARPCODE_EGRESS",
+    "LARPCODE_AUTO_ROTATE",
+    "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
+    "LARPCODE_AUTO_ROTATE_PROBE",
+    "LARPCODE_RESUME_AFTER_ROTATION",
+  ] as const) {
+    delete process.env[key]
+  }
+}
+applyTestEnv()
 
 const plugin = await import("@opencode/core/plugin/larpcode-auto-rotate")
 const service = await import("@opencode/core/larpcode-egress-service")
@@ -144,11 +168,15 @@ const FAST = {
   readinessPollMs: 1,
   shortResetMarginMs: 1,
   waiterWaitMs: 1_000,
+  probeMode: "pool",
 } as const
 
 function configure(overrides: {
   timing?: Partial<import("@opencode/core/plugin/larpcode-auto-rotate").AutoRotateTiming>
   rotate?: () => Promise<import("@opencode/core/larpcode-egress-service").RotationOutcome>
+  traceOverride?: (
+    proxyHttpUrl: string,
+  ) => Promise<{ ok: boolean; ip?: string; warpOn?: boolean; error?: string }>
   failController?: string
 }) {
   plugin._resetAutoRotateForTests(overrides)
@@ -248,6 +276,33 @@ async function runRetry(event: RetryEvent) {
   await Effect.runPromise(handlers.get("retry")!(event))
 }
 
+async function runPrompt(sessionID: string) {
+  await Effect.runPromise(handlers.get("prompt")!({ sessionID }))
+}
+
+async function runIdle(sessionID: string) {
+  await Effect.runPromise(handlers.get("experimental.idle")!({ sessionID, background: [] }))
+}
+
+function diagLog(): string {
+  try {
+    return fs.readFileSync(path.join(root, "opencode", "log", "larpcode-diag.log"), "utf8")
+  } catch {
+    return ""
+  }
+}
+
+function seedLimitStore() {
+  const file = path.join(root, "opencode", "kv.json")
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ "free-limit": "1", "rate-limit-until": 123, "session-history": { keep: true } }),
+    "utf8",
+  )
+  return file
+}
+
 afterAll(() => {
   for (const key of envKeys) {
     if (saved[key] === undefined) delete process.env[key]
@@ -261,8 +316,8 @@ beforeEach(async () => {
   resetSession()
   plugin._resetAutoRotateForTests()
   for (const key of envKeys.slice(1)) delete process.env[key]
+  applyTestEnv()
   legacyEnv()
-  process.env.XDG_DATA_HOME = root
   rotation.resetRotationLimit()
   history.resetEgressHistory()
   state.resetEgressSnapshot()
@@ -286,13 +341,17 @@ function writeFullCap() {
 }
 
 describe("auto-rotate resume after rotation", () => {
-  test("registers both the response and retry hooks", () => {
-    expect([...handlers.keys()].sort()).toEqual(["http.response", "retry"])
+  test("registers response, retry, prompt and idle hooks", () => {
+    expect([...handlers.keys()].sort()).toEqual(["experimental.idle", "http.response", "prompt", "retry"])
   })
 
   test("resumeDecision only retries free-limit errors after a probe proved the new address or was unknown", () => {
     const settings = { resumeAfterRotation: true, egress: "warp" }
     expect(plugin.resumeDecision("provider.free-limit", { status: "rotated", probe: "ok" }, settings)).toEqual({
+      retry: true,
+      delay: 250,
+    })
+    expect(plugin.resumeDecision("provider.shared-pool-limit", { status: "rotated", probe: "ok" }, settings)).toEqual({
       retry: true,
       delay: 250,
     })
@@ -1476,5 +1535,241 @@ describe("auto-rotate resume after rotation", () => {
     expect(event.decision).toEqual({ retry: true, delay: 250 })
     expect(rotateCalls).toBe(1)
     expect(calls.prompt).toHaveLength(1)
+  })
+
+  test("no-probe rotation verifies the fresh exit, clears local limit state, resumes and logs each step", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { httpUrl: "http://127.0.0.1:40001" },
+    })
+    const limitFile = seedLimitStore()
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, probeMode: "none", rotationBudget: 1 },
+      rotate: async () => {
+        rotateCalls += 1
+        state.setEgressSnapshot({
+          mode: "warp",
+          phase: "ready",
+          exitIp: "203.0.113.6",
+          warp: { httpUrl: "http://127.0.0.1:40001" },
+        })
+        return rotated({ ip_after: "203.0.113.6" })
+      },
+      traceOverride: async (url) => {
+        expect(url).toBe("http://127.0.0.1:40001")
+        return { ok: true, ip: "203.0.113.6", warpOn: true }
+      },
+    })
+
+    await runResponse("ses_verified")
+    await waitFor(() => rotateCalls === 1 && state.getEgressSnapshot().exitIp === "203.0.113.6", "rotation")
+    const event = retryEvent("ses_verified")
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(rotateCalls).toBe(1)
+    expect(calls.create).toHaveLength(0)
+    expect(calls.prompt).toHaveLength(0)
+    expect(JSON.parse(fs.readFileSync(limitFile, "utf8"))).toEqual({ "session-history": { keep: true } })
+    const log = diagLog()
+    expect(log).toContain("[auto-rotate] trigger session=ses_verified mode=warp ip=203.0.113.5")
+    expect(log).toContain("[auto-rotate] rotate-start mode=warp")
+    expect(log).toContain("[auto-rotate] rotate-outcome ok=true status=rotated mode=warp probe=unknown tries=1")
+    expect(log).toContain("[auto-rotate] verified mode=warp ip_before=203.0.113.5 ip_after=203.0.113.6")
+    expect(log).toContain("[auto-rotate] limits-cleared json=2 kv=0 drafts=0")
+    expect(log).toContain("[auto-rotate] resume session=ses_verified mode=warp status=rotated probe=unknown")
+  })
+
+  test("a failed WARP trace verification does not resume the refused request", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { httpUrl: "http://127.0.0.1:40002" },
+    })
+    let rotateCalls = 0
+    configure({
+      timing: {
+        ...FAST,
+        probeMode: "none",
+        rotationBudget: 1,
+        attemptPauseMs: 1,
+        rotationSpacingMs: 0,
+        retryWaitMs: 5_000,
+        waiterWaitMs: 40,
+      },
+      rotate: async () => {
+        rotateCalls += 1
+        return rotated({ ip_after: "203.0.113.6" })
+      },
+      traceOverride: async () => ({ ok: false, error: "warp=off" }),
+    })
+
+    await runResponse("ses_bad_trace")
+    await waitFor(() => rotateCalls === 1, "rotation")
+    const event = retryEvent("ses_bad_trace")
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: false })
+    expect(rotateCalls).toBe(1)
+    expect(calls.create).toHaveLength(0)
+    const log = diagLog()
+    expect(log).toContain("[auto-rotate] verify-failed mode=warp ip=203.0.113.6")
+    expect(log).toContain("[auto-rotate] rotate-outcome ok=false status=failed mode=warp probe=failed tries=1 step=verify")
+    expect(log).not.toContain("[auto-rotate] resume session=ses_bad_trace")
+  })
+
+  test("the same-turn latch suppresses repeat refusals until the prompt, idle or a different model", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, probeMode: "none", rotationBudget: 1, ipCooldownMs: 60_000 },
+      rotate: async () => {
+        rotateCalls += 1
+        const next = `203.0.113.${5 + rotateCalls}`
+        state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: next })
+        return rotated({ ip_after: next, ip_before: `203.0.113.${4 + rotateCalls}` })
+      },
+    })
+    const modelA = { providerID: "opencode", id: "model-a" }
+    const modelB = { providerID: "opencode", id: "model-b" }
+
+    await runResponse("ses_latch", { model: modelA })
+    await waitFor(() => rotateCalls === 1 && state.getEgressSnapshot().exitIp === "203.0.113.6", "first rotate")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Same session and model within the turn: no second rotation.
+    await runResponse("ses_latch", { model: modelA })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(rotateCalls).toBe(1)
+    expect(diagLog()).toContain("[auto-rotate] suppress session=ses_latch reason=turn-latch")
+
+    // A different model in the same turn is a separate refusal event; put a
+    // fresh (not cooling) address live first so the cooldown cannot intercept it.
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+    await runResponse("ses_latch", { model: modelB })
+    await waitFor(() => rotateCalls === 2 && state.getEgressSnapshot().exitIp === "203.0.113.7", "model switch rotate")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // A new prompt clears the latch for the same model with a fresh address.
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.20" })
+    await runPrompt("ses_latch")
+    expect(diagLog()).toContain("[auto-rotate] reset session=ses_latch reason=prompt")
+    await runResponse("ses_latch", { model: modelB })
+    await waitFor(() => rotateCalls === 3, "prompt rotate")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // Idle also ends the turn latch.
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.30" })
+    await runIdle("ses_latch")
+    expect(diagLog()).toContain("[auto-rotate] reset session=ses_latch reason=idle")
+    await runResponse("ses_latch", { model: modelB })
+    await waitFor(() => rotateCalls === 4, "idle rotate")
+  })
+
+  test("per-session IP cooldown suppresses the same address after a prompt and allows a fresh one", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    let rotateCalls = 0
+    configure({
+      timing: { ...FAST, probeMode: "none", rotationBudget: 1, ipCooldownMs: 60_000 },
+      rotate: async () => {
+        rotateCalls += 1
+        const next = `203.0.113.${5 + rotateCalls * 10}`
+        state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: next })
+        return rotated({ ip_after: next })
+      },
+    })
+
+    await runResponse("ses_cool")
+    await waitFor(() => rotateCalls === 1 && state.getEgressSnapshot().exitIp === "203.0.113.15", "first rotate")
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    // A new prompt clears the turn latch, but the freshly recorded exit is cooling.
+    await runPrompt("ses_cool")
+    await runResponse("ses_cool")
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(rotateCalls).toBe(1)
+    expect(diagLog()).toContain("[auto-rotate] suppress session=ses_cool reason=ip-cooldown ip=203.0.113.15")
+
+    // A fresh address for the same session triggers a new rotation.
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.40" })
+    await runPrompt("ses_cool")
+    await runResponse("ses_cool")
+    await waitFor(() => rotateCalls === 2, "fresh address rotate")
+  })
+
+  test("the legacy pool probe is opt-in through LARPCODE_AUTO_ROTATE_PROBE=1", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_AUTO_ROTATE_PROBE = "1"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    configure({
+      timing: {
+        rotationSpacingMs: 0,
+        turnWaitChunkMs: 1,
+        minRetryMs: 1,
+        attemptPauseMs: 1,
+        probePollMs: 1,
+        probeMaxPolls: 5,
+        probeRetryDelayMs: 1,
+        probeSettleMs: 1,
+        probeDeleteRetryMs: 1,
+        retryWaitMs: 10,
+        retryWaitChunkMs: 1,
+        readinessWaitMs: 50,
+        readinessPollMs: 1,
+        shortResetMarginMs: 1,
+        waiterWaitMs: 1_000,
+      },
+      rotate: async () => rotated({ ip_after: "203.0.113.6" }),
+    })
+    probeOutcomes = [pongMessages]
+
+    await runResponse("ses_legacy_probe")
+    const event = retryEvent("ses_legacy_probe")
+    await runRetry(event)
+
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(calls.create).toHaveLength(1)
+    expect(calls.prompt).toHaveLength(1)
+    expect(calls.prompt[0].text).toBe(plugin.PROBE_PROMPT)
+  })
+
+  test("the pool probe defaults to off without an explicit opt-in", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    configure({
+      timing: {
+        rotationSpacingMs: 0,
+        turnWaitChunkMs: 1,
+        minRetryMs: 1,
+        attemptPauseMs: 1,
+        probePollMs: 1,
+        probeMaxPolls: 5,
+        probeRetryDelayMs: 1,
+        probeSettleMs: 1,
+        probeDeleteRetryMs: 1,
+        retryWaitMs: 10,
+        retryWaitChunkMs: 1,
+        readinessWaitMs: 50,
+        readinessPollMs: 1,
+        shortResetMarginMs: 1,
+        waiterWaitMs: 1_000,
+      },
+      rotate: async () => rotated({ ip_after: "203.0.113.6" }),
+    })
+    await runResponse("ses_no_probe_default")
+    const event = retryEvent("ses_no_probe_default")
+    await runRetry(event)
+    expect(event.decision).toEqual({ retry: true, delay: 250 })
+    expect(calls.create).toHaveLength(0)
+    expect(calls.prompt).toHaveLength(0)
+    expect(diagLog()).toContain("[auto-rotate] rotate-outcome ok=true status=rotated mode=warp probe=unknown tries=1")
   })
 })

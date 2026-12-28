@@ -40,7 +40,15 @@ export type Profile = {
 export type ProfileInfo = Omit<Profile, "content"> & { length: number }
 
 /** The model fields Auto JB can read from a request or a query string. */
-export type ModelRef = { providerID?: string; id?: string; modelID?: string }
+export type ModelRef = {
+  providerID?: string
+  id?: string
+  modelID?: string
+  /** Explicit free-model marker from a provider catalog. */
+  free?: boolean
+  /** Provider cost metadata: free when every declared input price is zero. */
+  cost?: unknown
+}
 
 /** Selection value meaning "model-specific when one matches, else universal". */
 export const AutoProfile = "auto"
@@ -51,13 +59,70 @@ export function filePath() {
 
 export type Preset = { id: string; name: string; content: string; description?: string }
 
-type State = { enabled?: unknown; content?: unknown; presets?: unknown; profile?: unknown }
+type State = {
+  enabled?: unknown
+  content?: unknown
+  presets?: unknown
+  profile?: unknown
+  autoJbFreeModels?: unknown
+}
+
+const FREE_MODEL_ENV = "LARPCODE_AUTO_JB_FREE_MODELS"
+const FREE_MODEL_IDS = new Set(["big-pickle"])
+
+function costInputs(cost: unknown): number[] {
+  const list = Array.isArray(cost) ? cost : cost && typeof cost === "object" ? [cost] : []
+  return list.flatMap((item) => {
+    if (!item || typeof item !== "object") return []
+    const input = (item as { input?: unknown }).input
+    return typeof input === "number" && Number.isFinite(input) ? [input] : []
+  })
+}
+
+/**
+ * Anonymous-pool free models on `opencode` and `larpcode` share opencode.ai's
+ * free quota. Auto JB adds request tokens and buys no extra protocol; callers
+ * skip it for these models unless the user opts in.
+ */
+export function isFreeModel(model?: ModelRef) {
+  if (!model) return false
+  if (model.free === true) return true
+  if (model.free === false) return false
+  const provider = (model.providerID ?? "").toLowerCase()
+  const id = (model.modelID ?? model.id ?? "").toLowerCase()
+  if (!id) return false
+  const inputs = costInputs(model.cost)
+  if (inputs.length > 0) return inputs.every((input) => input === 0)
+  if (provider !== "opencode" && provider !== "larpcode") return false
+  return FREE_MODEL_IDS.has(id) || /(?:^|[-_.])free(?:$|[-_.])/.test(id)
+}
+
+/** Rough token estimate for displaying Auto JB request overhead (~4 chars/token). */
+export function estimateTokens(text: string) {
+  return Math.ceil(text.length / 4)
+}
+
+function envBoolean(value: string | undefined): boolean | undefined {
+  if (value === undefined || value.trim() === "") return undefined
+  const normalized = value.trim().toLowerCase()
+  if (normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on") return true
+  if (normalized === "0" || normalized === "false" || normalized === "no" || normalized === "off") return false
+  return undefined
+}
+
+let stateMemo: { key: string; value: State } | undefined
 
 function read(): State {
   try {
+    const stat = fs.statSync(FILE)
+    const key = `${stat.mtimeMs}:${stat.size}`
+    if (stateMemo?.key === key) return stateMemo.value
     const value = JSON.parse(fs.readFileSync(FILE, "utf8")) as unknown
-    return value && typeof value === "object" ? (value as State) : {}
+    const state = value && typeof value === "object" ? (value as State) : {}
+    stateMemo = { key, value: state }
+    return state
   } catch {
+    stateMemo = undefined
     return {}
   }
 }
@@ -67,6 +132,7 @@ function write(state: State) {
   const temp = `${FILE}.${process.pid}.tmp`
   fs.writeFileSync(temp, JSON.stringify(state), "utf8")
   fs.renameSync(temp, FILE)
+  stateMemo = undefined
 }
 
 function info(profile: Profile): ProfileInfo {
@@ -195,6 +261,13 @@ export function enabled() {
   return read().enabled === true
 }
 
+/** Whether Auto JB is allowed on free models; env overrides the stored setting. */
+export function autoJbFreeModels() {
+  const override = envBoolean(process.env[FREE_MODEL_ENV])
+  if (override !== undefined) return override
+  return read().autoJbFreeModels === true
+}
+
 export function custom() {
   // An explicit empty string is a saved custom prompt: Auto JB stays on and
   // injects nothing. Only a missing key means "use the selected profile".
@@ -206,6 +279,80 @@ export function content(model?: ModelRef) {
   const value = read().content
   if (typeof value === "string") return value
   return resolveProfile(selection(), model)?.content ?? ""
+}
+
+export type Injection = {
+  readonly enabled: boolean
+  readonly applied: boolean
+  readonly custom: boolean
+  readonly content: string
+  readonly profile?: Profile
+  readonly freeModel: boolean
+  readonly autoJbFreeModels: boolean
+  readonly skipped?: "free-model"
+  readonly estimatedTokens: number
+}
+
+/**
+ * One-read snapshot for the per-request hook: state file, catalog cache and
+ * local drop-ins are stat-memoized, so the request path does not reparse the
+ * same JSON or rescan unchanged files several times per step.
+ */
+export function injection(model?: ModelRef): Injection {
+  const state = read()
+  const freeModel = isFreeModel(model)
+  const optIn = autoJbFreeModels()
+  const base = { freeModel, autoJbFreeModels: optIn }
+  if (state.enabled !== true) {
+    return { enabled: false, applied: false, custom: false, content: "", ...base, estimatedTokens: 0 }
+  }
+  if (typeof state.content === "string") {
+    const content = state.content
+    if (freeModel && !optIn) {
+      return {
+        enabled: true,
+        applied: false,
+        custom: true,
+        content: "",
+        ...base,
+        skipped: "free-model",
+        estimatedTokens: estimateTokens(content),
+      }
+    }
+    return {
+      enabled: true,
+      applied: content.trim().length > 0,
+      custom: true,
+      content,
+      ...base,
+      estimatedTokens: estimateTokens(content),
+    }
+  }
+  const selected =
+    typeof state.profile === "string" && hasProfile(state.profile) ? state.profile : AutoProfile
+  const profile = resolveProfile(selected, model)
+  const content = profile?.content ?? ""
+  if (freeModel && !optIn) {
+    return {
+      enabled: true,
+      applied: false,
+      custom: false,
+      content: "",
+      ...(profile ? { profile } : {}),
+      ...base,
+      skipped: "free-model",
+      estimatedTokens: estimateTokens(content),
+    }
+  }
+  return {
+    enabled: true,
+    applied: content.trim().length > 0,
+    custom: false,
+    content,
+    ...(profile ? { profile } : {}),
+    ...base,
+    estimatedTokens: estimateTokens(content),
+  }
 }
 
 export function presets(): Preset[] {
@@ -282,6 +429,15 @@ export function activePreset() {
 
 export function setEnabled(value: boolean) {
   write({ ...read(), enabled: value })
+}
+
+export function setAutoJbFreeModels(value: boolean) {
+  if (value) {
+    write({ ...read(), autoJbFreeModels: true })
+    return
+  }
+  const { autoJbFreeModels: _removed, ...rest } = read()
+  write(rest)
 }
 
 /**

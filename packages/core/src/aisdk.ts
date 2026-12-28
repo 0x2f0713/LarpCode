@@ -43,7 +43,13 @@ import type { ID, RuntimeInfo } from "./model.js"
 import { Provider } from "./provider.js"
 import { State } from "./state.js"
 import { stringify } from "./tool/runtime.js"
-import { markEgressRequest, diag, getEgressSnapshot, type RouteReason } from "@opencode/util/larpcode-egress-state"
+import {
+  EgressNotReadyError,
+  markEgressRequest,
+  diag,
+  getEgressSnapshot,
+  type RouteReason,
+} from "@opencode/util/larpcode-egress-state"
 import { noteIpUsage } from "@opencode/util/larpcode-egress-history"
 import { tlsFallbackFetch } from "@opencode/util/larpcode-tls-fallback"
 import {
@@ -1105,8 +1111,29 @@ function jsonValue(input: unknown): JSONValue {
   }
 }
 
+function egressNotReady(error: unknown, depth = 0): EgressNotReadyError | undefined {
+  if (depth > 6 || error === null || typeof error !== "object") return undefined
+  if (error instanceof EgressNotReadyError) return error
+  if ((error as { name?: unknown }).name === "EgressNotReadyError") return error as EgressNotReadyError
+  return egressNotReady((error as { cause?: unknown }).cause, depth + 1)
+}
+
 function llmError(error: unknown, operation: "request" | "read") {
   if (error instanceof AIError) return error
+  const egress = egressNotReady(error)
+  if (egress) {
+    return new AIError({
+      reason: new TransportError({
+        message: egress.message,
+        cause: error,
+        transport: "http",
+        operation,
+        phase: "prepare",
+        delivery: "rejected",
+        recovery: "fail",
+      }),
+    })
+  }
   if (APICallError.isInstance(error)) return apiCallError(error)
   const network = networkFailure(error)
   if (network)

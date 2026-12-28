@@ -19,3 +19,21 @@ export function withoutProxyEnv(env: Record<string, string | undefined> = proces
   }
   return result
 }
+
+/**
+ * Registration-only environment for `wgcf register` / `usque register`. The
+ * tunnel children stay on `withoutProxyEnv`; only the one-shot registration
+ * child may use the user's explicit WARP upstream proxy so a blocked
+ * registration endpoint can still be reached.
+ */
+export function withUpstreamProxyEnv(
+  proxy: string | undefined,
+  env: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const result = withoutProxyEnv(env)
+  const value = proxy?.trim()
+  if (!value) return result
+  result.HTTPS_PROXY = value
+  result.https_proxy = value
+  return result
+}

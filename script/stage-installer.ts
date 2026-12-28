@@ -8,7 +8,7 @@
 //   installer/app/desktop-pkg/{package.json,out,resources,node_modules}
 //   installer/app/shortcuts/{LarpCode.vbs,larpcode.cmd}
 //   installer/deps/warp/{wireproxy.exe,wgcf.exe,usque.exe,LICENSE.wireproxy,LICENSE.wgcf,LICENSE.usque}
-//   installer/deps/tor/{tor.exe,geoip,geoip6}
+//   installer/deps/tor/{tor.exe,geoip,geoip6,lyrebird.exe,conjure-client.exe,pt_config.json}
 //   installer/deps/impersonate/{curl-impersonate.exe,LICENSE}
 //   installer/deps/electron/electron.exe (or a node_modules fallback)
 //
@@ -58,6 +58,8 @@ const deps: Array<[string, string]> = [
   ["installer/deps/warp/LICENSE.usque", "usque LICENSE"],
   ["installer/deps/tor/tor.exe", "tor.exe"],
   ["installer/deps/tor/geoip", "geoip"],
+  ["installer/deps/tor/lyrebird.exe", "lyrebird.exe"],
+  ["installer/deps/tor/conjure-client.exe", "conjure-client.exe"],
   ["installer/deps/impersonate/curl-impersonate.exe", "curl-impersonate.exe"],
   ["installer/deps/impersonate/LICENSE", "curl-impersonate LICENSE"],
 ]

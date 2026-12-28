@@ -1,6 +1,6 @@
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
 import { applyEgressMode, getEgressState } from "@opencode/core/larpcode-egress"
-import { inspect } from "@opencode/util/larpcode-dependencies"
+import { inspect, torTransportBinaryStatus } from "@opencode/util/larpcode-dependencies"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -21,10 +21,15 @@ function payload(model?: LarpcodeAbliterated.ModelRef) {
       profiles: LarpcodeAbliterated.profiles(),
       active: LarpcodeAbliterated.activeProfile(model),
       length: LarpcodeAbliterated.content(model).length,
+      autoJbFreeModels: LarpcodeAbliterated.autoJbFreeModels(),
+      freeModel: LarpcodeAbliterated.isFreeModel(model),
+      skipped: LarpcodeAbliterated.injection(model).skipped,
+      estimatedTokens: LarpcodeAbliterated.estimateTokens(LarpcodeAbliterated.content(model)),
       max: LarpcodeAbliterated.MaxContentLength,
       catalog: LarpcodeAbliterated.catalogStatus(),
     },
     dependencies: report.dependencies,
+    torTransports: torTransportBinaryStatus(),
     proxy: report.proxy,
     missing: report.missing,
   }
@@ -68,7 +73,13 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             return HttpServerResponse.jsonUnsafe({ ok: false, error: `${key} must be a boolean` }, { status: 400 })
           patch[key] = input[key]
         }
-        for (const key of ["autoRotateMaxPerHour", "autoJbCatalogTtlHours"] as const) {
+        for (const key of [
+          "autoRotateMaxPerHour",
+          "autoJbCatalogTtlHours",
+          "streamFirstByteTimeoutMs",
+          "streamIdleTimeoutMs",
+          "toolWaitTimeoutMs",
+        ] as const) {
           if (!(key in input)) continue
           if (typeof input[key] !== "number" || !Number.isFinite(input[key]))
             return HttpServerResponse.jsonUnsafe({ ok: false, error: `${key} must be a number` }, { status: 400 })
@@ -104,6 +115,28 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             )
           patch.egress = input.egress
         }
+        if ("torBridges" in input) {
+          if (!Array.isArray(input.torBridges) || input.torBridges.some((item) => typeof item !== "string"))
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "torBridges must be an array of bridge lines" },
+              { status: 400 },
+            )
+          const normalized = LarpcodeSettings.normalizeTorBridges(input.torBridges as string[])
+          if (normalized.errors.length > 0)
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: `invalid torBridges: ${normalized.errors[0]}` },
+              { status: 400 },
+            )
+          patch.torBridges = normalized.bridges
+        }
+        if ("autoJbFreeModels" in input) {
+          if (typeof input.autoJbFreeModels !== "boolean")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "autoJbFreeModels must be a boolean" },
+              { status: 400 },
+            )
+        }
+        const autoJbFreeModels = typeof input.autoJbFreeModels === "boolean" ? input.autoJbFreeModels : undefined
         if ("warpProtocol" in input) {
           if (input.warpProtocol !== "wireguard" && input.warpProtocol !== "masque")
             return HttpServerResponse.jsonUnsafe(
@@ -112,13 +145,44 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
             )
           patch.warpProtocol = input.warpProtocol
         }
-        if (Object.keys(patch).length === 0)
+        if ("warpUpstreamProxy" in input) {
+          if (typeof input.warpUpstreamProxy !== "string")
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "warpUpstreamProxy must be a string" },
+              { status: 400 },
+            )
+          const trimmed = input.warpUpstreamProxy.trim()
+          if (!LarpcodeSettings.validWarpUpstreamProxy(trimmed))
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "warpUpstreamProxy must be empty or an http(s), socks5, or socks5h proxy URL" },
+              { status: 400 },
+            )
+          patch.warpUpstreamProxy = trimmed
+        }
+        if ("warpEndpoints" in input) {
+          if (!Array.isArray(input.warpEndpoints) || input.warpEndpoints.some((item) => typeof item !== "string"))
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: "warpEndpoints must be an array of host:port entries" },
+              { status: 400 },
+            )
+          const normalized = LarpcodeSettings.normalizeWarpEndpoints(input.warpEndpoints as string[])
+          if (normalized.errors.length > 0)
+            return HttpServerResponse.jsonUnsafe(
+              { ok: false, error: `invalid warpEndpoints: ${normalized.errors[0]}` },
+              { status: 400 },
+            )
+          patch.warpEndpoints = normalized.endpoints
+        }
+        if (Object.keys(patch).length === 0 && autoJbFreeModels === undefined)
           return HttpServerResponse.jsonUnsafe({ ok: false, error: "no settings supplied" }, { status: 400 })
 
         const before = LarpcodeSettings.resolved()
         const written = yield* Effect.result(
           Effect.try({
-            try: () => LarpcodeSettings.set(patch),
+            try: () => {
+              if (autoJbFreeModels !== undefined) LarpcodeAbliterated.setAutoJbFreeModels(autoJbFreeModels)
+              if (Object.keys(patch).length > 0) LarpcodeSettings.set(patch)
+            },
             catch: (cause) => cause,
           }),
         )
@@ -136,11 +200,23 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
         const after = LarpcodeSettings.resolved()
         const currentMode = getEgressState().mode
         const protocolChanged = patch.warpProtocol !== undefined && patch.warpProtocol !== before.warpProtocol
+        const proxyChanged =
+          patch.warpUpstreamProxy !== undefined && patch.warpUpstreamProxy !== before.warpUpstreamProxy
+        const endpointsChanged =
+          patch.warpEndpoints !== undefined &&
+          (patch.warpEndpoints.length !== before.warpEndpoints.length ||
+            patch.warpEndpoints.some((endpoint, index) => endpoint !== before.warpEndpoints[index]))
         const restartWarp =
           patch.egress === undefined &&
           patch.forceTor === undefined &&
-          protocolChanged &&
+          (protocolChanged || proxyChanged || endpointsChanged) &&
           (currentMode === "warp" || (currentMode === "direct" && after.egress === "warp"))
+        const bridgesChanged =
+          patch.torBridges !== undefined &&
+          (patch.torBridges.length !== before.torBridges.length ||
+            patch.torBridges.some((line, index) => line !== before.torBridges[index]))
+        const restartTor =
+          bridgesChanged && (currentMode === "tor" || (currentMode === "direct" && after.egress === "tor"))
         const applied =
           patch.egress !== undefined || patch.forceTor !== undefined
             ? yield* Effect.promise(() =>
@@ -148,7 +224,9 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
               )
             : restartWarp
               ? yield* Effect.promise(() => applyEgressMode("warp", { force: true }))
-              : undefined
+              : restartTor
+                ? yield* Effect.promise(() => applyEgressMode("tor", { force: true }))
+                : undefined
 
         const response = payload()
         if (!applied) return HttpServerResponse.jsonUnsafe(response)

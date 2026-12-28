@@ -27,15 +27,21 @@ const tokenSharingMessages = {
     "This ChatGPT connection isn't authorized for this request. Reconnect to ChatGPT or choose another connection.",
 }
 
-const FREE_USAGE_LIMIT_MESSAGE =
-  "opencode.ai's shared free pool is refusing requests. This is not your local usage. Retry or switch models."
+export type SharedPoolKind = "shared-anonymous" | "account" | "kilo-free"
+
+export interface SessionErrorContext {
+  readonly providerID?: string
+  readonly modelID?: string
+}
+
+const SHARED_POOL_MESSAGE_NOT_LOCAL = "Not a local LarpCode cap. Switch model/provider or wait."
 const PAYLOAD_TOO_LARGE_MESSAGE =
   "Request too large (HTTP 413): The provider rejected this before the model saw it. Remove large images or attachments, shorten the prompt, or compact the session and retry. Some providers report an exceeded context window as 413."
 const KILO_FREE_BUSY_MESSAGE = "Kilo Free is busy. Try again or choose another provider."
 const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
 const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
 
-export function toSessionError(cause: unknown): SessionError.Error {
+export function toSessionError(cause: unknown, context?: SessionErrorContext): SessionError.Error {
   if (cause instanceof AIError) {
     // ChatGPT's usage limit arrives in HTTP and stream errors alike, whatever their reason, so its code decides the type.
     if (cause.reason.body?.includes("subscription_sharing_usage_limit_exceeded"))
@@ -46,8 +52,13 @@ export function toSessionError(cause: unknown): SessionError.Error {
       case "Authentication":
         return providerError("provider.auth", cause.reason)
       case "QuotaExceeded":
-        if (cause.reason.body?.includes("FreeUsageLimitError"))
-          return { ...providerError("provider.free-limit", cause.reason), message: FREE_USAGE_LIMIT_MESSAGE }
+        if (cause.reason.body?.includes("FreeUsageLimitError")) {
+          const kind = sharedPoolKind(cause.reason)
+          return {
+            ...providerError("provider.shared-pool-limit", cause.reason),
+            message: sharedPoolMessage(kind, cause.reason, context),
+          }
+        }
         if (cause.reason.body?.includes("BudgetLimitError")) return budgetLimit(cause.reason)
         if (cause.reason.body?.includes("GoUsageLimitError")) return goLimit(cause.reason)
         return providerError("provider.quota", cause.reason)
@@ -101,6 +112,47 @@ export function toSessionError(cause: unknown): SessionError.Error {
     return { type: "provider.no-route", message: cause.message }
   if (cause instanceof Integration.AuthorizationError) return { type: "provider.auth", message: cause.message }
   return { type: "unknown", message: cause instanceof Error ? cause.message : String(cause) }
+}
+
+export function sharedPoolKind(reason: AIError["reason"]): SharedPoolKind {
+  if (isKiloFreeRequest(reason)) return "kilo-free"
+  const body = reason.body ?? ""
+  if (/subscription_sharing|account/i.test(body)) return "account"
+  return "shared-anonymous"
+}
+
+function sharedPoolLabel(kind: SharedPoolKind): string {
+  if (kind === "kilo-free") return "Kilo Free"
+  if (kind === "account") return "account pool"
+  return "shared anonymous pool"
+}
+
+function formatRetryAfter(ms: number): string {
+  const minutes = Math.max(1, Math.ceil(ms / 60_000))
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const rest = minutes % 60
+  if (hours < 48) return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`
+  const days = Math.floor(hours / 24)
+  const leftover = hours % 24
+  return leftover === 0 ? `${days}d` : `${days}d ${leftover}h`
+}
+
+function sharedPoolMessage(
+  kind: SharedPoolKind,
+  reason: AIError["reason"],
+  context?: SessionErrorContext,
+): string {
+  const model =
+    context?.providerID && context?.modelID
+      ? `${context.providerID}/${context.modelID}`
+      : context?.modelID ?? context?.providerID ?? "this model"
+  const retryAfter = "retryAfterMs" in reason ? reason.retryAfterMs : undefined
+  const reset =
+    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
+      ? ` Resets in ${formatRetryAfter(retryAfter)}.`
+      : ""
+  return `Free pool for ${model} refused this request (${sharedPoolLabel(kind)}). ${SHARED_POOL_MESSAGE_NOT_LOCAL}${reset}`
 }
 
 export function contentFilterError(summary: string, reason: FinishReasonDetails): SessionError.Error {

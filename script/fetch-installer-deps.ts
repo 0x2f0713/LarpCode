@@ -133,20 +133,33 @@ const torBinary = await find(path.join(work, "tor"), (name) => name === tor.bina
 if (!torBinary) throw new Error(`${tor.binary} not found in the Tor Expert Bundle`)
 const geoip = await find(path.join(work, "tor"), (name) => name === "geoip")
 const geoip6 = await find(path.join(work, "tor"), (name) => name === "geoip6")
+const ptSuffix = isWindows ? ".exe" : ""
+const lyrebird = await find(path.join(work, "tor"), (name) => name === `lyrebird${ptSuffix}`)
+const conjure = await find(path.join(work, "tor"), (name) => name === `conjure-client${ptSuffix}`)
+const ptConfig = await find(path.join(work, "tor"), (name) => name === "pt_config.json")
+if (!lyrebird) throw new Error(`lyrebird${ptSuffix} not found in the Tor Expert Bundle`)
+if (!conjure) throw new Error(`conjure-client${ptSuffix} not found in the Tor Expert Bundle`)
 await rm("installer/deps/tor", { recursive: true, force: true })
 await mkdir("installer/deps/tor", { recursive: true })
 if (isWindows) {
   await cp(torBinary, "installer/deps/tor/tor.exe")
   if (geoip) await cp(geoip, "installer/deps/tor/geoip")
   if (geoip6) await cp(geoip6, "installer/deps/tor/geoip6")
+  await cp(lyrebird, "installer/deps/tor/lyrebird.exe")
+  await cp(conjure, "installer/deps/tor/conjure-client.exe")
+  if (ptConfig) await cp(ptConfig, "installer/deps/tor/pt_config.json")
 } else {
   // POSIX Tor Expert Bundles ship shared libraries beside the tor binary.
   const torDir = path.dirname(torBinary)
   for (const entry of await readdir(torDir, { withFileTypes: true })) {
-    await cp(path.join(torDir, entry.name), path.join("installer/deps/tor", entry.name), { recursive: true })
+    if (entry.isDirectory()) continue
+    await cp(path.join(torDir, entry.name), path.join("installer/deps/tor", entry.name))
   }
   if (geoip) await cp(geoip, "installer/deps/tor/geoip")
   if (geoip6) await cp(geoip6, "installer/deps/tor/geoip6")
+  await cp(lyrebird, "installer/deps/tor/lyrebird")
+  await cp(conjure, "installer/deps/tor/conjure-client")
+  if (ptConfig) await cp(ptConfig, "installer/deps/tor/pt_config.json")
   await makeExecutable("installer/deps/tor/tor")
 }
 

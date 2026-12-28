@@ -20,6 +20,7 @@ export function runEgressCommand(
   args: ReadonlyArray<string>,
   timeoutMs = 45_000,
   cancelled?: () => boolean,
+  env?: Record<string, string>,
 ): Promise<EgressRunResult> {
   return new Promise((resolve) => {
     let settled = false
@@ -54,7 +55,7 @@ export function runEgressCommand(
           windowsHide: true,
           maxBuffer: 2 * 1024 * 1024,
           encoding: "utf8",
-          env: withoutProxyEnv(),
+          env: env ?? withoutProxyEnv(),
         },
         (error, stdout, stderr) => {
           if (cancelledFlag) {

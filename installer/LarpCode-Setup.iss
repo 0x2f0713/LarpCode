@@ -136,6 +136,9 @@ Source: "deps\impersonate\curl-impersonate.exe"; DestDir: "{app}\deps\impersonat
 Source: "deps\impersonate\LICENSE"; DestDir: "{app}\deps\impersonate"; Flags: ignoreversion
 Source: "deps\tor\tor.exe"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
 Source: "deps\tor\geoip"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
+Source: "deps\tor\lyrebird.exe"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
+Source: "deps\tor\conjure-client.exe"; DestDir: "{app}\deps\tor"; Flags: ignoreversion
+Source: "deps\tor\pt_config.json"; DestDir: "{app}\deps\tor"; Flags: ignoreversion skipifsourcedoesntexist
 ; Userspace WARP helpers - wireproxy + wgcf + usque, ~30 MB total. wireproxy
 ; runs as a local loopback HTTP/SOCKS5 proxy over a WireGuard profile generated
 ; by wgcf; usque runs a local loopback HTTP CONNECT proxy for Cloudflare WARP

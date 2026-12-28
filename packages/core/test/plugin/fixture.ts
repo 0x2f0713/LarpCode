@@ -88,7 +88,11 @@ const permissionLayer = Layer.succeed(
   }),
 )
 
-export const makePluginTestLayer = (permission = permissionLayer, generate = generateLayer) =>
+export const makePluginTestLayer = (
+  permission = permissionLayer,
+  generate = generateLayer,
+  app?: Partial<App.Info>,
+) =>
   AppNodeBuilder.build(
     LayerNode.group([
       App.node,
@@ -146,6 +150,7 @@ export const makePluginTestLayer = (permission = permissionLayer, generate = gen
       Generate.node.replace(generate),
       Permission.node.replace(permission),
       offlineModels,
+      ...(app === undefined ? [] : [App.node.replace(Layer.succeed(App.Service, App.make(app)))]),
     ],
   ).pipe(Layer.provideMerge(configLayer))
 

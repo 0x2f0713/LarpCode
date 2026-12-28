@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { withoutProxyEnv } from "../src/larpcode-egress-env.js"
+import { withoutProxyEnv, withUpstreamProxyEnv } from "../src/larpcode-egress-env.js"
 
 describe("tunnel child proxy-environment isolation", () => {
   test("strips uppercase, lowercase, and mixed-case proxy variables while preserving the rest", () => {
@@ -21,6 +21,22 @@ describe("tunnel child proxy-environment isolation", () => {
     expect(env).toEqual({
       PATH: "C:/bin",
       LARPCODE_EGRESS_OWNER: "desktop",
+    })
+  })
+
+  test("injects the explicit WARP upstream proxy for registration children only", () => {
+    const source = {
+      PATH: "C:/bin",
+      HTTPS_PROXY: "http://ambient:3128",
+      http_proxy: "http://ambient:3128",
+      NO_PROXY: "localhost",
+    }
+    expect(withUpstreamProxyEnv("", source)).toEqual({ PATH: "C:/bin" })
+    expect(withUpstreamProxyEnv(undefined, source)).toEqual({ PATH: "C:/bin" })
+    expect(withUpstreamProxyEnv("http://127.0.0.1:8080", source)).toEqual({
+      PATH: "C:/bin",
+      HTTPS_PROXY: "http://127.0.0.1:8080",
+      https_proxy: "http://127.0.0.1:8080",
     })
   })
 })

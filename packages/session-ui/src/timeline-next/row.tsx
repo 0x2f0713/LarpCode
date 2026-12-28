@@ -35,6 +35,7 @@ import { SessionCompactionMessage, SessionCompactionQueued } from "../message/me
 import { taskAgentName, type ContextGroupPart } from "../tools/tool-renderer"
 import { SessionRetry } from "../components/session-retry"
 import { SessionError } from "../components/session-error"
+import { UsageLimitActions } from "../components/usage-limit-actions"
 import type { TimelineDetail } from "../timeline/detail"
 import { TimelineRow, type PartRef } from "../timeline/timeline-row"
 import { userMessageRuns, userRunSpring } from "../timeline/user-runs"
@@ -1332,7 +1333,7 @@ export function createNextTimelineRowRenderer(input: {
     const usageLimit = createMemo(() => {
       const kind = current().kind
 
-      if (kind !== "free-limit" && kind !== "go-limit") return
+      if (kind !== "free-limit" && kind !== "shared-pool-limit" && kind !== "go-limit") return
 
       const keys =
         kind === "go-limit"
@@ -1389,10 +1390,14 @@ export function createNextTimelineRowRenderer(input: {
     })
 
     // A Direct free-limit refusal shares opencode.ai's free pool; Network settings can switch the server to WARP.
+    const freeLimitKind = () => current().kind === "free-limit" || current().kind === "shared-pool-limit"
     const freeLimitWarp = createMemo(() => {
-      if (current().kind !== "free-limit" || input.actions?.egressMode !== "direct") return
+      if (!freeLimitKind() || input.actions?.egressMode !== "direct") return
       return input.actions?.openNetworkSettings
     })
+    const freeLimitSharedPool = createMemo(
+      () => freeLimitKind() && input.actions?.egressMode === "direct",
+    )
 
     return (
       <Frame row={current()}>
@@ -1429,6 +1434,17 @@ export function createNextTimelineRowRenderer(input: {
                   class="text-[13px] font-[440] leading-text-compact tracking-[-0.04px] text-v2-text-text-muted"
                 >
                   {text()}
+                  <Show when={freeLimitSharedPool()}>
+                    <>
+                      <span aria-hidden="true">{" · "}</span>
+                      <span>{i18n.t("ui.sessionTurn.freeLimit.sharedPool")}</span>
+                    </>
+                  </Show>
+                  <UsageLimitActions
+                    sessionID={input.sessionID()}
+                    messageID={current().userMessageID}
+                    actions={input.actions}
+                  />
                   <Show when={freeLimitWarp()}>
                     {(open) => (
                       <>

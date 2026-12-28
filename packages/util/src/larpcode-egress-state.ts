@@ -3,7 +3,9 @@
 // memory with the server-issued descriptor. Public projections strip proxy
 // credentials.
 
-import { appendFileSync, mkdirSync } from "node:fs"
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync } from "node:fs"
+import { randomUUID } from "node:crypto"
+import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { roots } from "#global-roots"
 import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
@@ -170,9 +172,10 @@ export class EgressNotReadyError extends Error {
       .join(": ")
       .trim()
       .replace(/\.+$/, "")
+    const hasActionableGuidance = /Network settings|switch to Direct|use Direct/i.test(reason)
     super(
       reason
-        ? `${label} is not ready: ${reason}. Open Network settings or switch to Direct.`
+        ? `${label} is not ready: ${reason}.${hasActionableGuidance ? "" : " Open Network settings or switch to Direct."}`
         : `${label} is not ready. Open Network settings or switch to Direct.`,
     )
     this.name = "EgressNotReadyError"
@@ -438,6 +441,136 @@ export function writeDiag(line: string): void {
   } catch {
     /* diagnostics must never break the request */
   }
+}
+
+const MAX_TAIL_BYTES = 256 * 1024
+
+export type DiagLogTail = {
+  readonly path: string
+  readonly lines: string[]
+  readonly bytes: number
+  readonly dropped: boolean
+}
+
+/** Last `limit` diagnostic log lines, read from the tail without loading the whole file. */
+export function readDiagTail(limit = 200): DiagLogTail {
+  const file = diagLogPath()
+  const maxLines = Math.max(1, Math.min(2000, Math.floor(limit)))
+  let fd: number | undefined
+  try {
+    fd = openSync(file, "r")
+    const size = fstatSync(fd).size
+    const start = Math.max(0, size - MAX_TAIL_BYTES)
+    const buffer = Buffer.alloc(size - start)
+    let offset = 0
+    while (offset < buffer.length) {
+      const read = readSync(fd, buffer, offset, buffer.length - offset, start + offset)
+      if (read <= 0) break
+      offset += read
+    }
+    const text = buffer.subarray(0, offset).toString("utf8")
+    let lines = text.split(/\r?\n/).filter((line) => line.length > 0)
+    // A window that starts mid-line leaves a partial first entry; drop it.
+    if (start > 0 && lines.length > 0) lines = lines.slice(1)
+    const dropped = lines.length > maxLines || start > 0
+    return {
+      path: file,
+      lines: lines.slice(-maxLines).map(redactDiagnosticText),
+      bytes: size,
+      dropped,
+    }
+  } catch {
+    return { path: file, lines: [], bytes: 0, dropped: false }
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        /* diagnostics must never break the request */
+      }
+    }
+  }
+}
+
+const REDACTIONS: ReadonlyArray<
+  readonly [RegExp, string | ((match: string, ...groups: string[]) => string)]
+> = [
+  [/(scheme:\/\/|\/\/)[^/\s@]+@/gi, "$1[redacted]@"],
+  [/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]"],
+  [/\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|password|passwd|secret|token)\b(["']?)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&]+)/gi, "$1$2$3[redacted]"],
+  [/\b(https?:\/\/[^/\s?#]+[^?#\s]*)\?([^\s#]*)\b/gi, (_match, base, query) => {
+    const scrubbed = query
+      .split("&")
+      .map((part) =>
+        /^(?:token|key|api[_-]?key|secret|password|passwd|auth|signature|sig)=/i.test(part) ? `${part.split("=")[0]}=[redacted]` : part,
+      )
+      .join("&")
+    return `${base}?${scrubbed}`
+  }],
+]
+
+/** Scrub credentials and home paths from diagnostic text before it leaves the machine. */
+export function redactDiagnosticText(input: string): string {
+  let text = input
+  for (const [pattern, replacement] of REDACTIONS) {
+    text = text.replace(pattern, replacement as never)
+  }
+  const home = homedir()
+  if (home && home.length > 1) {
+    text = text.split(home).join("~").split(home.replace(/\\/g, "/")).join("~")
+  }
+  return text
+}
+
+export type DebugReportInput = {
+  readonly app?: Record<string, unknown>
+  readonly settings?: Record<string, unknown>
+  readonly dependencies?: unknown
+  readonly snapshot?: unknown
+  readonly rotations?: unknown
+  readonly burned?: unknown
+  readonly requestLog?: unknown
+  readonly ipUsage?: unknown
+  readonly logTail?: readonly string[]
+  readonly extra?: Record<string, unknown>
+}
+
+/** Redacted text report the user can paste into a support thread. */
+export function buildEgressDebugReport(input: DebugReportInput = {}): string {
+  const tail = input.logTail ?? readDiagTail(200).lines
+  const reportId = randomUUID()
+  const sections: Array<[string, unknown]> = [
+    ["app", input.app ?? { version: process.env.LARPCODE_VERSION ?? "unknown", platform: process.platform, arch: process.arch, node: process.version }],
+    ["settings", input.settings ?? {}],
+    ["dependencies", input.dependencies ?? []],
+    ["egress", input.snapshot ?? getEgressSnapshot()],
+    ["rotations", input.rotations ?? []],
+    ["burned", input.burned ?? []],
+    ["requestLog", input.requestLog ?? []],
+    ["ipUsage", input.ipUsage ?? []],
+    ["extra", input.extra ?? {}],
+  ]
+  const lines = [
+    `LarpCode debug report ${reportId}`,
+    `generated ${new Date().toISOString()}`,
+    `diagLog ${diagLogPath()}`,
+    "",
+  ]
+  for (const [name, value] of sections) {
+    lines.push(`## ${name}`)
+    let rendered: string
+    try {
+      rendered = JSON.stringify(value, null, 2) ?? String(value)
+    } catch {
+      rendered = String(value)
+    }
+    lines.push(rendered)
+    lines.push("")
+  }
+  lines.push(`## logTail (${tail.length} lines)`)
+  lines.push(...tail)
+  lines.push("")
+  return redactDiagnosticText(lines.join("\n")).slice(0, 512 * 1024)
 }
 
 function parseProxyUrl(value: string | undefined): { host: string; port?: number } | undefined {

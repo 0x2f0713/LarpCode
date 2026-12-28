@@ -4,8 +4,17 @@
 
 export type EgressDependencyID = "wireproxy" | "wgcf" | "usque" | "tor" | "impersonate"
 
+/**
+ * Assets pinned in the manifest. Tor pluggable transports are downloaded from
+ * the same pinned Tor Expert Bundle archive as `tor` but tracked under their
+ * own managed install directory so a missing PT can be fetched on its own.
+ */
+export type TorTransportAssetID = "lyrebird" | "conjure-client"
+
+export type PinnedAssetID = EgressDependencyID | TorTransportAssetID
+
 export type EgressAsset = {
-  readonly id: EgressDependencyID
+  readonly id: PinnedAssetID
   readonly name: string
   readonly version: string
   readonly platform: NodeJS.Platform | "any"
@@ -163,6 +172,27 @@ function torAsset(platform: NodeJS.Platform, arch: string): EgressAsset | undefi
   }
 }
 
+function torTransportAsset(
+  id: TorTransportAssetID,
+  platform: NodeJS.Platform,
+  arch: string,
+): EgressAsset | undefined {
+  const tor = torAsset(platform, arch)
+  if (!tor) return undefined
+  const name = id === "lyrebird" ? "lyrebird" : "conjure-client"
+  return {
+    id,
+    name,
+    version: TOR_VERSION,
+    platform: tor.platform,
+    arch: tor.arch,
+    url: tor.url,
+    sha256: tor.sha256,
+    binary: platform === "win32" ? `${name}.exe` : name,
+    archive: "tar.gz",
+  }
+}
+
 function impersonateAsset(platform: NodeJS.Platform, arch: string): EgressAsset | undefined {
   const a = normalizeArch(arch)
   if (!a) return undefined
@@ -189,7 +219,7 @@ function impersonateAsset(platform: NodeJS.Platform, arch: string): EgressAsset 
 }
 
 export function resolveAsset(
-  id: EgressDependencyID,
+  id: PinnedAssetID,
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
 ): EgressAsset | undefined {
@@ -197,14 +227,36 @@ export function resolveAsset(
   if (id === "wgcf") return wgcfAsset(platform, arch)
   if (id === "usque") return usqueAsset(platform, arch)
   if (id === "tor") return torAsset(platform, arch)
+  if (id === "lyrebird" || id === "conjure-client") return torTransportAsset(id, platform, arch)
   return impersonateAsset(platform, arch)
+}
+
+/**
+ * MASQUE needs the `usque` asset. Platforms without one (Windows arm64) fall
+ * back to WireGuard instead of leaving the default protocol broken.
+ */
+export function resolveWarpProtocol(
+  protocol: "wireguard" | "masque",
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): "wireguard" | "masque" {
+  if (protocol === "masque" && !resolveAsset("usque", platform, arch)) return "wireguard"
+  return protocol
 }
 
 export function allAssets(): EgressAsset[] {
   const result: EgressAsset[] = []
   for (const platform of ["win32", "linux", "darwin"] as const) {
     for (const arch of ["x64", "arm64"]) {
-      for (const id of ["wireproxy", "wgcf", "usque", "tor", "impersonate"] as const) {
+      for (const id of [
+        "wireproxy",
+        "wgcf",
+        "usque",
+        "tor",
+        "impersonate",
+        "lyrebird",
+        "conjure-client",
+      ] as const) {
         const asset = resolveAsset(id, platform, arch)
         if (asset) result.push(asset)
       }
@@ -213,23 +265,27 @@ export function allAssets(): EgressAsset[] {
   return result
 }
 
-export function missingAssetMessage(id: EgressDependencyID, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
+export function missingAssetMessage(id: PinnedAssetID, platform: NodeJS.Platform = process.platform, arch: string = process.arch): string {
   if (id === "wireproxy" && platform === "win32" && (arch === "arm64" || arch === "aarch64"))
     return "WARP is not available on Windows arm64 (no wireproxy release). Use Tor or Direct."
   if (id === "usque" && platform === "win32" && (arch === "arm64" || arch === "aarch64"))
     return "WARP MASQUE is not available on Windows arm64 (no usque release). Switch the WARP protocol to WireGuard, Tor, or Direct."
   if (id === "impersonate")
     return `curl-impersonate is not available for ${platform}/${arch}. Use native fetch or another network mode.`
+  if (id === "lyrebird" || id === "conjure-client")
+    return `${id} is not available for ${platform}/${arch} (no Tor Expert Bundle). Use Direct or another network mode.`
   const label = id === "wireproxy" ? "WARP" : id === "wgcf" ? "WARP" : id === "usque" ? "WARP MASQUE" : "Tor"
   return `${label} is not available for ${platform}/${arch}. Use Direct or another network mode.`
 }
 
-export const dependencyEnv: Record<EgressDependencyID, string> = {
+export const dependencyEnv: Record<PinnedAssetID, string> = {
   wireproxy: "LARPCODE_WIREPROXY_BIN",
   wgcf: "LARPCODE_WGCF_BIN",
   usque: "LARPCODE_USQUE_BIN",
   tor: "LARPCODE_TOR_BIN",
   impersonate: "LARPCODE_CURL_IMPERSONATE",
+  lyrebird: "LARPCODE_LYREBIRD_BIN",
+  "conjure-client": "LARPCODE_CONJURE_CLIENT_BIN",
 }
 
 export type DependencyLicense = {

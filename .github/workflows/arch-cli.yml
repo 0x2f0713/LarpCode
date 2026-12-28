@@ -11,6 +11,8 @@ on:
       - "packaging/arch/**"
       - "script/install-cli.sh"
       - "script/release-assets.ts"
+      - "script/request-parity.ts"
+      - "script/fixtures/request-parity-stock.json"
       - ".github/workflows/arch-cli.yml"
       - ".github/workflows/release.yml"
       - "package.json"
@@ -23,6 +25,8 @@ on:
       - "packages/**"
       - "packaging/arch/**"
       - "script/install-cli.sh"
+      - "script/request-parity.ts"
+      - "script/fixtures/request-parity-stock.json"
       - ".github/workflows/arch-cli.yml"
   workflow_dispatch:
 
@@ -30,6 +34,29 @@ permissions:
   contents: read
 
 jobs:
+  request-parity:
+    name: Request parity (stock OpenCode vs LarpCode Direct)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run request-parity harness
+        run: bun script/request-parity.ts > request-parity-report.json
+
+      - name: Run request-parity snapshot test
+        working-directory: packages/core
+        run: bun run script/test.ts test/larpcode-request-parity.test.ts
+
   arch-package:
     name: Arch Linux package (makepkg)
     runs-on: ubuntu-latest

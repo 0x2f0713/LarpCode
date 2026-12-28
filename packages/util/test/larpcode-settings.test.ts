@@ -12,6 +12,13 @@ const envKeys = [
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
+  "LARPCODE_TOR_BRIDGES",
+  "LARPCODE_TOR_BRIDGES_FILE",
+  "LARPCODE_WARP_UPSTREAM_PROXY",
+  "LARPCODE_WARP_ENDPOINTS",
+  "LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS",
+  "LARPCODE_STREAM_IDLE_TIMEOUT_MS",
+  "LARPCODE_TOOL_WAIT_TIMEOUT_MS",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
@@ -60,6 +67,12 @@ describe("LarpCode settings", () => {
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
+      torBridges: [],
+      warpUpstreamProxy: "",
+      warpEndpoints: [],
+      streamFirstByteTimeoutMs: 90_000,
+      streamIdleTimeoutMs: 120_000,
+      toolWaitTimeoutMs: 600_000,
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
@@ -159,6 +172,12 @@ describe("LarpCode settings", () => {
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
+      torBridges: [],
+      warpUpstreamProxy: "",
+      warpEndpoints: [],
+      streamFirstByteTimeoutMs: 90_000,
+      streamIdleTimeoutMs: 120_000,
+      toolWaitTimeoutMs: 600_000,
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
@@ -188,6 +207,12 @@ describe("LarpCode settings", () => {
       egressIdentity: false,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
+      torBridges: [],
+      warpUpstreamProxy: "",
+      warpEndpoints: [],
+      streamFirstByteTimeoutMs: 90_000,
+      streamIdleTimeoutMs: 120_000,
+      toolWaitTimeoutMs: 600_000,
     })
   })
 
@@ -224,5 +249,128 @@ describe("LarpCode settings", () => {
     expect(settings.resolved().egress).toBe("direct")
     settings.set({ egress: "warp" })
     expect(readSettings()).toEqual({ forceTor: false, egress: "warp" })
+  })
+
+  test("normalizes, persists, and validates Tor bridge lines", () => {
+    const normalized = settings.normalizeTorBridges(
+      "# comment\n\nBridge obfs4 192.0.2.1:443 AA cert=abc iat-mode=0\nobfs4 192.0.2.1:443 AA cert=abc iat-mode=0\nsnowflake 192.0.2.2:80 BB url=https://x\ninvalidline\n",
+    )
+    expect(normalized.bridges).toEqual([
+      "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0",
+      "snowflake 192.0.2.2:80 BB url=https://x",
+    ])
+    expect(normalized.errors).toHaveLength(1)
+
+    expect(settings.set({ torBridges: ["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"] })).toMatchObject({
+      torBridges: ["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"],
+    })
+    expect(readSettings()).toEqual({
+      torBridges: ["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"],
+    })
+    expect(settings.resolved().torBridges).toEqual(["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"])
+
+    expect(() => settings.set({ torBridges: ["nonsense"] })).toThrow("invalid torBridges")
+    expect(settings.set({ torBridges: [] })).toMatchObject({ torBridges: [] })
+    expect(readSettings()).toEqual({ torBridges: [] })
+  })
+
+  test("reads Tor bridges from the environment inline and from a file", () => {
+    process.env.LARPCODE_TOR_BRIDGES = "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"
+    expect(settings.resolved().torBridges).toEqual(["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"])
+
+    const file = path.join(root, "bridges.txt")
+    fs.writeFileSync(file, "snowflake 192.0.2.2:80 BB url=https://x\n", "utf8")
+    process.env.LARPCODE_TOR_BRIDGES_FILE = file
+    expect(settings.resolved().torBridges).toEqual([
+      "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0",
+      "snowflake 192.0.2.2:80 BB url=https://x",
+    ])
+  })
+
+  test("normalizes, persists, and validates WARP custom endpoints and upstream proxy", () => {
+    const normalized = settings.normalizeWarpEndpoints(
+      "162.159.192.1:2408, [2606:4700:103::1]:2408\n162.159.192.1:2408 bogus",
+    )
+    expect(normalized.endpoints).toEqual(["162.159.192.1:2408", "[2606:4700:103::1]:2408"])
+    expect(normalized.errors).toHaveLength(1)
+
+    expect(settings.validWarpUpstreamProxy("")).toBe(true)
+    expect(settings.validWarpUpstreamProxy("http://127.0.0.1:8080")).toBe(true)
+    expect(settings.validWarpUpstreamProxy("socks5h://user:pass@proxy.local:1080")).toBe(true)
+    expect(settings.validWarpUpstreamProxy("ftp://proxy.local")).toBe(false)
+    expect(settings.validWarpUpstreamProxy("not a url")).toBe(false)
+
+    expect(
+      settings.set({
+        warpUpstreamProxy: " http://user:secret@127.0.0.1:8080 ",
+        warpEndpoints: ["162.159.192.1:2408"],
+      }),
+    ).toMatchObject({
+      warpUpstreamProxy: "http://user:secret@127.0.0.1:8080",
+      warpEndpoints: ["162.159.192.1:2408"],
+    })
+    expect(readSettings()).toEqual({
+      warpUpstreamProxy: "http://user:secret@127.0.0.1:8080",
+      warpEndpoints: ["162.159.192.1:2408"],
+    })
+    expect(settings.resolved().warpUpstreamProxy).toBe("http://user:secret@127.0.0.1:8080")
+    expect(settings.resolved().warpEndpoints).toEqual(["162.159.192.1:2408"])
+
+    expect(() => settings.set({ warpUpstreamProxy: "ftp://proxy.local" })).toThrow("warpUpstreamProxy must be")
+    expect(() => settings.set({ warpEndpoints: ["not-an-endpoint"] })).toThrow("invalid warpEndpoints")
+    expect(settings.set({ warpUpstreamProxy: "", warpEndpoints: [] })).toMatchObject({
+      warpUpstreamProxy: "",
+      warpEndpoints: [],
+    })
+    expect(readSettings()).toEqual({ warpUpstreamProxy: "", warpEndpoints: [] })
+  })
+
+  test("reads WARP proxy and endpoint overrides from the environment and ignores invalid values", () => {
+    writeSettings({ warpUpstreamProxy: "http://file-proxy:8080", warpEndpoints: ["162.159.192.1:2408"] })
+    process.env.LARPCODE_WARP_UPSTREAM_PROXY = "socks5://127.0.0.1:1080"
+    process.env.LARPCODE_WARP_ENDPOINTS = "162.159.198.1:2408, [2606:4700:103::2]:2408"
+    expect(settings.resolved()).toMatchObject({
+      warpUpstreamProxy: "socks5://127.0.0.1:1080",
+      warpEndpoints: ["162.159.198.1:2408", "[2606:4700:103::2]:2408"],
+    })
+    process.env.LARPCODE_WARP_UPSTREAM_PROXY = "garbage"
+    process.env.LARPCODE_WARP_ENDPOINTS = "garbage"
+    expect(settings.resolved()).toMatchObject({
+      warpUpstreamProxy: "http://file-proxy:8080",
+      warpEndpoints: ["162.159.192.1:2408"],
+    })
+  })
+
+  test("persists and validates stream/tool timeouts with env overrides", () => {
+    expect(settings.resolved()).toMatchObject({
+      streamFirstByteTimeoutMs: 90_000,
+      streamIdleTimeoutMs: 120_000,
+      toolWaitTimeoutMs: 600_000,
+    })
+    expect(
+      settings.set({
+        streamFirstByteTimeoutMs: 45_000.9,
+        streamIdleTimeoutMs: 60_000,
+        toolWaitTimeoutMs: 300_000,
+      }),
+    ).toMatchObject({
+      streamFirstByteTimeoutMs: 45_000,
+      streamIdleTimeoutMs: 60_000,
+      toolWaitTimeoutMs: 300_000,
+    })
+    expect(readSettings()).toEqual({
+      streamFirstByteTimeoutMs: 45_000,
+      streamIdleTimeoutMs: 60_000,
+      toolWaitTimeoutMs: 300_000,
+    })
+    expect(() => settings.set({ streamIdleTimeoutMs: 0 })).toThrow("streamIdleTimeoutMs must be at least 1")
+    process.env.LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS = "15000"
+    process.env.LARPCODE_STREAM_IDLE_TIMEOUT_MS = "25000"
+    process.env.LARPCODE_TOOL_WAIT_TIMEOUT_MS = "35000"
+    expect(settings.resolved()).toMatchObject({
+      streamFirstByteTimeoutMs: 15_000,
+      streamIdleTimeoutMs: 25_000,
+      toolWaitTimeoutMs: 35_000,
+    })
   })
 })

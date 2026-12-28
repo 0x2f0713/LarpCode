@@ -201,6 +201,7 @@ story("shows the MASQUE default WARP protocol and switches to WireGuard", async 
   await expect(masque).toHaveAttribute("aria-checked", "true")
   await expect(wireguard).toHaveAttribute("aria-checked", "false")
   await expect(page.locator('[data-action="settings-network-protocol-hint"]')).toContainText("MASQUE is the default")
+  await expect(page.locator('[data-action="settings-network-bridges-input"]')).toHaveCount(0)
   await expect(page.locator('[data-action="settings-network-masque-hint"]')).toContainText(
     "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
   )
@@ -249,11 +250,15 @@ story("shows the desktop proxy section for Tor and hides it in Direct mode", asy
   await expect(desktop).toBeVisible()
   await expect(desktop).toContainText("The desktop app session sends opencode.ai requests through Tor.")
   await expect(desktop).toContainText("Applied")
+  await expect(page.locator('[data-action="settings-network-bridges-input"]')).toBeVisible()
+  await expect(page.locator('[data-action="settings-network-protocol-masque"]')).toHaveCount(0)
 
   await mountShell(page, mount, { egress: "direct", kit: "graphite", content: "new-session" }, { width: 1440, height: 900 })
   await page.locator('[data-action="titlebar-network"]').click()
   await expect(page.getByRole("heading", { name: "Network" })).toBeVisible()
   await expect(page.locator('section[aria-label="Desktop proxy"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-bridges-input"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-protocol-masque"]')).toHaveCount(0)
 })
 
 story("shows the display version in Settings About", async ({ mount, page }) => {

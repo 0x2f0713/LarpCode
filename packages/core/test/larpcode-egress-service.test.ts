@@ -996,6 +996,51 @@ describe("WARP protocol selection (MASQUE default)", () => {
     })
   })
 
+  test("MASQUE trace timeouts explain retry and diagnostics paths", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      setupMasque: async () => ({ ok: false as const, step: "trace", error: "trace probe timed out" }),
+    })
+
+    const result = await service.applyEgressMode("warp")
+    expect(result).toMatchObject({
+      ok: false,
+      state: { mode: "warp", phase: "failed", step: "trace" },
+    })
+    const message = (result.state as { error?: string }).error ?? ""
+    expect(message).toContain("trace probe timed out")
+    expect(message).toContain("Retry setup or Test connection")
+    expect(message).toContain("switch the WARP protocol to WireGuard in Network settings")
+    expect(message).toContain("switch to Direct")
+    expect(message).toContain("copy the diagnostics report for debugging")
+  })
+
+  test("WireGuard trace timeouts give protocol-appropriate guidance", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      setupWarp: async () => ({ ok: false as const, step: "trace", error: "trace probe timed out" }),
+      setupMasque: async () => {
+        throw new Error("must not use MASQUE")
+      },
+    })
+
+    const result = await service.applyEgressMode("warp")
+    expect(result).toMatchObject({
+      ok: false,
+      state: { mode: "warp", phase: "failed", step: "trace" },
+    })
+    const message = (result.state as { error?: string }).error ?? ""
+    expect(message).toContain("Retry setup or Test connection")
+    expect(message).toContain("switch to Tor or Direct in Network settings")
+    expect(message).toContain("copy the diagnostics report for debugging")
+    expect(message).not.toContain("switch the WARP protocol to WireGuard")
+  })
+
   test("uses WireGuard setup when LARPCODE_WARP_PROTOCOL=wireguard", async () => {
     process.env.LARPCODE_EGRESS = "warp"
     process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
@@ -1164,7 +1209,9 @@ describe("egress watchdog", () => {
     expect(service.WATCHDOG_FAILURE_THRESHOLD).toBe(3)
     state.setEgressSnapshot(warpSnapshot)
     let healthy = false
-    state.setRawFetch((async () => {
+    state.setRawFetch((async (_url: string, init?: RequestInit) => {
+      if ((init as (RequestInit & { proxy?: boolean }) | undefined)?.proxy === false)
+        return new Response("ip=198.51.100.7\nwarp=off\n", { status: 200 })
       if (healthy) return new Response("ip=203.0.113.5\nwarp=on\n", { status: 200 })
       return new Response("error", { status: 502 })
     }) as unknown as typeof fetch)
@@ -1192,7 +1239,10 @@ describe("egress watchdog", () => {
 
   test("a healthy WARP probe refreshes a changed exit IP without flipping to active", async () => {
     state.setEgressSnapshot(warpSnapshot)
-    state.setRawFetch((async () => new Response("ip=203.0.113.77\nwarp=on\n", { status: 200 })) as unknown as typeof fetch)
+    state.setRawFetch((async (_url: string, init?: RequestInit) =>
+      (init as (RequestInit & { proxy?: boolean }) | undefined)?.proxy === false
+        ? new Response("ip=198.51.100.7\nwarp=off\n", { status: 200 })
+        : new Response("ip=203.0.113.77\nwarp=on\n", { status: 200 })) as unknown as typeof fetch)
     await service.watchdogTick()
     expect(state.getEgressSnapshot()).toMatchObject({
       mode: "warp",
@@ -1201,6 +1251,27 @@ describe("egress watchdog", () => {
       warp: { exitIp: "203.0.113.77" },
     })
     expect(state.getEgressSnapshot().verifiedAt).toBeNumber()
+  })
+
+  test("fails closed with an actionable route error when another WARP client owns the system route", async () => {
+    state.setEgressSnapshot(warpSnapshot)
+    let stopCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stopCalls += 1
+      },
+      stopMasque: async () => {},
+    })
+    state.setRawFetch((async () => new Response("ip=203.0.113.77\nwarp=on\n", { status: 200 })) as unknown as typeof fetch)
+    await service.watchdogTick()
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "failed",
+      step: "route",
+      retryable: true,
+    })
+    expect(state.getEgressSnapshot().error).toContain("Cloudflare One / WARP")
+    expect(stopCalls).toBe(1)
   })
 })
 

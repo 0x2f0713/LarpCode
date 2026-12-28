@@ -85,12 +85,17 @@ describe("toSessionError", () => {
     const free = fail("https://opencode.ai/inference/openai/v1/chat/completions", freeBody, { "retry-after": "3600" })
     expect(SessionRunnerRetry.isRetryable(free)).toBe(false)
     expect(toSessionError(free)).toEqual({
-      type: "provider.free-limit",
+      type: "provider.shared-pool-limit",
       message:
-        "opencode.ai's shared free pool is refusing requests. This is not your local usage. Retry or switch models.",
+        "Free pool for this model refused this request (shared anonymous pool). Not a local LarpCode cap. Switch model/provider or wait. Resets in 1h.",
       status: 429,
       response: { body: JSON.stringify(freeBody) },
       retryAfterMs: 3_600_000,
+    })
+    expect(toSessionError(free, { providerID: "opencode", modelID: "big-pickle" })).toMatchObject({
+      type: "provider.shared-pool-limit",
+      message:
+        "Free pool for opencode/big-pickle refused this request (shared anonymous pool). Not a local LarpCode cap. Switch model/provider or wait. Resets in 1h.",
     })
 
     const paid = fail(

@@ -11,6 +11,7 @@ import {
   IMPERSONATE_VERSION,
   missingAssetMessage,
   resolveAsset,
+  resolveWarpProtocol,
   TOR_VERSION,
   USQUE_VERSION,
   WGCF_VERSION,
@@ -148,7 +149,7 @@ describe("egress dependency manifest", () => {
       impersonate: "2.3.2",
     })
     const assets = allAssets()
-    expect(assets.length).toBe(27)
+    expect(assets.length).toBe(37)
     for (const asset of assets) {
       expect(asset.url.startsWith("https://")).toBe(true)
       expect(asset.sha256).toMatch(/^[0-9a-f]{64}$/)
@@ -211,6 +212,8 @@ describe("egress dependency manifest", () => {
       usque: "LARPCODE_USQUE_BIN",
       tor: "LARPCODE_TOR_BIN",
       impersonate: "LARPCODE_CURL_IMPERSONATE",
+      lyrebird: "LARPCODE_LYREBIRD_BIN",
+      "conjure-client": "LARPCODE_CONJURE_CLIENT_BIN",
     })
     expect(DEPENDENCY_LICENSES).toEqual({
       wireproxy: {
@@ -244,6 +247,37 @@ describe("egress dependency manifest", () => {
     expect(missingAssetMessage("impersonate", "freebsd", "x64")).toContain(
       "curl-impersonate is not available for freebsd/x64",
     )
+  })
+
+  test("pins Tor pluggable-transport assets to the Tor Expert Bundle archive", () => {
+    const lyrebird = resolveAsset("lyrebird")!
+    const conjure = resolveAsset("conjure-client")!
+    const tor = resolveAsset("tor")!
+    expect(lyrebird).toMatchObject({
+      id: "lyrebird",
+      version: TOR_VERSION,
+      url: tor.url,
+      sha256: tor.sha256,
+      archive: "tar.gz",
+      binary: process.platform === "win32" ? "lyrebird.exe" : "lyrebird",
+    })
+    expect(conjure).toMatchObject({
+      id: "conjure-client",
+      version: TOR_VERSION,
+      url: tor.url,
+      sha256: tor.sha256,
+      archive: "tar.gz",
+      binary: process.platform === "win32" ? "conjure-client.exe" : "conjure-client",
+    })
+    expect(resolveAsset("lyrebird", "win32", "arm64")).toBeUndefined()
+    expect(missingAssetMessage("lyrebird", "win32", "arm64")).toContain("lyrebird is not available for win32/arm64")
+  })
+
+  test("resolves MASQUE to WireGuard on Windows arm64 where usque has no release", () => {
+    expect(resolveWarpProtocol("masque", "win32", "x64")).toBe("masque")
+    expect(resolveWarpProtocol("masque", "linux", "arm64")).toBe("masque")
+    expect(resolveWarpProtocol("masque", "win32", "arm64")).toBe("wireguard")
+    expect(resolveWarpProtocol("wireguard", "win32", "arm64")).toBe("wireguard")
   })
 })
 
@@ -469,5 +503,194 @@ describe("managed dependency installation", () => {
     removeManagedStaging(root)
     expect(fs.existsSync(staging)).toBe(false)
     expect(fs.existsSync(path.join(installed, "tor"))).toBe(true)
+  })
+})
+
+describe("managed Tor pluggable transport installation", () => {
+  test("verifies a managed PT marker independently from the Tor install", () => {
+    const asset = resolveAsset("lyrebird")!
+    const target = managedPath("lyrebird", asset.version, root)
+    fs.mkdirSync(target, { recursive: true })
+    const binary = path.join(target, asset.binary)
+    fs.writeFileSync(binary, "lyrebird-binary")
+    fs.writeFileSync(
+      path.join(target, "manifest.json"),
+      JSON.stringify({
+        id: "lyrebird",
+        version: asset.version,
+        sha256: asset.sha256,
+        binarySha256: sha256(Buffer.from("lyrebird-binary")),
+      }),
+      "utf8",
+    )
+    expect(installedAsset("lyrebird", asset, root)).toBe(binary)
+    expect(installedAsset("tor", resolveAsset("tor")!, root)).toBeUndefined()
+    expect(verifyInstalled("lyrebird", root)).toBe(true)
+
+    fs.writeFileSync(binary, "tampered")
+    expect(installedAsset("lyrebird", asset, root)).toBeUndefined()
+    expect(verifyInstalled("lyrebird", root)).toBe(false)
+  })
+})
+
+describe("managed dependency install hardening", () => {
+  test("rejects a managed binary whose recorded binarySha256 no longer matches", async () => {
+    const asset = resolveAsset("wgcf", process.platform, process.arch)!
+    const target = managedPath("wgcf", asset.version, root)
+    fs.mkdirSync(target, { recursive: true })
+    const binary = path.join(target, asset.binary)
+    fs.writeFileSync(binary, "tampered")
+    fs.writeFileSync(
+      path.join(target, "manifest.json"),
+      JSON.stringify({
+        id: "wgcf",
+        version: asset.version,
+        sha256: asset.sha256,
+        binarySha256: "0".repeat(64),
+      }),
+      "utf8",
+    )
+    expect(installedAsset("wgcf", asset, root)).toBeUndefined()
+
+    let fetched = 0
+    const result = await installDependency("wgcf", {
+      root,
+      attempts: 1,
+      retryDelayMs: 0,
+      fetch: (async () => {
+        fetched += 1
+        return new Response("no", { status: 503 })
+      }) as unknown as typeof fetch,
+    })
+    expect(fetched).toBe(1)
+    expect(result.ok).toBe(false)
+  })
+
+  test("accepts a managed binary with a matching binarySha256 and skips download", async () => {
+    const asset = resolveAsset("wgcf", process.platform, process.arch)!
+    const target = managedPath("wgcf", asset.version, root)
+    fs.mkdirSync(target, { recursive: true })
+    const binary = path.join(target, asset.binary)
+    fs.writeFileSync(binary, "good")
+    fs.writeFileSync(
+      path.join(target, "manifest.json"),
+      JSON.stringify({
+        id: "wgcf",
+        version: asset.version,
+        sha256: asset.sha256,
+        binarySha256: sha256(Buffer.from("good")),
+      }),
+      "utf8",
+    )
+    expect(installedAsset("wgcf", asset, root)).toBe(binary)
+    expect(verifyInstalled("wgcf", root)).toBe(true)
+
+    let fetched = 0
+    const result = await installDependency("wgcf", {
+      root,
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(true)
+    expect(fetched).toBe(0)
+    if (result.ok) {
+      expect(result.installed).toBe(false)
+      expect(result.attemptedUrls).toEqual([])
+      expect(result.path).toBe(binary)
+    }
+  })
+
+  test("retries with exponential backoff across mirrors and reports attempted URLs", async () => {
+    const asset = resolveAsset("wgcf", process.platform, process.arch)!
+    const calls: string[] = []
+    const delays: number[] = []
+    const mirror = "https://mirror.example/{url}"
+    const mirrorUrl = mirror.replace("{url}", asset.url)
+    const result = await installDependency("wgcf", {
+      root,
+      attempts: 3,
+      retryDelayMs: 10,
+      mirrors: [mirror],
+      sleep: async (ms) => {
+        delays.push(ms)
+      },
+      fetch: (async (input: string | URL | Request) => {
+        calls.push(String(input))
+        return new Response("no", { status: 503 })
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(false)
+    expect(calls).toEqual([asset.url, mirrorUrl, asset.url, mirrorUrl, asset.url, mirrorUrl])
+    expect(delays).toEqual([10, 20])
+    if (!result.ok) {
+      expect(result.attemptedUrls).toEqual([asset.url, mirrorUrl])
+      expect(result.error).toContain("HTTP 503")
+      expect(result.error).toContain(asset.url)
+    }
+  })
+
+  test("prefixes the canonical URL when a mirror base has no {url} template", async () => {
+    const asset = resolveAsset("wgcf", process.platform, process.arch)!
+    const calls: string[] = []
+    const result = await installDependency("wgcf", {
+      root,
+      attempts: 1,
+      retryDelayMs: 0,
+      mirrors: ["https://mirror.example/"],
+      fetch: (async (input: string | URL | Request) => {
+        calls.push(String(input))
+        return new Response("no", { status: 503 })
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(false)
+    expect(calls).toEqual([asset.url, `https://mirror.example/${asset.url}`])
+  })
+
+  test("blocks a concurrent install until the first releases the lock", async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let calls = 0
+    const fetchImpl = (async () => {
+      calls += 1
+      await gate
+      return new Response("no", { status: 503 })
+    }) as unknown as typeof fetch
+
+    const first = installDependency("wgcf", { root, fetch: fetchImpl, attempts: 1, retryDelayMs: 0 })
+    for (let index = 0; index < 100 && calls === 0; index++) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(calls).toBe(1)
+
+    const blocked = await installDependency("wgcf", {
+      root,
+      fetch: fetchImpl,
+      attempts: 1,
+      retryDelayMs: 0,
+      lockTimeoutMs: 30,
+      lockPollMs: 5,
+    })
+    expect(blocked.ok).toBe(false)
+    if (!blocked.ok) {
+      expect(blocked.error).toContain("already running")
+      expect(blocked.attemptedUrls).toEqual([])
+    }
+    expect(calls).toBe(1)
+
+    release()
+    const firstResult = await first
+    expect(firstResult.ok).toBe(false)
+    if (!firstResult.ok) expect(firstResult.error).toContain("HTTP 503")
+
+    const after = await installDependency("wgcf", {
+      root,
+      fetch: fetchImpl,
+      attempts: 1,
+      retryDelayMs: 0,
+    })
+    expect(calls).toBe(2)
+    expect(after.ok).toBe(false)
   })
 })

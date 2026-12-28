@@ -21,6 +21,20 @@ describe("canonical egress identities", () => {
     expect(isIpv6EgressIdentity("2a09:bac5:509:2e6::4a:6f")).toBe(true)
   })
 
+  test("compares IPv6 exits by /64 and falls back to exact IPv4 identity", () => {
+    const samePrefixA = canonicalEgressIdentity("2a09:bac5:509:2e6::4a:6f")
+    const samePrefixB = canonicalEgressIdentity("2a09:bac5:509:2e6::9c:12")
+    const differentPrefix = canonicalEgressIdentity("2a09:bac5:50a:36e6::578:6")
+    expect(samePrefixA).toBe(samePrefixB)
+    expect(samePrefixA).not.toBe(differentPrefix)
+
+    // IPv4 /32 is the identity; mapped IPv6 collapses to the same IPv4 address.
+    const v4 = canonicalEgressIdentity("203.0.113.9")
+    expect(v4).not.toBe(canonicalEgressIdentity("203.0.113.10"))
+    expect(canonicalEgressIdentity("::ffff:203.0.113.9")).toBe(v4)
+    expect(isIpv6EgressIdentity("::ffff:203.0.113.9")).toBe(false)
+  })
+
   test("returns empty identity for empty or invalid input", () => {
     expect(canonicalEgressIdentity(undefined)).toBe("")
     expect(canonicalEgressIdentity(null)).toBe("")

@@ -640,7 +640,8 @@ export function Session(props: {
     data.on("session.step.failed", async (event) => {
       const type = event.data.error.type
       if (event.data.sessionID !== route.sessionID) return
-      if (type !== "provider.free-limit" && type !== "provider.go-limit") return
+      if (type !== "provider.free-limit" && type !== "provider.shared-pool-limit" && type !== "provider.go-limit")
+        return
       if (handledLimits.has(event.data.assistantMessageID)) return
       handledLimits.add(event.data.assistantMessageID)
       const empty = (ref: PromptRef | undefined): ref is PromptRef =>
@@ -1941,7 +1942,12 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const timeToFirstToken = createMemo(() => SessionTurn.timeToFirstToken(messages(), props.message, turn()))
   const interrupted = createMemo(() => props.message.error?.message === "Step interrupted")
   const noticeFresh = useUsageNoticeFresh(() => props.message)
-  const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit" && noticeFresh())
+  const freeLimit = createMemo(
+    () =>
+      (props.message.error?.type === "provider.free-limit" ||
+        props.message.error?.type === "provider.shared-pool-limit") &&
+      noticeFresh(),
+  )
   const limitNotice = useLimitNotice(() => props.message)
   const staleLimit = createMemo(() => {
     const error = props.message.error

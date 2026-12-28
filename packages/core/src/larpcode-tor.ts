@@ -8,11 +8,13 @@ export * as LarpcodeTor from "./larpcode-tor.js"
 // curl-impersonate talks to Tor's SOCKS listener directly. It never uses fixed
 // 9150/9151 ports or detached children.
 
+import { spawnSync } from "node:child_process"
 import { createServer, createConnection as netConnect, isIPv6, type Server, type Socket } from "node:net"
 import { connect as tlsConnect } from "node:tls"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { findTor } from "@opencode/util/larpcode-dependencies"
+import { findTor, findTorTransportBinary, torTransportAssetID } from "@opencode/util/larpcode-dependencies"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { installDependency } from "@opencode/util/larpcode-deps-install"
 import { burnedIps } from "@opencode/util/larpcode-egress-history"
 import { isPidAlive, larpcodeDataDir, sleep, writeDiag } from "@opencode/util/larpcode-egress-state"
@@ -25,7 +27,7 @@ import {
   tailLogLines,
   type SupervisorSpec,
 } from "@opencode/util/larpcode-egress-supervisor"
-import { TOR_VERSION } from "@opencode/util/larpcode-egress-manifest"
+import { resolveAsset, TOR_VERSION } from "@opencode/util/larpcode-egress-manifest"
 
 export type TorTunnel = {
   readonly dir: string
@@ -51,6 +53,8 @@ export type TorSetupOptions = {
   readonly onInstalling?: (info: { id: string; name: string; version: string } | undefined) => void
   readonly readyTimeoutMs?: number
   readonly skipDependencies?: boolean
+  /** Bridge lines override; defaults to the `torBridges` setting. */
+  readonly bridges?: readonly string[]
 }
 
 export type TorRotationOutcome =
@@ -97,6 +101,9 @@ export function renderTorrc(options: {
   controlPort: number
   geoip?: string
   geoip6?: string
+  bridges?: readonly string[]
+  /** Transport name -> pluggable transport binary path. */
+  transportPlugins?: Readonly<Record<string, string>>
 }): string {
   const lines = [
     `SocksPort 127.0.0.1:${options.socksPort} IsolateSOCKSAuth`,
@@ -109,6 +116,26 @@ export function renderTorrc(options: {
   ]
   if (options.geoip) lines.push(`GeoIPFile ${options.geoip}`)
   if (options.geoip6) lines.push(`GeoIPv6File ${options.geoip6}`)
+  const bridges = (options.bridges ?? []).map((line) => line.trim()).filter(Boolean)
+  if (bridges.length > 0) {
+    lines.push("UseBridges 1")
+    const transports = [...new Set(bridges.map((line) => line.split(/\s+/)[0] ?? "").filter(Boolean))]
+    // A single PT binary can serve several transports (Tor 16's lyrebird), and
+    // Tor accepts a comma list on one ClientTransportPlugin line.
+    const byBinary = new Map<string, string[]>()
+    for (const transport of transports) {
+      const binary = options.transportPlugins?.[transport]
+      if (!binary) continue
+      const list = byBinary.get(binary) ?? []
+      list.push(transport)
+      byBinary.set(binary, list)
+    }
+    for (const [binary, names] of byBinary) {
+      const executable = /\s/.test(binary) ? `"${binary}"` : binary
+      lines.push(`ClientTransportPlugin ${names.join(",")} exec ${executable}`)
+    }
+    for (const bridge of bridges) lines.push(`Bridge ${bridge}`)
+  }
   return lines.join("\n") + "\n"
 }
 
@@ -711,6 +738,102 @@ async function waitForPort(port: number, deadline: number): Promise<boolean> {
   return false
 }
 
+function resolveBridgePlugins(
+  bridges: readonly string[],
+): { ok: true; plugins: Record<string, string> } | { ok: false; error: string } {
+  const plugins: Record<string, string> = {}
+  for (const bridge of bridges) {
+    const transport = bridge.split(/\s+/)[0] ?? ""
+    if (!transport) return { ok: false, error: "Bridge line is empty or has no transport." }
+    if (plugins[transport]) continue
+    const binary = findTorTransportBinary(transport)
+    if (!binary) {
+      return {
+        ok: false,
+        error: `No pluggable transport binary found for "${transport}". Set its LARPCODE_*_BIN override or put the client next to tor.`,
+      }
+    }
+    plugins[transport] = binary
+  }
+  return { ok: true, plugins }
+}
+
+function torProcessEnv(binary: string): Record<string, string> | undefined {
+  return process.platform === "linux"
+    ? { LD_LIBRARY_PATH: [dirname(binary), process.env.LD_LIBRARY_PATH].filter(Boolean).join(":") }
+    : undefined
+}
+
+function outputTail(output: string): string[] {
+  return output
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter(Boolean)
+    .slice(-5)
+}
+
+export type TorConfigCheck =
+  | {
+      readonly ok: true
+      readonly binary: string
+      readonly torrcPath: string
+      readonly bridges: number
+      readonly transports: Record<string, string>
+    }
+  | { readonly ok: false; readonly step: string; readonly error: string; readonly logTail?: string[] }
+
+/**
+ * Validate bridge lines, resolve their pluggable transports, render a torrc,
+ * and run `tor --verify-config` against it without starting a daemon.
+ */
+export async function verifyTorConfig(options: TorSetupOptions = {}): Promise<TorConfigCheck> {
+  const owner = options.owner ?? "default"
+  let binary = findTor()
+  if (!binary) return { ok: false, step: "dependency", error: "Tor binary was not found (bundled, managed, or PATH)" }
+  const bridges = (options.bridges ?? LarpcodeSettings.resolved().torBridges).map((line) => line.trim()).filter(Boolean)
+  const resolvedPlugins = resolveBridgePlugins(bridges)
+  if (!resolvedPlugins.ok) return { ok: false, step: "bridges", error: resolvedPlugins.error }
+  const dir = torStateDir(owner)
+  mkdirSync(dir, { recursive: true })
+  const socksPort = await pickFreePort()
+  const controlPort = await pickFreePort()
+  const geo = geoipPaths(binary)
+  const torrcPath = join(dir, "torrc.verify")
+  writeFileSync(
+    torrcPath,
+    renderTorrc({ dataDir: dir, socksPort, controlPort, ...geo, bridges, transportPlugins: resolvedPlugins.plugins }),
+    { encoding: "utf8", mode: 0o600 },
+  )
+  const verify = spawnSync(binary, ["--verify-config", "-f", torrcPath], {
+    encoding: "utf8",
+    env: torProcessEnv(binary) ? { ...process.env, ...torProcessEnv(binary) } : process.env,
+    timeout: 15_000,
+    windowsHide: true,
+  })
+  if (verify.error || verify.status !== 0) {
+    const output = [verify.stdout, verify.stderr]
+      .filter((chunk): chunk is string => typeof chunk === "string" && chunk.trim().length > 0)
+      .join("\n")
+      .trim()
+    const tail = outputTail(output)
+    return {
+      ok: false,
+      step: "config",
+      error: verify.error
+        ? `Tor config verification failed: ${verify.error.message}`
+        : `Tor config parse failed${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
+      ...(tail.length > 0 ? { logTail: tail } : {}),
+    }
+  }
+  return {
+    ok: true,
+    binary,
+    torrcPath,
+    bridges: bridges.length,
+    transports: resolvedPlugins.plugins,
+  }
+}
+
 export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupResult> {
   const log = (line: string) => logLine(options, line)
   const owner = options.owner ?? "default"
@@ -747,15 +870,61 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   }
   if (!socksPort || !controlPort) return { ok: false, step: "ports", error: "Could not allocate Tor loopback ports" }
 
+  const bridges = (options.bridges ?? LarpcodeSettings.resolved().torBridges).map((line) => line.trim()).filter(Boolean)
+  if (!options.skipDependencies) {
+    const transports = [...new Set(bridges.map((line) => line.split(/\s+/)[0] ?? "").filter(Boolean))]
+    for (const transport of transports) {
+      if (findTorTransportBinary(transport)) continue
+      const assetID = torTransportAssetID(transport)
+      if (!assetID) continue
+      const asset = resolveAsset(assetID)
+      options.onInstalling?.({ id: assetID, name: asset?.name ?? assetID, version: asset?.version ?? "" })
+      try {
+        const installed = await installDependency(assetID)
+        if (!installed.ok) return { ok: false, step: `install-${assetID}`, error: installed.error }
+      } finally {
+        options.onInstalling?.(undefined)
+      }
+    }
+  }
+  const resolvedPlugins = resolveBridgePlugins(bridges)
+  if (!resolvedPlugins.ok) return { ok: false, step: "bridges", error: resolvedPlugins.error }
+  const transportPlugins = resolvedPlugins.plugins
+
   const geo = geoipPaths(binary!)
+  const torEnv = torProcessEnv(binary!)
   const torrcPath = join(dir, "torrc")
   const tordata = join(dir, "tordata")
   mkdirSync(tordata, { recursive: true })
   writeFileSync(
     torrcPath,
-    renderTorrc({ dataDir: dir, socksPort, controlPort, ...geo }),
+    renderTorrc({ dataDir: dir, socksPort, controlPort, ...geo, bridges, transportPlugins }),
     { encoding: "utf8", mode: 0o600 },
   )
+  // Validate the generated torrc before the supervisor spawns a daemon. Tor
+  // exits 0 for a valid file and prints the offending line on failure.
+  const verify = spawnSync(binary!, ["--verify-config", "-f", torrcPath], {
+    encoding: "utf8",
+    env: torEnv ? { ...process.env, ...torEnv } : process.env,
+    timeout: 15_000,
+    windowsHide: true,
+  })
+  if (verify.error || verify.status !== 0) {
+    const tail = outputTail(
+      [verify.stdout, verify.stderr]
+        .filter((chunk): chunk is string => typeof chunk === "string" && chunk.trim().length > 0)
+        .join("\n")
+        .trim(),
+    )
+    return {
+      ok: false,
+      step: "config",
+      error: verify.error
+        ? `Tor config verification failed: ${verify.error.message}`
+        : `Tor config parse failed${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
+      ...(tail.length > 0 ? { logTail: tail } : {}),
+    }
+  }
   const spec: SupervisorSpec = {
     kind: "tor",
     binary: binary!,
@@ -764,21 +933,17 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     parentPid: process.pid,
     pidFile,
     logPath,
-    env:
-      process.platform === "linux"
-        ? {
-            LD_LIBRARY_PATH: [dirname(binary!), process.env.LD_LIBRARY_PATH].filter(Boolean).join(":"),
-          }
-        : undefined,
+    env: torEnv,
   }
   rmSync(pidFile, { force: true })
   // Truncate the previous run's log so a stale "Bootstrapped 100%" line can
   // never make this setup look ready before the new daemon opens its ports.
   writeFileSync(logPath, "", { encoding: "utf8", mode: 0o600 })
-  log("[tor] starting")
+  log(`[tor] starting${bridges.length > 0 ? ` with ${bridges.length} bridge(s)` : ""}`)
   spawnSupervisor(spec)
 
-  const deadline = Date.now() + (options.readyTimeoutMs ?? 90_000)
+  const readyTimeoutMs = options.readyTimeoutMs ?? (bridges.length > 0 ? 180_000 : 90_000)
+  const deadline = Date.now() + readyTimeoutMs
   let booted = false
   let seenChild = false
   while (Date.now() < deadline) {
@@ -827,7 +992,7 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
     return {
       ok: false,
       step: "bootstrap",
-      error: `Tor bootstrap timed out after ${Math.round((options.readyTimeoutMs ?? 90_000) / 1000)}s${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
+      error: `Tor bootstrap timed out after ${Math.round(readyTimeoutMs / 1000)}s${tail.length ? `: ${tail[tail.length - 1]}` : ""}`,
       logTail: tail,
     }
   }

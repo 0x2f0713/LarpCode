@@ -99,11 +99,19 @@ const RETRY_AFTER_FAILURE_MS = 5 * 60_000
 
 let lastAttempt: { url: string; at: number; error?: string } | undefined
 let inflight: Promise<CatalogRefreshResult> | undefined
+let cacheMemo: { key: string; value: Cache | undefined } | undefined
+const localFileMemo = new Map<string, { mtimeMs: number; size: number; text: string }>()
+let lastHookCheck = 0
+let lastHookUrl = ""
 
 /** Test seam: clear in-memory refresh state. */
 export function _resetCatalogForTests(): void {
   lastAttempt = undefined
   inflight = undefined
+  cacheMemo = undefined
+  localFileMemo.clear()
+  lastHookCheck = 0
+  lastHookUrl = ""
 }
 
 export function cachePath(): string {
@@ -260,7 +268,7 @@ async function fetchRemoteCatalog(url: string): Promise<StoredProfile[]> {
   return out
 }
 
-function readCache(): Cache | undefined {
+function readCacheDirect(): Cache | undefined {
   try {
     const value = JSON.parse(fs.readFileSync(cachePath(), "utf8")) as unknown
     if (!value || typeof value !== "object" || Array.isArray(value)) return undefined
@@ -299,8 +307,24 @@ function readCache(): Cache | undefined {
   }
 }
 
+function readCache(): Cache | undefined {
+  try {
+    const file = cachePath()
+    const stat = fs.statSync(file)
+    const key = `${file}:${stat.mtimeMs}:${stat.size}`
+    if (cacheMemo?.key === key) return cacheMemo.value
+    const value = readCacheDirect()
+    cacheMemo = { key, value }
+    return value
+  } catch {
+    cacheMemo = undefined
+    return undefined
+  }
+}
+
 function writeCache(cache: Cache): void {
   writeAtomic(cachePath(), JSON.stringify(cache))
+  cacheMemo = undefined
 }
 
 /** Last-known-good remote profiles for the configured catalog URL. */
@@ -431,10 +455,19 @@ export function localProfiles(): { profiles: CatalogProfile[]; errors: string[] 
     .slice(0, MAX_LOCAL_FILES)
   const seen = new Set<string>()
   for (const name of files) {
+    const file = path.join(dir, name)
     let text: string
     try {
-      text = fs.readFileSync(path.join(dir, name), "utf8")
+      const stat = fs.statSync(file)
+      const cached = localFileMemo.get(file)
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        text = cached.text
+      } else {
+        text = fs.readFileSync(file, "utf8")
+        localFileMemo.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, text })
+      }
     } catch {
+      localFileMemo.delete(file)
       errors.push(`${name}: cannot read file`)
       continue
     }
@@ -600,6 +633,11 @@ export function refreshInBackground(): void {
   if (!url) return
   if (inflight) return
   const now = Date.now()
+  // Request hooks fire for every step; once every 30s is plenty to notice a
+  // stale cache without re-statting and re-reading settings on every call.
+  if (lastHookUrl === url && now - lastHookCheck < 30_000) return
+  lastHookCheck = now
+  lastHookUrl = url
   const cache = readCache()
   const matching = cache && cache.url === url ? cache : undefined
   const fresh = matching !== undefined && now - matching.fetchedAt < settings.autoJbCatalogTtlHours * 3_600_000

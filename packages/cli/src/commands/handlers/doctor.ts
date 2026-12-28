@@ -215,13 +215,18 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
           const body = probe.success.body
           const probed = isEgressState(body.state) ? body.state : undefined
           const ok = probe.success.status === 200 && body.ok === true
+          const routeFailure = !ok && probed?.step === "route"
           checks.push({
             name: "Egress probe",
             status: ok ? "ok" : "fail",
             detail: ok
               ? `${state.mode === "tor" ? "IsTor verified" : "warp=on verified"}${probed?.exitIp ? ` · exit ${probed.exitIp}` : ""}`
               : String(body.error ?? `HTTP ${probe.success.status}`),
-            hint: ok ? undefined : "Run `larpcode egress test` and read the step/error above.",
+            hint: ok
+              ? undefined
+              : routeFailure
+                ? "LarpCode traffic is not using its own WARP exit. Disconnect the other WARP/VPN client (or proxy), then run `larpcode egress test`; the route line is in `larpcode egress logs`."
+                : "Run `larpcode egress test` and read the step/error above.",
           })
         }
       }

@@ -6,6 +6,8 @@ import path from "node:path"
 import {
   _masqueConfigForTests,
   masqueConfigPath,
+  parseMasqueEndpoint,
+  rewriteMasqueConfig,
   rotateMasque,
   setupMasque,
   stopMasque,
@@ -66,6 +68,68 @@ describe("usque sidecar arguments and readiness marker", () => {
     expect(proxy).not.toContain("0.0.0.0")
   })
 
+  test("passes a custom connect port to usque when given", () => {
+    const proxy = usqueProxyArgs({
+      configPath: "/state/usque-config.json",
+      port: 43111,
+      username: "u",
+      password: "p",
+      connectPort: 8443,
+    })
+    expect(proxy.slice(-2)).toEqual(["--connect-port", "8443"])
+    expect(usqueProxyArgs({ configPath: "/c", port: 1, username: "u", password: "p" })).not.toContain(
+      "--connect-port",
+    )
+  })
+
+  test("parses custom endpoints and rewrites only the endpoint fields of a usque config", () => {
+    expect(parseMasqueEndpoint("162.159.192.1:2408")).toEqual({
+      host: "162.159.192.1",
+      port: 2408,
+      family: "v4",
+    })
+    expect(parseMasqueEndpoint("[2606:4700:103::2]:8443")).toEqual({
+      host: "2606:4700:103::2",
+      port: 8443,
+      family: "v6",
+    })
+    expect(parseMasqueEndpoint("engage.cloudflareclient.com:2408")).toEqual({
+      host: "engage.cloudflareclient.com",
+      port: 2408,
+      family: "host",
+    })
+    expect(parseMasqueEndpoint("162.159.192.1")).toBeUndefined()
+    expect(parseMasqueEndpoint("999.1.1.1:2408")).toBeUndefined()
+    expect(parseMasqueEndpoint("host:99999")).toBeUndefined()
+
+    const original = {
+      private_key: "secret-key",
+      endpoint_v4: "162.159.198.2",
+      endpoint_v6: "2606:4700:103::2",
+      endpoint_h2_v4: "162.159.198.2",
+      endpoint_h2_v6: "",
+      id: "identity",
+    }
+    const v4 = rewriteMasqueConfig(JSON.stringify(original), "162.159.192.1:2408")
+    expect(JSON.parse(v4!)).toEqual({
+      ...original,
+      endpoint_v4: "162.159.192.1",
+      endpoint_h2_v4: "162.159.192.1",
+      endpoint_v6: "",
+      endpoint_h2_v6: "",
+    })
+    const v6 = rewriteMasqueConfig(JSON.stringify(original), "[2606:4700:103::3]:443")
+    expect(JSON.parse(v6!)).toEqual({
+      ...original,
+      endpoint_v6: "2606:4700:103::3",
+      endpoint_h2_v6: "2606:4700:103::3",
+      endpoint_v4: "",
+      endpoint_h2_v4: "",
+    })
+    expect(rewriteMasqueConfig(JSON.stringify(original), "engage.cloudflareclient.com:2408")).toBeUndefined()
+    expect(rewriteMasqueConfig("not json", "162.159.192.1:2408")).toBeUndefined()
+  })
+
   test("only treats the usque listener log line as proxy readiness", () => {
     expect(usqueListenerReady("2026/12/22 10:00:00 L4 HTTP proxy listening on 127.0.0.1:43111\n")).toBe(true)
     expect(usqueListenerReady("starting registration")).toBe(false)
@@ -83,6 +147,17 @@ describe("usque sidecar arguments and readiness marker", () => {
     expect(usqueRegisterFailureMessage(1, "HTTP 429 Too Many Requests")).toContain(
       "Cloudflare is rate-limiting registrations",
     )
+  })
+
+  test("classifies Cloudflare 1015 plain-text registration errors as rate limiting and strips noise", () => {
+    const noisy =
+      "Config file not found: /tmp/usque-config.fresh.json\nYou may only use the register command to generate one.\n" +
+      "Failed to register: failed to parse error response: invalid character 'e' looking for beginning of value (error code: 1015)"
+    const message = usqueRegisterFailureMessage(1, noisy)
+    expect(message).toContain("usque register failed (1)")
+    expect(message).toContain("Cloudflare is rate-limiting registrations")
+    expect(message).not.toContain("Config file not found")
+    expect(message).toContain("invalid character 'e'")
   })
 })
 

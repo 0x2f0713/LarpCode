@@ -28,6 +28,8 @@ beforeEach(() => {
   abliterated.resetContent()
   abliterated.setProfile("auto")
   abliterated.setEnabled(false)
+  abliterated.setAutoJbFreeModels(false)
+  delete process.env.LARPCODE_AUTO_JB_FREE_MODELS
   for (const id of created.splice(0)) abliterated.deletePreset(id)
   fs.rmSync(abliterated.localProfilesDir(), { recursive: true, force: true })
 })
@@ -134,6 +136,33 @@ describe("LarpCode encrypted backup", () => {
     expect(abliterated.presets()[0]).toMatchObject({ name: "Backed up", content: "preset instructions" })
     expect(fs.existsSync(path.join(abliterated.localProfilesDir(), "other.txt"))).toBe(false)
     expect(fs.readFileSync(path.join(abliterated.localProfilesDir(), "dropin.md"), "utf8")).toContain("local-one")
+  })
+
+  test("preserves the free-model opt-in across a backup round trip and omits it when unset", () => {
+    for (const preset of abliterated.presets()) abliterated.deletePreset(preset.id)
+    const base = backup.backupSummary()
+    expect(base.autoJb).toEqual({ enabled: false, custom: false, presets: 0, localFiles: 0 })
+    expect("autoJbFreeModels" in base.autoJb).toBe(false)
+
+    abliterated.setAutoJbFreeModels(true)
+    const enabled = backup.backupSummary()
+    expect(enabled.autoJb).toEqual({
+      enabled: false,
+      custom: false,
+      presets: 0,
+      localFiles: 0,
+      autoJbFreeModels: true,
+    })
+    const createdBackup = backup.createBackup(PASS)
+    expect(createdBackup.autoJb.autoJbFreeModels).toBe(true)
+    expect(createdBackup.autoJb).toMatchObject({ enabled: false, custom: false, presets: 0, localFiles: 0 })
+
+    abliterated.setAutoJbFreeModels(false)
+    expect("autoJbFreeModels" in abliterated.injection()).toBe(true)
+    expect(abliterated.autoJbFreeModels()).toBe(false)
+    const restored = backup.restoreBackup(createdBackup.content, PASS)
+    expect(restored.autoJb.autoJbFreeModels).toBe(true)
+    expect(abliterated.autoJbFreeModels()).toBe(true)
   })
 
   test("rejects short passphrases, wrong passphrases, damaged files, and unsupported KDFs", () => {

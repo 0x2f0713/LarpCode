@@ -8,6 +8,7 @@ import * as path from "node:path"
 import { rotateEgress, clearBurnedEgressIps } from "@opencode/core/larpcode-egress"
 import { resetUsageAndRotate } from "@opencode/core/larpcode-usage-reset"
 import { resetAutoRotateState } from "@opencode/core/plugin/larpcode-auto-rotate"
+import { clearLocalLimitState } from "@opencode/core/larpcode-limit-state"
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
 import { diagLogPath, larpcodeGlobalDataDir } from "@opencode/util/larpcode-egress-state"
 
@@ -64,6 +65,21 @@ const preflight = Effect.gen(function* () {
 const VALIDATION_ERROR =
   /^(?:preset name|preset content|preset limit|unknown preset|a custom set|unknown profile|content exceeds)/
 
+function autoJbMeta(model: LarpcodeAbliterated.ModelRef | undefined) {
+  return {
+    autoJbFreeModels: LarpcodeAbliterated.autoJbFreeModels(),
+    freeModel: LarpcodeAbliterated.isFreeModel(model),
+    skipped: LarpcodeAbliterated.injection(model).skipped,
+    estimatedTokens: LarpcodeAbliterated.estimateTokens(LarpcodeAbliterated.content(model)),
+  }
+}
+
+function flag(value: string | null) {
+  if (value === "1" || value === "true") return true
+  if (value === "0" || value === "false") return false
+  return undefined
+}
+
 function contentPayload(model: LarpcodeAbliterated.ModelRef | undefined) {
   return {
     ok: true,
@@ -76,6 +92,7 @@ function contentPayload(model: LarpcodeAbliterated.ModelRef | undefined) {
     max: LarpcodeAbliterated.MaxContentLength,
     maxPresets: LarpcodeAbliterated.MaxPresets,
     maxName: LarpcodeAbliterated.MaxNameLength,
+    ...autoJbMeta(model),
     catalog: LarpcodeAbliterated.catalogStatus(),
   }
 }
@@ -123,6 +140,12 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const reset = input.reset === true
         const content = typeof input.content === "string" ? input.content : undefined
         const deletePreset = typeof input.deletePreset === "string" ? input.deletePreset : undefined
+        if (input.autoJbFreeModels !== undefined && typeof input.autoJbFreeModels !== "boolean")
+          return HttpServerResponse.jsonUnsafe(
+            { ok: false, error: "autoJbFreeModels must be a boolean" },
+            { status: 400 },
+          )
+        const autoJbFreeModels = typeof input.autoJbFreeModels === "boolean" ? input.autoJbFreeModels : undefined
         if (input.refreshCatalog !== undefined && typeof input.refreshCatalog !== "boolean")
           return HttpServerResponse.jsonUnsafe({ ok: false, error: "refreshCatalog must be a boolean" }, { status: 400 })
         const refreshCatalog = input.refreshCatalog === true
@@ -153,13 +176,15 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           content !== undefined,
           preset !== undefined,
           deletePreset !== undefined,
+          autoJbFreeModels !== undefined,
           refreshCatalog,
         ]
         if (actions.filter(Boolean).length !== 1)
           return HttpServerResponse.jsonUnsafe(
             {
               ok: false,
-              error: "exactly one of profile, content, reset, preset, deletePreset, or refreshCatalog is required",
+              error:
+                "exactly one of profile, content, reset, preset, deletePreset, autoJbFreeModels, or refreshCatalog is required",
             },
             { status: 400 },
           )
@@ -198,6 +223,8 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
                 LarpcodeAbliterated.setProfile(saved.id)
               } else if (deletePreset !== undefined) {
                 if (!LarpcodeAbliterated.deletePreset(deletePreset)) throw new Error(`unknown preset: ${deletePreset}`)
+              } else if (autoJbFreeModels !== undefined) {
+                LarpcodeAbliterated.setAutoJbFreeModels(autoJbFreeModels)
               }
             },
             catch: (cause) => cause,
@@ -231,6 +258,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           profiles: LarpcodeAbliterated.profiles(),
           active: LarpcodeAbliterated.activeProfile(model),
           length: LarpcodeAbliterated.content(model).length,
+          ...autoJbMeta(model),
           catalog: LarpcodeAbliterated.catalogStatus(),
         })
       }),
@@ -242,10 +270,28 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         const request = yield* HttpServerRequest.HttpServerRequest
         const url = new URL(request.url, "http://localhost")
         const model = LarpcodeAbliterated.modelRef(url.searchParams.get("provider"), url.searchParams.get("model"))
-        const enabled = url.searchParams.get("enabled") === "1"
+        const enabledParam = url.searchParams.get("enabled")
+        const freeParam = url.searchParams.get("autoJbFreeModels") ?? url.searchParams.get("freeModels")
+        if (enabledParam === null && freeParam === null)
+          return HttpServerResponse.jsonUnsafe(
+            { ok: false, error: "enabled or autoJbFreeModels is required" },
+            { status: 400 },
+          )
+        const enabled = enabledParam === null ? undefined : flag(enabledParam)
+        const autoJbFreeModels = freeParam === null ? undefined : flag(freeParam)
+        if (enabledParam !== null && enabled === undefined)
+          return HttpServerResponse.jsonUnsafe({ ok: false, error: "enabled must be 1 or 0" }, { status: 400 })
+        if (freeParam !== null && autoJbFreeModels === undefined)
+          return HttpServerResponse.jsonUnsafe(
+            { ok: false, error: "autoJbFreeModels must be 1 or 0" },
+            { status: 400 },
+          )
         const result = yield* Effect.result(
           Effect.try({
-            try: () => LarpcodeAbliterated.setEnabled(enabled),
+            try: () => {
+              if (enabled !== undefined) LarpcodeAbliterated.setEnabled(enabled)
+              if (autoJbFreeModels !== undefined) LarpcodeAbliterated.setAutoJbFreeModels(autoJbFreeModels)
+            },
             catch: (cause) => cause,
           }),
         )
@@ -257,11 +303,12 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         }
         return HttpServerResponse.jsonUnsafe({
           ok: true,
-          enabled,
+          enabled: LarpcodeAbliterated.enabled(),
           custom: LarpcodeAbliterated.custom(),
           selection: LarpcodeAbliterated.selection(),
           profiles: LarpcodeAbliterated.profiles(),
           active: LarpcodeAbliterated.activeProfile(model),
+          ...autoJbMeta(model),
         })
       }),
     )
@@ -342,12 +389,19 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
             rotate: mode === "rotate",
             manual: true,
           })
+          const limitsCleared = yield* Effect.promise(() => clearLocalLimitState())
+          diagWrite(
+            `[reset] auto-rotate state and burned addresses cleared limits_cleared=` +
+              `json=${limitsCleared.json_keys} kv=${limitsCleared.kv_keys} ` +
+              `drafts=${limitsCleared.draft_keys} files=${limitsCleared.files}`,
+          )
           const egress = reset.egress
           diagWrite("[reset] usage counters and auto-rotate state cleared")
           if (egress) diagWrite(`[reset] rotate egress=${egress.mode}/${egress.status}`)
           return HttpServerResponse.jsonUnsafe({
             ok: true,
             deep: false,
+            limits_cleared: limitsCleared,
             ...(egress ? { egress, warp: egress } : {}),
           })
         }
@@ -442,7 +496,12 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
         // the egress rotation below is a manual action and starts clean.
         resetAutoRotateState()
         clearBurnedEgressIps()
-        diagWrite("[reset] auto-rotate state and burned addresses cleared")
+        const limitsCleared = yield* Effect.promise(() => clearLocalLimitState())
+        diagWrite(
+          `[reset] auto-rotate state and burned addresses cleared limits_cleared=` +
+            `json=${limitsCleared.json_keys} kv=${limitsCleared.kv_keys} ` +
+            `drafts=${limitsCleared.draft_keys} files=${limitsCleared.files}`,
+        )
 
         // Egress rotation last: it is the slow step (~10-30s on a cold Tor
         // start), and it must not prevent the local wipe from being reported.
@@ -461,6 +520,7 @@ export const LarpcodeResetLayer = HttpRouter.use((router) =>
           fingerprint_rotated: true,
           fingerprint_client: fingerprint.clientLabel,
           fingerprint_nonce_prefix: fingerprint.nonce.slice(0, 12),
+          limits_cleared: limitsCleared,
           warp: egress,
           egress,
         })

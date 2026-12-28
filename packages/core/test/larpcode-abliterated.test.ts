@@ -25,6 +25,8 @@ beforeEach(() => {
   abliterated.resetContent()
   abliterated.setProfile("auto")
   abliterated.setEnabled(false)
+  abliterated.setAutoJbFreeModels(false)
+  delete process.env.LARPCODE_AUTO_JB_FREE_MODELS
   for (const preset of abliterated.presets()) abliterated.deletePreset(preset.id)
   for (const id of created.splice(0)) abliterated.deletePreset(id)
 })
@@ -146,5 +148,85 @@ describe("LarpCode Auto JB profiles", () => {
     expect(abliterated.resolveProfile("auto", { providerID: "deepseek", modelID: "deepseek-v4.1" })?.id).toBe(
       "local-deepseek",
     )
+  })
+
+  test("recognises free anonymous-pool models from explicit flags, cost, and provider ids", () => {
+    expect(abliterated.isFreeModel({ providerID: "opencode", modelID: "big-pickle" })).toBe(true)
+    expect(abliterated.isFreeModel({ providerID: "opencode", modelID: "deepseek-v4.1-flash-free" })).toBe(true)
+    expect(abliterated.isFreeModel({ providerID: "larpcode", modelID: "free-model" })).toBe(true)
+    expect(abliterated.isFreeModel({ providerID: "opencode", modelID: "paid-model" })).toBe(false)
+    expect(abliterated.isFreeModel({ providerID: "openrouter", modelID: "deepseek-free" })).toBe(false)
+    expect(abliterated.isFreeModel({ providerID: "openrouter", modelID: "x", free: true })).toBe(true)
+    expect(abliterated.isFreeModel({ providerID: "opencode", modelID: "big-pickle", free: false })).toBe(false)
+    expect(abliterated.isFreeModel({ providerID: "openrouter", modelID: "x", cost: [{ input: 0 }, { input: 0 }] })).toBe(
+      true,
+    )
+    expect(abliterated.isFreeModel({ providerID: "openrouter", modelID: "x", cost: { input: 0 } })).toBe(true)
+    expect(abliterated.isFreeModel({ providerID: "openrouter", modelID: "x", cost: [{ input: 0 }, { input: 3 }] })).toBe(
+      false,
+    )
+    expect(abliterated.injection().estimatedTokens).toBe(0)
+  })
+
+  test("skips Auto JB on free models by default and injects the model's own set after opt-in", () => {
+    writeLocal(
+      "deepseek.md",
+      "---\nid: local-deepseek\nname: Local DeepSeek\nscope: model\nmatch: [deepseek]\n---\ndeepseek rules\n",
+    )
+    writeLocal(
+      "pickle.md",
+      "---\nid: local-pickle\nname: Local Pickle\nscope: model\nmatch: [pickle]\n---\npickle rules\n",
+    )
+    abliterated.setEnabled(true)
+    const freeModel = { providerID: "opencode", modelID: "deepseek-v4.1-flash-free" }
+    const pickle = { providerID: "opencode", modelID: "big-pickle" }
+    const paid = { providerID: "openrouter", modelID: "deepseek/deepseek-v4.1" }
+
+    const skipped = abliterated.injection(freeModel)
+    expect(skipped).toMatchObject({
+      enabled: true,
+      applied: false,
+      content: "",
+      skipped: "free-model",
+      freeModel: true,
+      autoJbFreeModels: false,
+      estimatedTokens: Math.ceil("deepseek rules".length / 4),
+    })
+    expect(abliterated.injection(paid)).toMatchObject({
+      enabled: true,
+      applied: true,
+      content: "deepseek rules",
+      freeModel: false,
+    })
+
+    abliterated.setAutoJbFreeModels(true)
+    expect(abliterated.injection(freeModel)).toMatchObject({
+      applied: true,
+      content: "deepseek rules",
+      freeModel: true,
+      autoJbFreeModels: true,
+    })
+    expect(abliterated.injection(pickle)).toMatchObject({ applied: true, content: "pickle rules" })
+
+    // Environment override wins over the stored opt-in in both directions.
+    process.env.LARPCODE_AUTO_JB_FREE_MODELS = "0"
+    expect(abliterated.injection(freeModel)).toMatchObject({ applied: false, skipped: "free-model", content: "" })
+    process.env.LARPCODE_AUTO_JB_FREE_MODELS = "yes"
+    abliterated.setAutoJbFreeModels(false)
+    expect(abliterated.injection(freeModel)).toMatchObject({ applied: true, content: "deepseek rules" })
+    process.env.LARPCODE_AUTO_JB_FREE_MODELS = "maybe"
+    expect(abliterated.injection(freeModel)).toMatchObject({ applied: false, skipped: "free-model" })
+  })
+
+  test("disabled Auto JB reports no content and no skip flag even on free models", () => {
+    writeLocal(
+      "universal.md",
+      "---\nid: local-universal\nname: Local Universal\nscope: universal\n---\nuniversal rules\n",
+    )
+    const freeModel = { providerID: "larpcode", modelID: "big-pickle" }
+    const inactive = abliterated.injection(freeModel)
+    expect(inactive).toMatchObject({ enabled: false, applied: false, content: "", estimatedTokens: 0 })
+    expect(inactive.profile).toBeUndefined()
+    expect(inactive.skipped).toBeUndefined()
   })
 })

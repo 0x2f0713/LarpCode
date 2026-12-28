@@ -14,6 +14,9 @@ installer/deps/warp/LICENSE.usque           usque MIT license
 installer/deps/tor/tor.exe                  Tor Expert Bundle (Windows x86_64)
 installer/deps/tor/geoip                    Tor's IPv4 country table
 installer/deps/tor/geoip6                   Tor's IPv6 country table (optional)
+installer/deps/tor/lyrebird.exe             Tor pluggable transport (obfs4, snowflake, meek_lite, webtunnel)
+installer/deps/tor/conjure-client.exe       Tor conjure pluggable transport
+installer/deps/tor/pt_config.json           Tor PT config (optional)
 installer/deps/impersonate/curl-impersonate.exe
 installer/deps/impersonate/LICENSE
 installer/deps/electron/electron.exe        Electron runtime (or a node_modules fallback)

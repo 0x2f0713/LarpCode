@@ -4,11 +4,14 @@ import {
   AIError,
   InvalidProviderOutputError,
   LLMClient,
+  TimeoutError,
   isContextOverflowFailure,
   type ToolCall,
 } from "@opencode/ai/effect"
 import type { Agent } from "@opencode/schema/agent"
-import { Cause, Clock, Data, Deferred, Effect, Exit, Fiber, Option, Stream } from "effect"
+import { Cause, Clock, Data, Deferred, Duration, Effect, Exit, Fiber, Option, Stream } from "effect"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
+import { recordPoolRefusal } from "@opencode/util/larpcode-pool-refusal"
 import { SessionError } from "@opencode/schema/session-error"
 import { Bus } from "../../bus.js"
 import { Permission } from "../../permission.js"
@@ -21,7 +24,7 @@ import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionSchema } from "../schema.js"
-import { toSessionError } from "../to-session-error.js"
+import { sharedPoolKind, toSessionError } from "../to-session-error.js"
 import { SessionUsage } from "../usage.js"
 import { SessionRunnerModel } from "./model.js"
 import { createLLMEventPublisher } from "./publish-llm-event.js"
@@ -83,6 +86,26 @@ export const make = Effect.gen(function* () {
     const modelAttributes = {
       "gen_ai.provider.name": input.model.ref.providerID,
       "gen_ai.request.model": input.model.ref.id,
+    }
+    const mapProviderError = (cause: AIError) => {
+      const error = toSessionError(cause, {
+        providerID: input.model.ref.providerID,
+        modelID: input.model.ref.id,
+      })
+      if (error.type === "provider.shared-pool-limit" && cause instanceof AIError) {
+        const retryAfterMs = error.retryAfterMs
+        recordPoolRefusal({
+          type: error.type,
+          providerID: input.model.ref.providerID,
+          modelID: input.model.ref.id,
+          pool: sharedPoolKind(cause.reason),
+          ...(error.status === undefined ? {} : { status: error.status }),
+          ...(retryAfterMs === undefined ? {} : { retryAfterMs, resetAt: Date.now() + retryAfterMs }),
+          egress: LarpcodeSettings.resolved().egress,
+          message: error.message,
+        })
+      }
+      return error
     }
     yield* Effect.annotateCurrentSpan({
       ...modelAttributes,
@@ -179,11 +202,40 @@ export const make = Effect.gen(function* () {
         if (publisher.hasStarted()) yield* publisher.streamed()
         if (streamInterrupted) yield* stopTools
         const fibers = toolRuns.map((run) => run.fiber)
-        const joined = yield* restore(Fiber.awaitAll(fibers)).pipe(Effect.exit)
-        if (!streamInterrupted && Exit.isFailure(joined)) yield* stopTools
+        const toolWaitMs = LarpcodeSettings.resolved().toolWaitTimeoutMs
+        const joinedResult = yield* restore(Fiber.awaitAll(fibers)).pipe(
+          Effect.timeoutOption(Duration.millis(toolWaitMs)),
+          Effect.exit,
+        )
+        const toolWaitTimedOut = Exit.isSuccess(joinedResult) && Option.isNone(joinedResult.value)
+        let exits: ReadonlyArray<Exit.Exit<void, Permission.DeclinedError | QuestionTool.CancelledError>> = []
+        let joinedInterrupted = false
+        if (Exit.isSuccess(joinedResult)) {
+          if (Option.isSome(joinedResult.value)) {
+            exits = joinedResult.value.value
+          } else {
+            yield* stopTools
+            const after = yield* restore(Fiber.awaitAll(fibers)).pipe(
+              Effect.timeoutOption(COOPERATIVE_STOP),
+              Effect.exit,
+            )
+            if (Exit.isSuccess(after) && Option.isSome(after.value)) exits = after.value.value
+            else if (Exit.isFailure(after)) joinedInterrupted = Exit.hasInterrupts(after)
+          }
+        } else {
+          joinedInterrupted = Exit.hasInterrupts(joinedResult)
+        }
         // Read each tool's exit once all have ended, so what they raised while stopping (a decline, a defect) counts.
-        const exits = Exit.isSuccess(joined) ? joined.value : yield* Fiber.awaitAll(fibers)
-        const tools = classifyToolExits(exits, toolRuns, Exit.hasInterrupts(joined))
+        const tools = classifyToolExits(exits, toolRuns, joinedInterrupted)
+        if (toolWaitTimedOut && !tools.failure)
+          tools.failure = Cause.fail(
+            new AIError({
+              reason: new TimeoutError({
+                message: `Timed out waiting for tools after ${toolWaitMs}ms`,
+                timeoutMs: toolWaitMs,
+              }),
+            }),
+          )
         // A server handing its process daemon over leaves the step as a crash would: unsettled calls and no step end.
         // The next server settles them when the Session resumes, and takes over the shell commands still running for
         // them. Any other interrupt settles the calls here.
@@ -219,7 +271,7 @@ export const make = Effect.gen(function* () {
               })
             : undefined
         const llmFailure = streamFailure instanceof AIError ? streamFailure : unknownFinish
-        const llmError = llmFailure && !recorded.providerFailed ? toSessionError(llmFailure) : undefined
+        const llmError = llmFailure && !recorded.providerFailed ? mapProviderError(llmFailure) : undefined
         const tokens = recorded.finish?.usage
         yield* Effect.annotateCurrentSpan({
           ...(firstOutputAt === undefined ? {} : { "opencode.llm.first_output_ms": firstOutputAt - started }),
@@ -277,6 +329,7 @@ export const make = Effect.gen(function* () {
               ? TOOLS_INTERRUPTED
               : undefined
         if (toolFailure) yield* publisher.failUnsettledTools(toolFailure)
+        if (toolWaitTimedOut && toolFailure) yield* publisher.failAssistant(toolFailure)
         if (interrupted) yield* publisher.failAssistant(STEP_INTERRUPTED)
 
         // Parsers may leave unfinished calls without an execution event.
@@ -323,7 +376,7 @@ export const make = Effect.gen(function* () {
           return yield* Effect.interrupt
         }
         if (tools.interrupted && tools.failure) return yield* Effect.failCause(tools.failure)
-        if (tools.interrupted && Exit.isFailure(joined)) return yield* Effect.failCause(joined.cause)
+        if (tools.interrupted && Exit.isFailure(joinedResult)) return yield* Effect.failCause(joinedResult.cause)
         if (record.failure) return yield* new StepFailedError({ error: record.failure })
         const needsContinuation = input.prepared.request.toolChoice?.type !== "none" && record.needsContinuation
         if (record.finish?.finish === "length") return Outcome.OutputLimit({ needsContinuation })
@@ -347,7 +400,11 @@ const classifyToolExits = (
   runs: ReadonlyArray<{ readonly call: ToolCall }>,
   // The step was interrupted while it waited for its tools.
   interruptedWhileWaiting: boolean,
-) => {
+): {
+  interrupted: boolean
+  declines: ReadonlyArray<{ call: ToolCall; reason: Permission.DeclinedError | QuestionTool.CancelledError }>
+  failure: Cause.Cause<AIError> | undefined
+} => {
   const declines = exits.flatMap((exit, index) =>
     Exit.isFailure(exit)
       ? exit.cause.reasons.flatMap((reason) =>

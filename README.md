@@ -199,7 +199,15 @@ normal connection. Choose the route in **Settings → Network** or with
   when LarpCode closes.
 - **Tor** runs an app-owned Tor process with random loopback ports and cookie
   authentication, and proves readiness with `IsTor: true`. Only `opencode.ai`
-  requests use it, and it stops when LarpCode closes.
+  requests use it, and it stops when LarpCode closes. If your network blocks
+  Tor, add bridge lines (obfs4, snowflake, meek_lite, webtunnel, or conjure) in
+  **Settings > Network > Tor** or with
+  `larpcode egress bridges add|import <line|file>`; LarpCode resolves the
+  matching pluggable-transport binary (`lyrebird`/`conjure-client`) and runs
+  `tor --verify-config` before starting Tor. Bridges apply only to Tor mode and
+  never change which hosts are routed through it. See
+  [docs/network.md](./docs/network.md#tor-bridges) for bridge management,
+  environment overrides, and troubleshooting.
 - **Rotation:** with WARP or Tor selected, **Reset & rotate** in the titlebar or
   `larpcode egress rotate` rotates the exit identity and reports the IP before
   and after, including honest `same_ip` or failure results. Resetting usage
@@ -216,16 +224,47 @@ normal connection. Choose the route in **Settings → Network** or with
   before relying on it. Direct mode keeps the rotation controls visible with a
   note that there is no tunnel to rotate.
 - **Resilience and diagnostics:** WARP registration rotates through an endpoint
-  pool with rate-limit backoff and a last-good profile cache, and stalled or
+  pool with rate-limit backoff, a last-good profile cache, and a cross-process
+  `register.lock` so only one MASQUE/WireGuard registration runs at a time.
+  Dependency installs are lock-protected and retry twice with exponential
+  backoff across optional mirrors from `LARPCODE_DEPS_MIRROR_URLS`; managed
+  installs verify the extracted binary hash, and Windows arm64 resolves MASQUE
+  to WireGuard. Stalled or
   reset HTTPS connections can retry once with classical TLS curves. **Settings →
-  Network** includes a readiness checklist, a route preview for any URL, and a
-  target probe that goes through the selected route.
+  Network → WARP route** lets you route registration through an upstream
+  HTTP(S)/SOCKS proxy or prefer custom WARP endpoints (`warpUpstreamProxy` /
+  `warpEndpoints`, or `LARPCODE_WARP_UPSTREAM_PROXY` /
+  `LARPCODE_WARP_ENDPOINTS`); the proxy is used for registration only. **Settings
+  → Network** includes a readiness checklist, a route preview for any URL, and a
+  target probe that goes through the selected route. If another Cloudflare One /
+  WARP client or VPN is capturing the route while LarpCode's WARP is active,
+  setup, test, and the watchdog fail closed with an actionable wrong-route error
+  (step `route`) instead of letting requests hit the free usage limit on the
+  wrong exit; `larpcode doctor` repeats that guidance when its egress probe sees
+  the route failure. Stream first-byte/idle timeouts and the local tool-wait
+  timeout are configurable (`streamFirstByteTimeoutMs`, `streamIdleTimeoutMs`,
+  `toolWaitTimeoutMs`, or `LARPCODE_*_TIMEOUT_MS`) and time out to
+  `provider.timeout` rather than leaving a session spinning; see
+  [docs/network.md](./docs/network.md#warp-upstream-proxy-custom-endpoints-and-wrong-route-detection).
 - **Status:** the titlebar indicator shows the active route and exit IP; click
   it to open **Settings → Network**. In the TUI, use the network status item or
   `larpcode egress status` / `larpcode doctor`.
+- **Direct parity:** in Direct mode LarpCode sends the same request shape as
+  stock OpenCode to `opencode.ai` - same method, path, body, system messages,
+  and semantic headers - with no hidden retries, probes, or extra
+  `opencode.ai` calls. The only headers that may differ are the documented
+  client identity headers (`User-Agent` and `x-opencode-client`); today both
+  clients resolve to the same official wire identity. Toggling Auto JB in
+  Direct does not add a request or inflate a free-model request unless you
+  explicitly opt in to Auto JB on free models (see below). The checked-in
+  request-parity harness (`bun script/request-parity.ts`, snapshot at
+  `script/fixtures/request-parity-stock.json`) runs in CI and compares the
+  real core request path for stock OpenCode and LarpCode Direct, including an
+  armed Auto JB that is skipped on the free model.
 
 See [docs/network.md](./docs/network.md) for the architecture, state
-directories, dependency manifest, CLI commands, and troubleshooting.
+directories, dependency manifest, CLI commands, troubleshooting, and the
+request-parity details.
 
 ## 💻 Command line
 
@@ -248,7 +287,7 @@ Useful commands:
 | Command             | What it does                                                                                      |
 | ------------------- | ------------------------------------------------------------------------------------------------- |
 | `larpcode`          | Open the TUI in the current folder                                                                |
-| `larpcode usage`    | Limits, reset times, and local activity graphs                                                    |
+| `larpcode usage`    | Limits, reset times, last shared-pool refusal, and local activity graphs                          |
 | `larpcode reset`    | Clear local usage counters (`--deep` also clears sessions)                                        |
 | `larpcode settings` | LarpCode switches, Auto JB, dependencies, and paths                                               |
 | `larpcode doctor`   | Check server, database, egress helpers, proxy env, tunnel state, and curl-impersonate             |
@@ -256,11 +295,20 @@ Useful commands:
 | `larpcode backup`   | Export or restore an encrypted backup of settings, Auto JB sets, and local drop-ins (`export`, `restore`) |
 | `larpcode upgrade`  | Update the standalone CLI from the release feed                                                   |
 
-Free models from opencode.ai use its shared anonymous pool. When that pool
-refuses a request, the refusal is the shared pool's limit, not a limit on your
-local usage. LarpCode does not silently fall back to another provider; choose a
-different model yourself. The **LarpCode** provider's **Kilo Free** model is a
-separate built-in option backed by Kilo and is only used when you select it.
+Free models from opencode.ai use its shared anonymous pool, the same quota
+bucket stock OpenCode draws from. In Direct mode LarpCode uses the same network
+path and sends the same request shape as stock OpenCode; if that pool refuses a
+request, the refusal is the shared pool's state, not a LarpCode cap or a hidden
+LarpCode request. It is surfaced as `provider.shared-pool-limit` with the
+provider/model, pool kind, and reset hint; `larpcode usage` prints the last
+recorded refusal. The desktop free-limit message in Direct mode shows
+"Shared free pool with stock OpenCode". LarpCode does not silently fall back to
+another provider; choose a different model yourself. Usage-limit rows offer
+user-clicked actions only — **Switch model**, **Retry once** (same model),
+**Reset & rotate** (WARP or Tor mode), and **Copy debug report** — with no
+automatic retry or `fallbackModel`/`askOnPoolLimit` policy. The **LarpCode**
+provider's **Kilo Free** model is a separate built-in option backed by Kilo and
+is only used when you select it.
 
 `larpcode doctor` and `larpcode settings` report optional helpers that are not
 installed, including the WARP helpers (`wireproxy`, `wgcf`), Tor, and
@@ -286,6 +334,18 @@ available, otherwise Auto JB sends no instructions. Explicit selections are
 always honored. LarpCode ships no bundled jailbreak sets: by default only the
 remote catalog is used, and local drop-ins or custom sets appear only when you
 add them.
+
+**Auto JB on free models:** Auto JB is off by default for free anonymous-pool
+models (`opencode`/`larpcode`, e.g. `big-pickle` or `*-free`). Those models share
+opencode.ai's free pool, and injected instructions cost extra request tokens, so
+LarpCode skips the block and sends the request unchanged unless you opt in. The
+opt-in switch lives in **Settings  General  Auto JB** and in the TUI Auto JB
+settings; it shows the estimated token overhead for the selected or custom set
+and a skip warning while off. When opted in, the normal per-model Auto JB set
+resolution still applies (a model-specific set still wins over a universal one).
+The saved key is `autoJbFreeModels` and the environment override is
+`LARPCODE_AUTO_JB_FREE_MODELS` (`1/true/yes/on` or `0/false/no/off`); leaving it
+unset keeps the default off and leaves backup summaries/restores unchanged.
 
 **Backup and restore:** `larpcode backup export [file] --passphrase ...` (or
 **Settings → Backup**) writes an AES-256-GCM encrypted `.lcbak` file containing

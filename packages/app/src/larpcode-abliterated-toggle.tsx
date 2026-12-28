@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, onMount, Show } from "soli
 import { Button } from "@opencode/ui/button"
 import { Dialog, DialogBody, DialogFooter, DialogHeader, DialogTitleGroup } from "@opencode/ui/dialog"
 import { Icon } from "@opencode/ui/icon"
+import { Switch } from "@opencode/ui/switch"
 import { Textarea } from "@opencode/ui/textarea"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { authTokenFromCredentials } from "@/runtime/server/api"
@@ -41,6 +42,10 @@ type ContentPayload = {
   max?: number
   maxPresets?: number
   maxName?: number
+  autoJbFreeModels?: boolean
+  freeModel?: boolean
+  skipped?: "free-model"
+  estimatedTokens?: number
 }
 
 // LarpCode Auto JB toggle. When on, every model request carries the active
@@ -58,6 +63,8 @@ export function LarpcodeAbliteratedToggle() {
   const [busy, setBusy] = createSignal(false)
   const [active, setActive] = createSignal<AutoJbProfile>()
   const [custom, setCustom] = createSignal(false)
+  const [skipped, setSkipped] = createSignal<"free-model">()
+  const [estimatedTokens, setEstimatedTokens] = createSignal(0)
 
   // Reactive so a sidecar restart (reset rotates the password) re-reads the
   // setting instead of leaving the button pointed at a dead connection.
@@ -96,10 +103,15 @@ export function LarpcodeAbliteratedToggle() {
         enabled?: boolean
         custom?: boolean
         active?: AutoJbProfile
+        autoJbFreeModels?: boolean
+        skipped?: "free-model"
+        estimatedTokens?: number
       }
       setEnabled(body.enabled === true)
       setCustom(body.custom === true)
       setActive(body.active)
+      setSkipped(body.skipped)
+      setEstimatedTokens(body.estimatedTokens ?? 0)
       setAvailable(true)
     } catch {
       /* server not up yet */
@@ -147,12 +159,17 @@ export function LarpcodeAbliteratedToggle() {
         enabled?: boolean
         custom?: boolean
         active?: AutoJbProfile
+        autoJbFreeModels?: boolean
+        skipped?: "free-model"
+        estimatedTokens?: number
       }
 
       if (body.ok) {
         setEnabled(body.enabled === true)
         if (body.custom !== undefined) setCustom(body.custom)
         if (body.active !== undefined) setActive(body.active)
+        if (body.skipped !== undefined) setSkipped(body.skipped)
+        if (body.estimatedTokens !== undefined) setEstimatedTokens(body.estimatedTokens)
       }
       setAvailable(true)
     } finally {
@@ -176,9 +193,11 @@ export function LarpcodeAbliteratedToggle() {
 
   const toggleLabel = () => language.t("user.autoJb.toggleLabel", { profile: profileLabel() })
   const toggleHint = () =>
-    enabled()
-      ? language.t("user.autoJb.toggleOn", { profile: profileLabel() })
-      : language.t("user.autoJb.toggleOff", { profile: profileLabel() })
+    enabled() && skipped() === "free-model"
+      ? language.t("user.autoJb.freeModels.skippedHint", { tokens: String(estimatedTokens()) })
+      : enabled()
+        ? language.t("user.autoJb.toggleOn", { profile: profileLabel() })
+        : language.t("user.autoJb.toggleOff", { profile: profileLabel() })
 
   return (
     <div class="flex items-center gap-0.5">
@@ -241,6 +260,9 @@ export function AutoJbEditor(props: {
   const [selection, setSelection] = createSignal("auto")
   const [profiles, setProfiles] = createSignal<AutoJbProfile[]>([])
   const [activeProfile, setActiveProfile] = createSignal<AutoJbProfile>()
+  const [autoJbFreeModels, setAutoJbFreeModels] = createSignal(false)
+  const [skipped, setSkipped] = createSignal<"free-model">()
+  const [estimatedTokens, setEstimatedTokens] = createSignal(0)
   const [max, setMax] = createSignal(1_000_000)
   const [maxName, setMaxName] = createSignal(80)
   const [loading, setLoading] = createSignal(true)
@@ -281,6 +303,9 @@ export function AutoJbEditor(props: {
     setSelection(typeof body.selection === "string" ? body.selection : "auto")
     setProfiles(nextProfiles)
     setActiveProfile(body.active)
+    if (body.autoJbFreeModels !== undefined) setAutoJbFreeModels(body.autoJbFreeModels)
+    setSkipped(body.skipped)
+    if (body.estimatedTokens !== undefined) setEstimatedTokens(body.estimatedTokens)
     if (body.max !== undefined && body.max > 0) setMax(body.max)
     if (body.maxName !== undefined && body.maxName > 0) setMaxName(body.maxName)
     setSelected(nextSelection)
@@ -359,6 +384,10 @@ export function AutoJbEditor(props: {
   const editContent = (value: string) => {
     setContent(value)
     if (selected() !== "custom" && !selectedCustomSet()) setSelected("custom")
+  }
+
+  const toggleFreeModels = async (checked: boolean) => {
+    await mutate({ autoJbFreeModels: checked })
   }
 
   const beginNewSet = () => {
@@ -577,6 +606,24 @@ export function AutoJbEditor(props: {
           placeholder={language.t("user.autoJb.placeholder")}
           onInput={(event) => editContent(event.currentTarget.value)}
         />
+        <div class="flex items-center gap-3 rounded-[6px] border border-v2-border-border-muted px-3 py-2" data-action="user-auto-jb-free-models">
+          <div class="min-w-0 flex-1">
+            <div class="text-[12px] text-v2-text-text-base">{language.t("user.autoJb.freeModels.label")}</div>
+            <div class="text-[11px] text-v2-text-text-muted">
+              {language.t("user.autoJb.freeModels.description", { tokens: String(estimatedTokens()) })}
+            </div>
+          </div>
+          <Switch
+            checked={autoJbFreeModels()}
+            disabled={busy() || loading()}
+            onChange={(checked) => void toggleFreeModels(checked)}
+          />
+        </div>
+        <Show when={skipped() === "free-model"}>
+          <div class="text-[11px] text-v2-state-fg-warning" role="status" data-action="user-auto-jb-free-model-skipped">
+            {language.t("user.autoJb.freeModels.skipped", { tokens: String(estimatedTokens()) })}
+          </div>
+        </Show>
         <div class="flex items-center justify-between text-[11px] text-v2-text-text-muted">
           <span>{statusText()}</span>
           <Show when={tooLarge()}>

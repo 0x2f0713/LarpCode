@@ -3,7 +3,15 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { IMPERSONATE_VERSION, resolveAsset } from "../src/larpcode-egress-manifest.js"
-import { findImpersonate, findTor, inspect, resolveDependency } from "../src/larpcode-dependencies.js"
+import {
+  ensureDependency,
+  ensureDependencies,
+  findImpersonate,
+  findTor,
+  findTorTransportBinary,
+  inspect,
+  resolveDependency,
+} from "../src/larpcode-dependencies.js"
 
 const binaryName = process.platform === "win32" ? "curl-impersonate.exe" : "curl-impersonate"
 const torName = process.platform === "win32" ? "tor.exe" : "tor"
@@ -108,6 +116,75 @@ describe("larpcode dependencies on PATH", () => {
     })
     expect(findTor()).toBeUndefined()
     expect(findImpersonate()).toBeUndefined()
+  })
+})
+
+describe("Tor pluggable transport resolution", () => {
+  test("falls back to lyrebird for obfs4/snowflake/meek/webtunnel and conjure-client for conjure", () => {
+    const torDir = path.join(root, "bundle", "tor")
+    const tor = write(path.join(torDir, torName))
+    process.env.LARPCODE_TOR_BIN = tor
+    expect(findTorTransportBinary("obfs4")).toBeUndefined()
+
+    const nested = write(path.join(torDir, "pluggable_transports", process.platform === "win32" ? "lyrebird.exe" : "lyrebird"))
+    for (const transport of ["obfs4", "snowflake", "meek_lite", "meek", "webtunnel"]) {
+      expect(findTorTransportBinary(transport)).toBe(nested)
+    }
+    expect(findTorTransportBinary("conjure")).toBeUndefined()
+
+    const conjure = write(
+      path.join(torDir, "pluggable_transports", process.platform === "win32" ? "conjure-client.exe" : "conjure-client"),
+    )
+    expect(findTorTransportBinary("conjure")).toBe(conjure)
+
+    // Flattened managed install next to tor also resolves.
+    const flatDir = path.join(root, "managed-tor")
+    const flatLyrebird = write(path.join(flatDir, process.platform === "win32" ? "lyrebird.exe" : "lyrebird"))
+    process.env.LARPCODE_TOR_BIN = write(path.join(flatDir, torName))
+    expect(findTorTransportBinary("obfs4")).toBe(flatLyrebird)
+  })
+
+  test("explicit transport env override only wins when it points at a file", () => {
+    const torDir = path.join(root, "bundle2", "tor")
+    process.env.LARPCODE_TOR_BIN = write(path.join(torDir, torName))
+    const sibling = write(path.join(torDir, process.platform === "win32" ? "lyrebird.exe" : "lyrebird"))
+    process.env.LARPCODE_OBFS4PROXY_BIN = path.join(root, "missing")
+    expect(findTorTransportBinary("obfs4")).toBe(sibling)
+    const custom = write(path.join(root, "custom-obfs4"))
+    process.env.LARPCODE_OBFS4PROXY_BIN = custom
+    expect(findTorTransportBinary("obfs4")).toBe(custom)
+    delete process.env.LARPCODE_OBFS4PROXY_BIN
+  })
+
+  test("resolves managed PT installs with a verified marker before PATH", async () => {
+    process.env.LARPCODE_TOR_BIN = write(path.join(root, "bundle3", "tor", torName))
+    const pathLyrebird = write(
+      path.join(root, "path-bin", process.platform === "win32" ? "lyrebird.exe" : "lyrebird"),
+    )
+    process.env.PATH = path.dirname(pathLyrebird)
+    const asset = resolveAsset("lyrebird")!
+    const dir = path.join(root, "xdg", "opencode", "larpcode", "deps", "lyrebird", asset.version)
+    const managed = write(path.join(dir, asset.binary), "lyrebird-binary")
+    const marker = path.join(dir, "manifest.json")
+    write(marker, JSON.stringify({ id: "lyrebird", version: asset.version, sha256: asset.sha256 }))
+
+    expect(findTorTransportBinary("obfs4")).toBe(managed)
+    expect(findTorTransportBinary("snowflake")).toBe(managed)
+    expect(findTorTransportBinary("conjure")).toBeUndefined()
+
+    // A tampered marker rejects the managed copy and falls back to PATH.
+    write(marker, JSON.stringify({ id: "tor", version: asset.version, sha256: asset.sha256 }))
+    expect(findTorTransportBinary("obfs4")).toBe(pathLyrebird)
+
+    // ensureDependency resolves the verified managed PT without downloading.
+    write(marker, JSON.stringify({ id: "lyrebird", version: asset.version, sha256: asset.sha256 }))
+    expect(
+      await ensureDependency("lyrebird", {
+        fetch: (async () => {
+          throw new Error("must not fetch a verified managed PT")
+        }) as unknown as typeof fetch,
+      }),
+    ).toEqual({ id: "lyrebird", ok: true, path: managed, source: "managed", installed: false, attemptedUrls: [] })
   })
 })
 
@@ -243,5 +320,110 @@ describe("curl-impersonate resolution", () => {
     })
     expect(impersonate.hint).toContain(`pinned curl-impersonate ${IMPERSONATE_VERSION}`)
     expect(impersonate.hint).toContain('LARPCODE_CURL_IMPERSONATE (or "" / 0 / none to disable)')
+  })
+})
+
+describe("ensureDependency", () => {
+  test("resolves an existing dependency without installing", async () => {
+    const envBinary = write(path.join(root, "custom-usque"))
+    process.env.LARPCODE_USQUE_BIN = envBinary
+    let fetched = 0
+    const result = await ensureDependency("usque", {
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result).toEqual({
+      id: "usque",
+      ok: true,
+      path: envBinary,
+      source: "env",
+      installed: false,
+      attemptedUrls: [],
+    })
+    expect(fetched).toBe(0)
+  })
+
+  test("fails closed for an invalid env override without fetching", async () => {
+    const missing = path.join(root, "missing-usque")
+    process.env.LARPCODE_USQUE_BIN = missing
+    let fetched = 0
+    const result = await ensureDependency("usque", {
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.id).toBe("usque")
+    expect(result.error).toContain(`LARPCODE_USQUE_BIN points to ${missing}`)
+    expect(result.error).toContain("explicit override fails closed")
+    expect(fetched).toBe(0)
+  })
+
+  test("fails closed for a disabled env override without fetching", async () => {
+    write(path.join(root, "path-bin", binaryName))
+    process.env.PATH = path.join(root, "path-bin")
+    process.env.LARPCODE_CURL_IMPERSONATE = "none"
+    let fetched = 0
+    const result = await ensureDependency("impersonate", {
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).toBe("impersonate is disabled by LARPCODE_CURL_IMPERSONATE")
+    expect(fetched).toBe(0)
+  })
+
+  test("returns the missing-asset error on Windows arm64 without fetching or installing", async () => {
+    let fetched = 0
+    const result = await ensureDependency("usque", {
+      platform: "win32",
+      arch: "arm64",
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.id).toBe("usque")
+    expect(result.error).toContain("WARP MASQUE is not available on Windows arm64")
+    expect(result.attemptedUrls).toEqual([])
+    expect(fetched).toBe(0)
+  })
+
+  test("skipInstall reports missing without fetching", async () => {
+    let fetched = 0
+    const result = await ensureDependency("wgcf", {
+      skipInstall: true,
+      fetch: (async () => {
+        fetched += 1
+        return new Response("never")
+      }) as unknown as typeof fetch,
+    })
+    expect(result).toEqual({
+      id: "wgcf",
+      ok: false,
+      error: "Missing dependency: wgcf",
+      attemptedUrls: [],
+    })
+    expect(fetched).toBe(0)
+  })
+
+  test("ensureDependencies aggregates structured per-id results in order", async () => {
+    const envBinary = write(path.join(root, "custom-wgcf"))
+    process.env.LARPCODE_WGCF_BIN = envBinary
+    const missing = path.join(root, "missing-usque")
+    process.env.LARPCODE_USQUE_BIN = missing
+    const result = await ensureDependencies(["usque", "wgcf"])
+    expect(result.ok).toBe(false)
+    expect(result.results.map((entry) => [entry.id, entry.ok])).toEqual([
+      ["usque", false],
+      ["wgcf", true],
+    ])
+    expect(result.results[1]?.path).toBe(envBinary)
   })
 })

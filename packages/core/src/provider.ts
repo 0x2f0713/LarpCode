@@ -16,6 +16,7 @@ import { Credential } from "@opencode/schema/credential"
 import { Location } from "./location.js"
 import { freeze } from "immer"
 import { AISDKNative } from "./aisdk-native.js"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 
 export { AISDK_PREFIX, aisdk, isAISDK, mergeHeaders, mergeOverlay, packageName } from "./aisdk-native.js"
 
@@ -256,10 +257,11 @@ export function timeout(value: unknown) {
 
 /** Request timeouts from provider settings, resolved for every route. `timeout` has no default. */
 export function timeouts(settings: Readonly<Record<string, unknown>>) {
+  const larpcode = LarpcodeSettings.resolved()
   return {
     timeout: timeout(settings.timeout),
-    headerTimeout: timeout(settings.headerTimeout) ?? DEFAULT_TIMEOUT_MS,
-    chunkTimeout: timeout(settings.chunkTimeout) ?? DEFAULT_CHUNK_TIMEOUT_MS,
+    headerTimeout: timeout(settings.headerTimeout) ?? larpcode.streamFirstByteTimeoutMs,
+    chunkTimeout: timeout(settings.chunkTimeout) ?? larpcode.streamIdleTimeoutMs,
   }
 }
 

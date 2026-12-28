@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect } from "bun:test"
+import { Database as BunDatabase } from "bun:sqlite"
 import { Context, Effect } from "effect"
 import { sql } from "drizzle-orm"
 import fs from "node:fs"
@@ -10,9 +11,16 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-server-routes-test-
 const configRoot = path.join(root, "config")
 const envKeys = [
   "XDG_DATA_HOME",
+  "XDG_STATE_HOME",
+  "XDG_CONFIG_HOME",
+  "LARPCODE_DESKTOP_XDG_ROOT",
+  "OPENCODE_DESKTOP_TEST_ROOT",
+  "LARPCODE_OPENCODE_DB",
+  "OPENCODE_DB",
   "LARPCODE_EGRESS",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_JB_CATALOG_URL",
+  "LARPCODE_AUTO_JB_FREE_MODELS",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
 ] as const
@@ -20,12 +28,22 @@ const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) 
   (typeof envKeys)[number],
   string | undefined
 >
-process.env.XDG_DATA_HOME = root
-process.env.LARPCODE_EGRESS = "direct"
-process.env.LARPCODE_AUTO_JB_CATALOG_URL = ""
-delete process.env.LARPCODE_WARP_PROTOCOL
-delete process.env.LARPCODE_AUTO_ROTATE
-delete process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR
+function applyTestEnv() {
+  process.env.XDG_DATA_HOME = root
+  process.env.XDG_STATE_HOME = path.join(root, "state")
+  process.env.XDG_CONFIG_HOME = configRoot
+  process.env.LARPCODE_DESKTOP_XDG_ROOT = path.join(root, "desktop", "xdg")
+  process.env.OPENCODE_DESKTOP_TEST_ROOT = path.join(root, "desktop-test")
+  delete process.env.LARPCODE_OPENCODE_DB
+  delete process.env.OPENCODE_DB
+  process.env.LARPCODE_EGRESS = "direct"
+  process.env.LARPCODE_AUTO_JB_CATALOG_URL = ""
+  delete process.env.LARPCODE_AUTO_JB_FREE_MODELS
+  delete process.env.LARPCODE_WARP_PROTOCOL
+  delete process.env.LARPCODE_AUTO_ROTATE
+  delete process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR
+}
+applyTestEnv()
 
 const { serveRoutes } = await import("./fixture/routes")
 const { Database } = await import("@opencode/core/database/database")
@@ -46,17 +64,15 @@ afterAll(() => {
 })
 
 afterEach(() => {
-  process.env.XDG_DATA_HOME = root
-  process.env.LARPCODE_EGRESS = "direct"
-  process.env.LARPCODE_AUTO_JB_CATALOG_URL = ""
-  delete process.env.LARPCODE_WARP_PROTOCOL
-  delete process.env.LARPCODE_AUTO_ROTATE
-  delete process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR
+  applyTestEnv()
   router.uninstallGlobalEgressFetch()
   service._resetEgressServiceForTests()
   state.resetEgressSnapshot()
   history.resetEgressHistory()
   fs.rmSync(path.join(root, "opencode"), { recursive: true, force: true })
+  fs.rmSync(path.join(root, "state"), { recursive: true, force: true })
+  fs.rmSync(path.join(root, "desktop"), { recursive: true, force: true })
+  fs.rmSync(path.join(root, "desktop-test"), { recursive: true, force: true })
 })
 
 function boot() {
@@ -318,7 +334,11 @@ describe("LarpCode server routes", () => {
 
       const shallow = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits"))
       expect(shallow.status).toBe(200)
-      expect(shallow.json).toEqual({ ok: true, deep: false })
+      expect(shallow.json).toEqual({
+        ok: true,
+        deep: false,
+        limits_cleared: { json_keys: 0, kv_keys: 0, draft_keys: 0, files: 0 },
+      })
 
       process.env.LARPCODE_EGRESS = "tor"
       const rotated = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits?mode=rotate"))
@@ -375,7 +395,11 @@ describe("LarpCode server routes", () => {
       history.burnIp("203.0.113.9", "quota limit", "warp")
       const shallow = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits"))
       expect(shallow.status).toBe(200)
-      expect(shallow.json).toEqual({ ok: true, deep: false })
+      expect(shallow.json).toEqual({
+        ok: true,
+        deep: false,
+        limits_cleared: { json_keys: 0, kv_keys: 0, draft_keys: 0, files: 0 },
+      })
       expect(fs.existsSync(probeFile)).toBe(false)
       expect(history.burnedIps()).toEqual([])
 
@@ -395,6 +419,42 @@ describe("LarpCode server routes", () => {
       expect(kept).toEqual({ id: "ses_probe_keep", title: "Keep me too" })
       const project = yield* db.get(sql`SELECT id, worktree FROM project WHERE id = 'prj_probe_keep'`)
       expect(project).toEqual({ id: "prj_probe_keep", worktree: "/tmp/probe-keep" })
+    }),
+  )
+
+  it.live("usage resets clear cached local limit markers while leaving unrelated state intact", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      const kvFile = path.join(root, "opencode", "kv.json")
+      fs.mkdirSync(path.dirname(kvFile), { recursive: true })
+      fs.writeFileSync(
+        kvFile,
+        JSON.stringify({ "free-limit": "1", "rate-limit-until": 42, theme: "dark" }),
+        "utf8",
+      )
+      const dbFile = path.join(root, "opencode", "opencode-dev.db")
+      const db = new BunDatabase(dbFile)
+      db.run("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT)")
+      db.run("INSERT INTO kv VALUES ('quota_exceeded', '1'), ('sidebar', 'open')")
+      db.close()
+      const draftsFile = path.join(root, "desktop", "drafts.sqlite")
+      fs.mkdirSync(path.dirname(draftsFile), { recursive: true })
+      const drafts = new BunDatabase(draftsFile)
+      drafts.run("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+      drafts.run("INSERT INTO state VALUES ('free-limit', '{}'), ('draft:ses_keep', '{\"text\":\"keep\"}')")
+      drafts.close()
+
+      const shallow = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/reset-limits"))
+      expect(shallow.status).toBe(200)
+      expect(shallow.json.limits_cleared).toEqual({ json_keys: 2, kv_keys: 1, draft_keys: 1, files: 3 })
+      expect(JSON.parse(fs.readFileSync(kvFile, "utf8"))).toEqual({ theme: "dark" })
+
+      const checkDb = new BunDatabase(dbFile, { readonly: true })
+      expect(checkDb.query("SELECT key FROM kv ORDER BY key").all()).toEqual([{ key: "sidebar" }])
+      checkDb.close()
+      const checkDrafts = new BunDatabase(draftsFile, { readonly: true })
+      expect(checkDrafts.query("SELECT key FROM state ORDER BY key").all()).toEqual([{ key: "draft:ses_keep" }])
+      checkDrafts.close()
     }),
   )
 
@@ -597,7 +657,9 @@ describe("LarpCode server routes", () => {
         call(routes, "POST", "/_larpcode/abliterated/content", { profile: "auto", refreshCatalog: true }),
       )
       expect(both.status).toBe(400)
-      expect(both.json.error).toContain("exactly one of profile, content, reset, preset, deletePreset, or refreshCatalog")
+      expect(both.json.error).toContain(
+        "exactly one of profile, content, reset, preset, deletePreset, autoJbFreeModels, or refreshCatalog",
+      )
 
       const refresh = yield* Effect.promise(() =>
         call(routes, "POST", "/_larpcode/abliterated/content", { refreshCatalog: true }),
@@ -610,6 +672,354 @@ describe("LarpCode server routes", () => {
       expect(content.status).toBe(200)
       expect(content.json.catalog.url).toBe("")
       expect(Array.isArray(content.json.profiles)).toBe(true)
+    }),
+  )
+
+  it.live("exposes the Auto JB free-model opt-in and enforces it on both routes", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      core.setEnabled(true)
+      core.setContent("free model instructions")
+      core.setAutoJbFreeModels(false)
+
+      const freeQuery = "?provider=opencode&model=big-pickle"
+      const beforeContent = yield* Effect.promise(() =>
+        call(routes, "GET", `/_larpcode/abliterated/content${freeQuery}`),
+      )
+      expect(beforeContent.status).toBe(200)
+      expect(beforeContent.json).toMatchObject({
+        enabled: true,
+        autoJbFreeModels: false,
+        freeModel: true,
+        skipped: "free-model",
+        estimatedTokens: Math.ceil("free model instructions".length / 4),
+      })
+      const beforeAbliterated = yield* Effect.promise(() =>
+        call(routes, "GET", `/_larpcode/abliterated${freeQuery}`),
+      )
+      expect(beforeAbliterated.json).toMatchObject({
+        enabled: true,
+        autoJbFreeModels: false,
+        freeModel: true,
+        skipped: "free-model",
+      })
+      const beforeSettings = yield* Effect.promise(() =>
+        call(routes, "GET", `/_larpcode/settings${freeQuery}`),
+      )
+      expect(beforeSettings.json.autoJb).toMatchObject({
+        autoJbFreeModels: false,
+        freeModel: true,
+        skipped: "free-model",
+      })
+
+      const badFlag = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/abliterated?autoJbFreeModels=maybe", undefined),
+      )
+      expect(badFlag.status).toBe(400)
+      expect(badFlag.json).toEqual({ ok: false, error: "autoJbFreeModels must be 1 or 0" })
+      const missingFlag = yield* Effect.promise(() => call(routes, "POST", "/_larpcode/abliterated", undefined))
+      expect(missingFlag.status).toBe(400)
+      expect(missingFlag.json).toEqual({ ok: false, error: "enabled or autoJbFreeModels is required" })
+
+      // Opt-in only must not change the master Auto JB switch.
+      const optedIn = yield* Effect.promise(() =>
+        call(routes, "POST", `/_larpcode/abliterated?autoJbFreeModels=1${freeQuery.replace("?", "&")}`),
+      )
+      expect(optedIn.status).toBe(200)
+      expect(optedIn.json).toMatchObject({
+        ok: true,
+        enabled: true,
+        autoJbFreeModels: true,
+        freeModel: true,
+      })
+      expect(optedIn.json.skipped).toBeUndefined()
+
+      const badSetting = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { autoJbFreeModels: "yes" }),
+      )
+      expect(badSetting.status).toBe(400)
+      expect(badSetting.json).toEqual({ ok: false, error: "autoJbFreeModels must be a boolean" })
+
+      const viaSettings = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { autoJbFreeModels: false }),
+      )
+      expect(viaSettings.status).toBe(200)
+      expect(viaSettings.json.autoJb).toMatchObject({ autoJbFreeModels: false })
+      expect(core.enabled()).toBe(true)
+
+      const badContent = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/abliterated/content", { autoJbFreeModels: "yes" }),
+      )
+      expect(badContent.status).toBe(400)
+      expect(badContent.json).toEqual({ ok: false, error: "autoJbFreeModels must be a boolean" })
+      const viaContent = yield* Effect.promise(() =>
+        call(routes, "POST", `/_larpcode/abliterated/content${freeQuery}`, { autoJbFreeModels: true }),
+      )
+      expect(viaContent.status).toBe(200)
+      expect(viaContent.json).toMatchObject({ ok: true, enabled: true, autoJbFreeModels: true, freeModel: true })
+
+      core.setAutoJbFreeModels(false)
+      core.setEnabled(false)
+      core.resetContent()
+    }),
+  )
+
+  it.live("validates Tor bridges, restarts Tor on change, and serves redacted diagnostics and logs", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      const bridgeLine = "obfs4 192.0.2.1:443 AA cert=abc iat-mode=0"
+      let setupTorCalls = 0
+      service._resetEgressServiceForTests({
+        stopWarp: async () => {},
+        stopMasque: async () => {},
+        stopTor: async () => {},
+        setupTor: async () => {
+          setupTorCalls += 1
+          return {
+            ok: true as const,
+            tunnel: {
+              dir: root,
+              torrcPath: path.join(root, "torrc"),
+              pidFile: path.join(root, "tor.pid"),
+              logPath: path.join(root, "tor.log"),
+              cookiePath: path.join(root, "cookie"),
+              socksPort: 43001,
+              controlPort: 43002,
+              httpPort: 43003,
+              socksUrl: "socks5://127.0.0.1:43001",
+              httpUrl: "http://127.0.0.1:43003",
+              exitIp: `203.0.113.${76 + setupTorCalls}`,
+            },
+          }
+        },
+      })
+
+      const bad = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { torBridges: ["nonsense"] }),
+      )
+      expect(bad.status).toBe(400)
+      expect(bad.json.error).toContain("invalid torBridges")
+      expect(settings.resolved().torBridges).toEqual([])
+
+      const started = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { egress: "tor" }),
+      )
+      expect(started.status).toBe(200)
+      expect(started.json.ok).toBe(true)
+      expect(started.json.egressState).toMatchObject({ mode: "tor", phase: "ready", exitIp: "203.0.113.77" })
+      expect(setupTorCalls).toBe(1)
+
+      const saved = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { torBridges: [bridgeLine] }),
+      )
+      expect(saved.status).toBe(200)
+      expect(saved.json.ok).toBe(true)
+      expect(saved.json.settings.torBridges).toEqual([bridgeLine])
+      expect(saved.json.egressState).toMatchObject({ mode: "tor", phase: "ready", exitIp: "203.0.113.78" })
+      expect(setupTorCalls).toBe(2)
+
+      // Re-posting the same bridges does not restart the live Tor process.
+      const same = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { torBridges: [bridgeLine] }),
+      )
+      expect(same.status).toBe(200)
+      expect(setupTorCalls).toBe(2)
+
+      // Diagnostics mask bridge lines by default; includeBridges=1 shows them.
+      const diag = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/egress/diagnostics?format=json"))
+      expect(diag.status).toBe(200)
+      expect(diag.json.ok).toBe(true)
+      expect(diag.json.report).toContain("LarpCode debug report")
+      expect(diag.json.report).toContain("obfs4 [redacted]")
+      expect(diag.json.report).not.toContain("cert=abc")
+      const full = yield* Effect.promise(() =>
+        call(routes, "GET", "/_larpcode/egress/diagnostics?format=json&includeBridges=1"),
+      )
+      expect(full.status).toBe(200)
+      expect(full.json.report).toContain(bridgeLine)
+
+      state.writeDiag("[test] Authorization: Bearer topsecret")
+      const logs = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/egress/logs?tail=5"))
+      expect(logs.status).toBe(200)
+      expect(logs.json.ok).toBe(true)
+      expect(logs.json.path).toBe(state.diagLogPath())
+      expect(logs.json.lines[logs.json.lines.length - 1]).toContain("[test]")
+      expect(logs.json.lines.join("\n")).not.toContain("topsecret")
+
+      yield* Effect.promise(() => call(routes, "POST", "/_larpcode/settings", { egress: "direct" }))
+    }),
+  )
+
+  it.live("validates WARP upstream proxy and custom endpoints and restarts WARP when they change", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      const tunnel = {
+        dir: root,
+        configPath: path.join(root, "wireproxy.conf"),
+        pidFile: path.join(root, "wireproxy.pid"),
+        logPath: path.join(root, "wireproxy.log"),
+        httpPort: 41001,
+        socksPort: 41002,
+        healthPort: 41003,
+        username: "u:p",
+        password: "p",
+        httpUrl: "http://u:p@127.0.0.1:41001",
+        socksUrl: "socks5://u:p@127.0.0.1:41002",
+        exitIp: "203.0.113.40",
+      }
+      let setupWarpCalls = 0
+      service._resetEgressServiceForTests({
+        setupWarp: async () => {
+          setupWarpCalls += 1
+          return { ok: true, tunnel: { ...tunnel, exitIp: `203.0.113.${40 + setupWarpCalls}` } }
+        },
+        stopWarp: async () => {},
+        stopMasque: async () => {},
+      })
+
+      const badProxyType = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpUpstreamProxy: 42 }),
+      )
+      expect(badProxyType.status).toBe(400)
+      expect(badProxyType.json.ok).toBe(false)
+
+      const badProxy = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpUpstreamProxy: "ftp://proxy.local" }),
+      )
+      expect(badProxy.status).toBe(400)
+      expect(badProxy.json.error).toContain("warpUpstreamProxy must be")
+
+      const badEndpointsShape = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpEndpoints: "162.159.192.1:2408" }),
+      )
+      expect(badEndpointsShape.status).toBe(400)
+      expect(badEndpointsShape.json.ok).toBe(false)
+
+      const badEndpoint = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpEndpoints: ["nonsense"] }),
+      )
+      expect(badEndpoint.status).toBe(400)
+      expect(badEndpoint.json.error).toContain("invalid warpEndpoints")
+
+      const saved = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", {
+          warpUpstreamProxy: "http://127.0.0.1:8080",
+          warpEndpoints: ["162.159.192.1:2408", "[2606:4700:103::2]:2408"],
+        }),
+      )
+      expect(saved.status).toBe(200)
+      expect(saved.json.ok).toBe(true)
+      expect(saved.json.settings).toMatchObject({
+        warpUpstreamProxy: "http://127.0.0.1:8080",
+        warpEndpoints: ["162.159.192.1:2408", "[2606:4700:103::2]:2408"],
+      })
+      expect(setupWarpCalls).toBe(0)
+
+      const started = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { egress: "warp", warpProtocol: "wireguard" }),
+      )
+      expect(started.status).toBe(200)
+      expect(started.json.ok).toBe(true)
+      expect(setupWarpCalls).toBe(1)
+
+      const endpointChanged = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpEndpoints: ["162.159.192.2:2408"] }),
+      )
+      expect(endpointChanged.status).toBe(200)
+      expect(endpointChanged.json.ok).toBe(true)
+      expect(setupWarpCalls).toBe(2)
+
+      // Re-posting identical routing values leaves the live tunnel alone.
+      const same = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpEndpoints: ["162.159.192.2:2408"] }),
+      )
+      expect(same.status).toBe(200)
+      expect(setupWarpCalls).toBe(2)
+
+      const proxyChanged = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { warpUpstreamProxy: "socks5://127.0.0.1:1080" }),
+      )
+      expect(proxyChanged.status).toBe(200)
+      expect(proxyChanged.json.ok).toBe(true)
+      expect(setupWarpCalls).toBe(3)
+
+      const fetched = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/settings"))
+      expect(fetched.status).toBe(200)
+      expect(fetched.json.settings).toMatchObject({
+        warpUpstreamProxy: "socks5://127.0.0.1:1080",
+        warpEndpoints: ["162.159.192.2:2408"],
+      })
+
+      yield* Effect.promise(() => call(routes, "POST", "/_larpcode/settings", { egress: "direct" }))
+    }),
+  )
+
+  it.live("tests Tor bridges via the egress route and surfaces pluggable transport status", () =>
+    Effect.gen(function* () {
+      const routes = yield* boot()
+      const savedTor = process.env.LARPCODE_TOR_BIN
+      const fakeDir = path.join(root, "fake-bridge-tor")
+      try {
+        const badShape = yield* Effect.promise(() =>
+          call(routes, "POST", "/_larpcode/egress/bridges/test", { bridges: "not-an-array" }),
+        )
+        expect(badShape.status).toBe(400)
+        expect(badShape.json.ok).toBe(false)
+
+        const badLine = yield* Effect.promise(() =>
+          call(routes, "POST", "/_larpcode/egress/bridges/test", { bridges: ["nonsense"] }),
+        )
+        expect(badLine.status).toBe(400)
+        expect(badLine.json.error).toContain("invalid torBridges")
+
+        fs.mkdirSync(fakeDir, { recursive: true })
+        const source = path.join(fakeDir, "fake-tor.ts")
+        fs.writeFileSync(
+          source,
+          [
+            'import fs from "node:fs"',
+            "const args = process.argv.slice(2)",
+            'const file = args[args.indexOf("-f") + 1]',
+            'if (args[0] !== "--verify-config" || !file) process.exit(2)',
+            'const torrc = fs.readFileSync(file, "utf8")',
+            'if (!torrc.includes("UseBridges 1")) process.exit(1)',
+            'console.log("configuration OK")',
+            "",
+          ].join("\n"),
+        )
+        const torName = process.platform === "win32" ? "tor.exe" : "tor"
+        const fakeTor = path.join(fakeDir, torName)
+        const built = Bun.spawnSync([process.execPath, "build", "--compile", source, "--outfile", fakeTor], {
+          stdout: "ignore",
+          stderr: "pipe",
+        })
+        if (built.exitCode !== 0) throw new Error(built.stderr.toString())
+        const ptName = process.platform === "win32" ? "lyrebird.exe" : "lyrebird"
+        const lyrebird = path.join(fakeDir, ptName)
+        fs.writeFileSync(lyrebird, "")
+        process.env.LARPCODE_TOR_BIN = fakeTor
+
+        const tested = yield* Effect.promise(() =>
+          call(routes, "POST", "/_larpcode/egress/bridges/test", {
+            bridges: ["obfs4 192.0.2.1:443 AA cert=abc", "snowflake 192.0.2.2:80 BB url=https://x"],
+          }),
+        )
+        expect(tested.status).toBe(200)
+        expect(tested.json.ok).toBe(true)
+        expect(tested.json.bridges).toBe(2)
+        expect(tested.json.transports).toEqual({ obfs4: lyrebird, snowflake: lyrebird })
+        expect(tested.json.torTransports.obfs4).toEqual({ found: true, path: lyrebird })
+        expect(tested.json.torTransports.snowflake).toEqual({ found: true, path: lyrebird })
+        expect(tested.json.torrcPath).toBeString()
+
+        const settingsRes = yield* Effect.promise(() => call(routes, "GET", "/_larpcode/settings"))
+        expect(settingsRes.status).toBe(200)
+        expect(settingsRes.json.torTransports.obfs4.found).toBe(true)
+      } finally {
+        if (savedTor === undefined) delete process.env.LARPCODE_TOR_BIN
+        else process.env.LARPCODE_TOR_BIN = savedTor
+        fs.rmSync(fakeDir, { recursive: true, force: true })
+      }
     }),
   )
 })

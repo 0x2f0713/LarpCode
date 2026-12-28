@@ -15,8 +15,19 @@ import {
   stopEgress,
   testEgress,
 } from "@opencode/core/larpcode-egress"
+import { verifyTorConfig } from "@opencode/core/larpcode-tor"
 import { LarpcodeEvent } from "@opencode/schema/larpcode-event"
-import { publicEgressState, subscribeEgress, type EgressSnapshot } from "@opencode/util/larpcode-egress-state"
+import {
+  buildEgressDebugReport,
+  diagLogPath,
+  publicEgressState,
+  readDiagTail,
+  redactDiagnosticText,
+  subscribeEgress,
+  type EgressSnapshot,
+} from "@opencode/util/larpcode-egress-state"
+import { inspect, torTransportBinaryStatus } from "@opencode/util/larpcode-dependencies"
+import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect, Option, Queue, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { ServerAuth } from "../auth"
@@ -87,7 +98,10 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
     yield* router.add("OPTIONS", "/_larpcode/egress/probe", larpcodePreflight)
     yield* router.add("OPTIONS", "/_larpcode/egress/history", larpcodePreflight)
     yield* router.add("OPTIONS", "/_larpcode/egress/log", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/logs", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/diagnostics", larpcodePreflight)
     yield* router.add("OPTIONS", "/_larpcode/egress/burned/clear", larpcodePreflight)
+    yield* router.add("OPTIONS", "/_larpcode/egress/bridges/test", larpcodePreflight)
 
     yield* router.add(
       "GET",
@@ -243,6 +257,106 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
         const rejected = yield* guard(request)
         if (rejected) return rejected
         return json({ ok: true, entries: getEgressState().requestLog ?? [] })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/logs",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const url = new URL(request.url, "http://localhost")
+        const raw = Number(url.searchParams.get("tail"))
+        const limit = Number.isFinite(raw) && raw > 0 ? Math.min(2000, Math.floor(raw)) : 200
+        const tail = readDiagTail(limit)
+        return json({
+          ok: true,
+          path: tail.path,
+          lines: tail.lines,
+          bytes: tail.bytes,
+          dropped: tail.dropped,
+        })
+      }),
+    )
+
+    yield* router.add(
+      "GET",
+      "/_larpcode/egress/diagnostics",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const url = new URL(request.url, "http://localhost")
+        const report = inspect()
+        const settings = LarpcodeSettings.resolved()
+        const snapshot = getEgressState()
+        const safeSettings = {
+          ...settings,
+          torBridges: settings.torBridges.map((line) => {
+            const transport = line.trim().split(/\s+/)[0] ?? "bridge"
+            return `${transport} [redacted]`
+          }),
+        }
+        const includeBridges = url.searchParams.get("includeBridges") === "1"
+        const reportText = buildEgressDebugReport({
+          app: {
+            platform: process.platform,
+            arch: process.arch,
+            node: process.version,
+            pid: process.pid,
+            dataDir: diagLogPath(),
+          },
+          settings: includeBridges ? settings : safeSettings,
+          dependencies: report.dependencies,
+          snapshot,
+          rotations: getRotationHistory(50),
+          burned: getBurnedIps(),
+          requestLog: snapshot.requestLog ?? [],
+          ipUsage: snapshot.ipUsage ?? [],
+          extra: { logPath: diagLogPath(), settingsPath: LarpcodeSettings.filePath() },
+        })
+        if (url.searchParams.get("format") === "json") {
+          return json({
+            ok: true,
+            report: redactDiagnosticText(reportText),
+            logPath: diagLogPath(),
+            settingsPath: LarpcodeSettings.filePath(),
+          })
+        }
+        return json({
+          ok: true,
+          report: reportText,
+          logPath: diagLogPath(),
+          settingsPath: LarpcodeSettings.filePath(),
+        })
+      }),
+    )
+
+    yield* router.add(
+      "POST",
+      "/_larpcode/egress/bridges/test",
+      Effect.gen(function* () {
+        const request = yield* HttpServerRequest.HttpServerRequest
+        const rejected = yield* guard(request)
+        if (rejected) return rejected
+        const parsed = yield* Effect.result(request.json)
+        const input =
+          parsed._tag === "Success" && parsed.success !== null && typeof parsed.success === "object" && !Array.isArray(parsed.success)
+            ? (parsed.success as Record<string, unknown>)
+            : {}
+        let bridges: string[] | undefined
+        if ("bridges" in input && input.bridges !== undefined) {
+          if (!Array.isArray(input.bridges) || input.bridges.some((item) => typeof item !== "string"))
+            return json({ ok: false, error: "bridges must be an array of bridge lines" }, 400)
+          const normalized = LarpcodeSettings.normalizeTorBridges(input.bridges as string[])
+          if (normalized.errors.length > 0)
+            return json({ ok: false, error: `invalid torBridges: ${normalized.errors[0]}` }, 400)
+          bridges = normalized.bridges
+        }
+        const result = yield* Effect.promise(() => verifyTorConfig(bridges ? { bridges } : {}))
+        return json({ ...result, torTransports: torTransportBinaryStatus() })
       }),
     )
 

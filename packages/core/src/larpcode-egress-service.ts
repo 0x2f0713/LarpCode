@@ -39,6 +39,7 @@ import {
   routeFetch,
   selectTransport,
 } from "@opencode/util/larpcode-egress-router"
+import { checkWarpRoute } from "@opencode/util/larpcode-egress-route"
 import { inspect } from "@opencode/util/larpcode-dependencies"
 import { reserveRotation } from "@opencode/util/larpcode-rotation-limit"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
@@ -145,6 +146,8 @@ let watchdogFailures = 0
 let watchdogMode: EgressMode | undefined
 let watchdogKey: string | undefined
 let watchdogRunning = false
+let watchdogRouteCheckedAt = 0
+const WATCHDOG_ROUTE_INTERVAL_MS = 60_000
 
 /** Bounds for real WARP child operations so startup/rotation cannot hang forever. */
 const WARP_ENDPOINT_ATTEMPTS = 2
@@ -159,6 +162,7 @@ const defaultOperations = {
   stopMasque,
   rotateMasque,
   waitForWarpTrace,
+  checkWarpRoute,
   setupTor,
   stopTor,
   rotateTor,
@@ -167,13 +171,22 @@ const defaultOperations = {
 
 /** Guidance shown when MASQUE identities are limited; never a Tor fallback. */
 const MASQUE_SWITCH_HINT = "Try switching the WARP protocol to WireGuard in Network settings."
+const MASQUE_TRACE_TIMEOUT_HINT =
+  "The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch the WARP protocol to WireGuard in Network settings, switch to Direct, or copy the diagnostics report for debugging."
+const WIREGUARD_TRACE_TIMEOUT_HINT =
+  "The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch to Tor or Direct in Network settings, or copy the diagnostics report for debugging."
 const MASQUE_HINT_STEPS = new Set(["register", "burned", "same-ip", "rate-limit", "trace", "dependency", "install-usque"])
 
 function withMasqueHint(protocol: WarpProtocol, step: string | undefined, error: string): string {
+  const base = error.replace(/\.+$/, "")
+  if (step === "trace" && /trace probe timed out/i.test(error)) {
+    if (error.includes("Retry setup or Test connection")) return error
+    return `${base}. ${protocol === "masque" ? MASQUE_TRACE_TIMEOUT_HINT : WIREGUARD_TRACE_TIMEOUT_HINT}`
+  }
   if (protocol !== "masque") return error
   if (step !== undefined && !MASQUE_HINT_STEPS.has(step)) return error
   if (error.includes("WireGuard")) return error
-  return `${error.replace(/\.+$/, "")}. ${MASQUE_SWITCH_HINT}`
+  return `${base}. ${MASQUE_SWITCH_HINT}`
 }
 
 type EgressOperations = typeof defaultOperations
@@ -193,6 +206,7 @@ function resetWatchdogProgress(): void {
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
+  watchdogRouteCheckedAt = 0
 }
 
 export function egressOwner(): string {
@@ -598,7 +612,7 @@ function waitForPhase(phases: ReadonlyArray<EgressPhase>, timeoutMs: number): Pr
 }
 
 /** Startup gate for model requests: wait briefly, then fail closed with an actionable error. */
-export async function waitEgressReady(timeoutMs = 15_000, rotationTimeoutMs = 20_000): Promise<EgressSnapshot> {
+export async function waitEgressReady(timeoutMs = 35_000, rotationTimeoutMs = 40_000): Promise<EgressSnapshot> {
   let snapshot = getEgressSnapshot()
   if (snapshot.mode === "direct") return snapshot
   if (snapshot.phase === "ready" || snapshot.phase === "active") return snapshot
@@ -1044,6 +1058,27 @@ export async function watchdogTick(): Promise<void> {
           if (activeWarp) activeWarp = { ...activeWarp, exitIp: trace.ip }
         }
       }
+      if (Date.now() - watchdogRouteCheckedAt >= WATCHDOG_ROUTE_INTERVAL_MS) {
+        watchdogRouteCheckedAt = Date.now()
+        const route = await operations.checkWarpRoute(trace.ip, { log: (line) => writeDiag(line) })
+        const after = getEgressSnapshot()
+        if (after.mode !== "warp" || (after.phase !== "ready" && after.phase !== "active")) return
+        if (!route.ok) {
+          watchdogFailures = 0
+          activeWarp = undefined
+          activeWarpProtocol = undefined
+          await Promise.allSettled([operations.stopWarp(egressOwner()), operations.stopMasque(egressOwner())])
+          updateEgressSnapshot((snap) => ({
+            ...snap,
+            phase: "failed",
+            step: "route",
+            error: route.problem.error,
+            retryable: true,
+          }))
+          writeDiag(`[egress] watchdog wrong route: ${route.problem.error}`)
+          return
+        }
+      }
       return
     }
     if (!captured.socksPort) return
@@ -1255,6 +1290,30 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
               ...historyFields(current),
             })
             return { ok: false, state: getEgressState(), error: trace.error }
+          }
+          const route = await operations.checkWarpRoute(trace.ip, { log: (line) => writeDiag(line) })
+          if (isCancelled(token)) return cancelledOperation("warp")
+          if (!route.ok) {
+            const protocol = activeWarpProtocol ?? LarpcodeSettings.resolved().warpProtocol
+            const stop = protocol === "masque" ? operations.stopMasque : operations.stopWarp
+            activeWarp = undefined
+            activeWarpProtocol = undefined
+            try {
+              await stop(egressOwner())
+            } catch (error) {
+              writeDiag(`[egress] test stop WARP failed: ${errorMessage(error)}`)
+            }
+            if (isCancelled(token)) return cancelledOperation("warp")
+            setEgressSnapshot({
+              mode: "warp",
+              phase: "failed",
+              step: "route",
+              error: route.problem.error,
+              retryable: true,
+              installing: undefined,
+              ...historyFields(current),
+            })
+            return { ok: false, state: getEgressState(), error: route.problem.error }
           }
           const updated = updateEgressSnapshot({
             ...current,
@@ -1829,5 +1888,6 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   watchdogMode = undefined
   watchdogKey = undefined
   watchdogRunning = false
+  watchdogRouteCheckedAt = 0
   operations = { ...defaultOperations, ...overrides }
 }

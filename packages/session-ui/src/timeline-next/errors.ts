@@ -35,9 +35,15 @@ function usageLimit(
 ) {
   const type = message.error?.type
 
-  if (type !== "provider.free-limit" && type !== "provider.go-limit") return {}
+  if (type !== "provider.free-limit" && type !== "provider.shared-pool-limit" && type !== "provider.go-limit")
+    return {}
 
-  const kind = type === "provider.go-limit" ? ("go-limit" as const) : ("free-limit" as const)
+  const kind =
+    type === "provider.go-limit"
+      ? ("go-limit" as const)
+      : type === "provider.shared-pool-limit"
+        ? ("shared-pool-limit" as const)
+        : ("free-limit" as const)
   const delay = message.error?.retryAfterMs
   const base = message.time.completed ?? message.time.created
 

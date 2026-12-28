@@ -212,6 +212,7 @@ const [usageResetTick, setUsageResetTick] = createSignal(0)
 let usageResetAt = 0
 const LIMIT_NOTICE_TYPES = new Set([
   "provider.free-limit",
+  "provider.shared-pool-limit",
   "provider.go-limit",
   "provider.model-budget-limit",
   "provider.budget-limit",

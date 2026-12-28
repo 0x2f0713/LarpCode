@@ -132,6 +132,7 @@ let rotationSettings = {
   resumeAfterRotation: true,
   egressIdentity: false,
   warpProtocol: "masque" as "masque" | "wireguard",
+  torBridges: [] as string[],
 }
 let resetResult: unknown = {
   ok: true,

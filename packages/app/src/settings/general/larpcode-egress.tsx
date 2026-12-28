@@ -1,6 +1,7 @@
 import { Button } from "@opencode/ui/button"
 import { Loader } from "@opencode/ui/loader"
 import { Switch } from "@opencode/ui/switch"
+import { writeClipboard } from "@opencode/session-ui/copy"
 import { createEffect, createMemo, For, on, onCleanup, onMount, Show } from "solid-js"
 import { createStore, produce } from "solid-js/store"
 import type {
@@ -105,6 +106,24 @@ type RotationSettings = {
   resumeAfterRotation: boolean
   egressIdentity: boolean
   warpProtocol: WarpProtocol
+  warpUpstreamProxy: string
+  warpEndpoints: string[]
+  torBridges: string[]
+}
+
+type TransportStatus = {
+  found: boolean
+  path?: string
+}
+
+type BridgeTestResult = {
+  ok?: boolean
+  error?: string
+  torrcPath?: string
+  bridges?: number
+  transports?: Record<string, string>
+  torTransports?: Record<string, TransportStatus>
+  logTail?: string[]
 }
 
 type SettingsBody = {
@@ -112,6 +131,7 @@ type SettingsBody = {
   error?: string
   egressState?: unknown
   dependencies?: Dependency[]
+  torTransports?: Record<string, TransportStatus>
   settings?: Partial<RotationSettings>
 }
 
@@ -144,6 +164,16 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
     egressIdentity:
       typeof value?.egressIdentity === "boolean" ? value.egressIdentity : (fallback?.egressIdentity ?? false),
     warpProtocol: protocol,
+    warpUpstreamProxy:
+      typeof value?.warpUpstreamProxy === "string"
+        ? value.warpUpstreamProxy
+        : (fallback?.warpUpstreamProxy ?? ""),
+    warpEndpoints: Array.isArray(value?.warpEndpoints)
+      ? value.warpEndpoints.filter((line): line is string => typeof line === "string")
+      : (fallback?.warpEndpoints ?? []),
+    torBridges: Array.isArray(value?.torBridges)
+      ? value.torBridges.filter((line): line is string => typeof line === "string")
+      : (fallback?.torBridges ?? []),
   }
 }
 
@@ -174,6 +204,28 @@ export function SettingsNetwork() {
     logs: RequestLogEntry[]
     burnedBusy: boolean
     burnedError?: string
+    bridgeDraft: string
+    bridgeDirty: boolean
+    bridgeBusy: boolean
+    bridgeError?: string
+    bridgeSaved: boolean
+    bridgeTestBusy: boolean
+    bridgeTestOk?: { bridges: number; torrcPath: string; transports: string[] }
+    bridgeTestError?: string
+    warpProxyDraft: string
+    warpProxyDirty: boolean
+    warpEndpointsDraft: string
+    warpEndpointsDirty: boolean
+    warpRouteBusy: boolean
+    warpRouteError?: string
+    warpRouteSaved: boolean
+    torTransports: Record<string, TransportStatus>
+    diagLog: string[]
+    diagLogOpen: boolean
+    diagLogPath: string
+    diagBusy: boolean
+    diagError?: string
+    diagCopied: boolean
   }>({
     machine: initialState(),
     dependencies: [],
@@ -183,6 +235,23 @@ export function SettingsNetwork() {
     usage: [],
     logs: [],
     burnedBusy: false,
+    bridgeDraft: "",
+    bridgeDirty: false,
+    bridgeBusy: false,
+    bridgeSaved: false,
+    bridgeTestBusy: false,
+    warpProxyDraft: "",
+    warpProxyDirty: false,
+    warpEndpointsDraft: "",
+    warpEndpointsDirty: false,
+    warpRouteBusy: false,
+    warpRouteSaved: false,
+    torTransports: {},
+    diagLog: [],
+    diagLogOpen: false,
+    diagLogPath: "",
+    diagBusy: false,
+    diagCopied: false,
   })
   const [dest, setDest] = createStore<{
     url: string
@@ -242,9 +311,21 @@ export function SettingsNetwork() {
       // rotation settings in the settings payload; fields are filtered below.
       // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
       const body = (await response.json()) as SettingsBody
+      const torTransports: Record<string, TransportStatus> = {}
+      if (body.torTransports && typeof body.torTransports === "object" && !Array.isArray(body.torTransports)) {
+        for (const [name, status] of Object.entries(body.torTransports)) {
+          if (status && typeof status === "object" && typeof status.found === "boolean") {
+            torTransports[name] = {
+              found: status.found,
+              ...(typeof status.path === "string" ? { path: status.path } : {}),
+            }
+          }
+        }
+      }
       return {
         dependencies: (body.dependencies ?? []).filter((item) => EGRESS_DEPENDENCIES.has(item.id)),
         rotation: body.settings ? readRotationSettings(body.settings) : undefined,
+        torTransports,
       }
     } catch {
       // The dependency and rotation summary is supplementary; the tunnel
@@ -316,7 +397,13 @@ export function SettingsNetwork() {
       if (signal.aborted) return
       if (extra) {
         setPage("dependencies", extra.dependencies)
-        if (extra.rotation) setPage("rotation", extra.rotation)
+        setPage("torTransports", extra.torTransports)
+        if (extra.rotation) {
+          setPage("rotation", extra.rotation)
+          if (!page.bridgeDirty) setPage("bridgeDraft", extra.rotation.torBridges.join("\n"))
+          if (!page.warpProxyDirty) setPage("warpProxyDraft", extra.rotation.warpUpstreamProxy ?? "")
+          if (!page.warpEndpointsDirty) setPage("warpEndpointsDraft", extra.rotation.warpEndpoints.join("\n"))
+        }
       }
       await loadExtras(http, signal)
     } catch (error) {
@@ -342,7 +429,12 @@ export function SettingsNetwork() {
       // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
       const body = (await response.json().catch(() => ({}))) as SettingsBody
       if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
-      if (body.settings) setPage("rotation", readRotationSettings(body.settings, page.rotation))
+      if (body.settings) {
+        const next = readRotationSettings(body.settings, page.rotation)
+        setPage("rotation", next)
+        if (!page.warpProxyDirty) setPage("warpProxyDraft", next.warpUpstreamProxy)
+        if (!page.warpEndpointsDirty) setPage("warpEndpointsDraft", next.warpEndpoints.join("\n"))
+      }
       if (isPublicEgressState(body.egressState)) {
         dispatch({ type: "observed", snapshot: body.egressState })
         refreshExtras()
@@ -370,6 +462,214 @@ export function SettingsNetwork() {
       : current.autoRotateMaxPerHour
     input.value = String(next)
     if (next !== current.autoRotateMaxPerHour) void updateRotation({ autoRotateMaxPerHour: next })
+  }
+
+  const saveWarpRoute = async () => {
+    const current = target()
+    if (!current || page.warpRouteBusy) return
+    setPage({ warpRouteBusy: true, warpRouteError: undefined, warpRouteSaved: false })
+    try {
+      const endpoints = page.warpEndpointsDraft
+        .split(/\r?\n|,/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+      const response = await fetch(new URL("/_larpcode/settings", current.http.url), {
+        method: "POST",
+        headers: { ...headers(current.http), "content-type": "application/json" },
+        body: JSON.stringify({
+          warpUpstreamProxy: page.warpProxyDraft.trim(),
+          warpEndpoints: endpoints,
+        }),
+      })
+      // SAFETY: the settings route returns the saved settings payload.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as SettingsBody
+      if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
+      const next = body.settings ? readRotationSettings(body.settings, page.rotation) : undefined
+      if (next) {
+        setPage("rotation", next)
+        setPage("warpProxyDraft", next.warpUpstreamProxy)
+        setPage("warpEndpointsDraft", next.warpEndpoints.join("\n"))
+      }
+      setPage({
+        warpProxyDirty: false,
+        warpEndpointsDirty: false,
+        warpRouteSaved: true,
+      })
+      if (isPublicEgressState(body.egressState)) {
+        dispatch({ type: "observed", snapshot: body.egressState })
+        refreshExtras()
+      }
+      if (body.ok !== true) {
+        // Values are saved even when restarting the live tunnel fails.
+        setPage({
+          warpRouteSaved: false,
+          warpRouteError: t("settings.network.warpRoute.saveError", {
+            error: body.error ?? `HTTP ${response.status}`,
+          }),
+        })
+      }
+    } catch (error) {
+      setPage("warpRouteError", t("settings.network.warpRoute.saveError", { error: messageOf(error) }))
+    } finally {
+      setPage("warpRouteBusy", false)
+    }
+  }
+
+  const saveBridges = async () => {
+    const current = target()
+    if (!current || page.bridgeBusy) return
+    setPage({ bridgeBusy: true, bridgeError: undefined, bridgeSaved: false })
+    try {
+      const lines = page.bridgeDraft
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+      const response = await fetch(new URL("/_larpcode/settings", current.http.url), {
+        method: "POST",
+        headers: { ...headers(current.http), "content-type": "application/json" },
+        body: JSON.stringify({ torBridges: lines }),
+      })
+      // SAFETY: the settings route returns the saved settings payload.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as SettingsBody
+      if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
+      const next = body.settings ? readRotationSettings(body.settings, page.rotation) : undefined
+      if (next) {
+        setPage("rotation", next)
+        setPage("bridgeDraft", next.torBridges.join("\n"))
+      }
+      setPage({ bridgeDirty: false, bridgeSaved: true })
+      if (isPublicEgressState(body.egressState)) {
+        dispatch({ type: "observed", snapshot: body.egressState })
+        refreshExtras()
+      }
+      if (body.ok !== true) {
+        // The bridges are saved even when the Tor restart fails; surface the
+        // restart error so the user can retry from the status section.
+        setPage({
+          bridgeSaved: false,
+          bridgeError: t("settings.network.bridges.saveError", {
+            error: body.error ?? `HTTP ${response.status}`,
+          }),
+        })
+      }
+    } catch (error) {
+      setPage("bridgeError", t("settings.network.bridges.saveError", { error: messageOf(error) }))
+    } finally {
+      setPage("bridgeBusy", false)
+    }
+  }
+
+  const importBridges = async (input: HTMLInputElement) => {
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      const text = await file.text()
+      setPage({ bridgeDraft: text, bridgeDirty: true, bridgeSaved: false, bridgeError: undefined })
+    } catch (error) {
+      setPage("bridgeError", t("settings.network.bridges.readError", { error: messageOf(error) }))
+    } finally {
+      input.value = ""
+    }
+  }
+
+  const testBridges = async () => {
+    const current = target()
+    if (!current || page.bridgeTestBusy) return
+    setPage({ bridgeTestBusy: true, bridgeTestError: undefined, bridgeTestOk: undefined })
+    try {
+      const lines = page.bridgeDraft
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0)
+      const response = await fetch(new URL("/_larpcode/egress/bridges/test", current.http.url), {
+        method: "POST",
+        headers: { ...headers(current.http), "content-type": "application/json" },
+        body: JSON.stringify({ bridges: lines }),
+      })
+      // SAFETY: the bridge test route returns the verify-config outcome and
+      // per-transport status; fields are narrowed before use.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as BridgeTestResult
+      if (!response.ok || body.ok !== true) {
+        const tail = Array.isArray(body.logTail) ? body.logTail.join(" ") : ""
+        const error = typeof body.error === "string" ? body.error : `HTTP ${response.status}`
+        throw new Error(tail ? `${error}: ${tail}` : error)
+      }
+      const status = body.torTransports
+      if (status && typeof status === "object") {
+        const next: Record<string, TransportStatus> = {}
+        for (const [name, item] of Object.entries(status)) {
+          if (item && typeof item === "object" && typeof item.found === "boolean") {
+            next[name] = { found: item.found, ...(typeof item.path === "string" ? { path: item.path } : {}) }
+          }
+        }
+        setPage("torTransports", next)
+      }
+      setPage("bridgeTestOk", {
+        bridges: typeof body.bridges === "number" ? body.bridges : lines.length,
+        torrcPath: typeof body.torrcPath === "string" ? body.torrcPath : "",
+        transports: body.transports && typeof body.transports === "object" ? Object.keys(body.transports) : [],
+      })
+    } catch (error) {
+      setPage("bridgeTestError", t("settings.network.bridges.testError", { error: messageOf(error) }))
+    } finally {
+      setPage("bridgeTestBusy", false)
+    }
+  }
+
+  const loadDiagLog = async () => {
+    const current = target()
+    if (!current || page.diagBusy) return
+    setPage({ diagBusy: true, diagError: undefined })
+    try {
+      const response = await fetch(new URL("/_larpcode/egress/logs?tail=200", current.http.url), {
+        headers: headers(current.http),
+      })
+      // SAFETY: the logs route returns `{ ok, path, lines, bytes, dropped }`.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+      if (!response.ok || body.ok !== true || !Array.isArray(body.lines))
+        throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`)
+      setPage({
+        diagLog: body.lines.map(String),
+        diagLogPath: typeof body.path === "string" ? body.path : "",
+        diagLogOpen: true,
+      })
+    } catch (error) {
+      setPage("diagError", t("settings.network.diagnostics.loadError", { error: messageOf(error) }))
+    } finally {
+      setPage("diagBusy", false)
+    }
+  }
+
+  const copyDiagReport = async () => {
+    const current = target()
+    if (!current || page.diagBusy) return
+    setPage({ diagBusy: true, diagError: undefined, diagCopied: false })
+    try {
+      const response = await fetch(new URL("/_larpcode/egress/diagnostics", current.http.url), {
+        headers: headers(current.http),
+      })
+      // SAFETY: the diagnostics route returns `{ ok, report, logPath, settingsPath }`.
+      // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
+      const body = (await response.json().catch(() => ({}))) as Record<string, unknown>
+      if (!response.ok || body.ok !== true || typeof body.report !== "string")
+        throw new Error(typeof body.error === "string" ? body.error : `HTTP ${response.status}`)
+      const report = body.report
+      const written = await Promise.try(() =>
+        platform.writeClipboardText
+          ? platform.writeClipboardText(report).then(() => true)
+          : writeClipboard(report),
+      )
+      if (!written) throw new Error(t("settings.network.diagnostics.clipboardUnavailable"))
+      setPage("diagCopied", true)
+    } catch (error) {
+      setPage("diagError", t("settings.network.diagnostics.copyError", { error: messageOf(error) }))
+    } finally {
+      setPage("diagBusy", false)
+    }
   }
 
   const reload = () => {
@@ -618,8 +918,6 @@ export function SettingsNetwork() {
       {
         mode: "tor",
         name: t("settings.network.mode.tor"),
-        label: t("settings.network.mode.tor.label"),
-        tone: "danger",
         description: t("settings.network.mode.tor.description"),
       },
     ],
@@ -699,6 +997,8 @@ export function SettingsNetwork() {
       ? `settings.network.desktop.waiting.tor.${reason}`
       : `settings.network.desktop.waiting.${reason}`
 
+  let bridgeFileInput: HTMLInputElement | undefined
+
   return (
     <>
       <div class="settings-tab-header">
@@ -746,47 +1046,129 @@ export function SettingsNetwork() {
           </div>
         </section>
 
-        <Show when={page.rotation}>
-          {(rotation) => (
-            <section class="settings-section" aria-label={t("settings.network.protocol.title")}>
-              <h3 class="settings-section-title">{t("settings.network.protocol.title")}</h3>
-              <div class="network-modes" role="radiogroup" aria-label={t("settings.network.protocol.title")}>
-                <For each={protocols()}>
-                  {(protocol) => {
-                    const active = () => (rotation().warpProtocol ?? "masque") === protocol.id
-                    return (
-                      <button
-                        type="button"
-                        role="radio"
-                        aria-checked={active()}
-                        class="network-mode"
-                        data-active={active() ? "" : undefined}
-                        data-action={`settings-network-protocol-${protocol.id}`}
-                        disabled={page.rotationBusy || busy()}
-                        onClick={() => void updateRotation({ warpProtocol: protocol.id })}
-                      >
-                        <span class="network-mode-head">
-                          <span class="network-mode-heading">
-                            <Show when={protocol.label}>
-                              <span class="network-mode-label" data-tone="accent">
-                                {protocol.label}
-                              </span>
-                            </Show>
-                            <span class="network-mode-name">{protocol.name}</span>
+        <Show when={selectedMode(page.machine) === "warp"}>
+          <Show when={page.rotation}>
+            {(rotation) => (
+              <section class="settings-section" aria-label={t("settings.network.protocol.title")}>
+                <h3 class="settings-section-title">{t("settings.network.protocol.title")}</h3>
+                <div class="network-modes" role="radiogroup" aria-label={t("settings.network.protocol.title")}>
+                  <For each={protocols()}>
+                    {(protocol) => {
+                      const active = () => (rotation().warpProtocol ?? "masque") === protocol.id
+                      return (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={active()}
+                          class="network-mode"
+                          data-active={active() ? "" : undefined}
+                          data-action={`settings-network-protocol-${protocol.id}`}
+                          disabled={page.rotationBusy || busy()}
+                          onClick={() => void updateRotation({ warpProtocol: protocol.id })}
+                        >
+                          <span class="network-mode-head">
+                            <span class="network-mode-heading">
+                              <Show when={protocol.label}>
+                                <span class="network-mode-label" data-tone="accent">
+                                  {protocol.label}
+                                </span>
+                              </Show>
+                              <span class="network-mode-name">{protocol.name}</span>
+                            </span>
+                            <span class="network-mode-mark" aria-hidden="true" />
                           </span>
-                          <span class="network-mode-mark" aria-hidden="true" />
-                        </span>
-                        <span class="network-mode-description">{protocol.description}</span>
-                      </button>
-                    )
-                  }}
-                </For>
-              </div>
-              <p class="network-note" data-action="settings-network-protocol-hint">
-                {t("settings.network.protocol.hint")}
-              </p>
-            </section>
-          )}
+                          <span class="network-mode-description">{protocol.description}</span>
+                        </button>
+                      )
+                    }}
+                  </For>
+                </div>
+                <p class="network-note" data-action="settings-network-protocol-hint">
+                  {t("settings.network.protocol.hint")}
+                </p>
+              </section>
+            )}
+          </Show>
+          <Show when={page.rotation}>
+            {(rotation) => (
+              <section class="settings-section" aria-label={t("settings.network.warpRoute.title")}>
+                <h3 class="settings-section-title">{t("settings.network.warpRoute.title")}</h3>
+                <p class="network-note">{t("settings.network.warpRoute.description")}</p>
+                <label class="network-field">
+                  <span>{t("settings.network.warpRoute.proxyLabel")}</span>
+                  <input
+                    class="network-input"
+                    type="text"
+                    spellcheck={false}
+                    placeholder={t("settings.network.warpRoute.proxyPlaceholder")}
+                    value={page.warpProxyDraft}
+                    disabled={page.warpRouteBusy}
+                    data-action="settings-network-warp-proxy-input"
+                    onInput={(event) =>
+                      setPage({
+                        warpProxyDraft: event.currentTarget.value,
+                        warpProxyDirty: true,
+                        warpRouteSaved: false,
+                        warpRouteError: undefined,
+                      })
+                    }
+                  />
+                </label>
+                <label class="network-field">
+                  <span>{t("settings.network.warpRoute.endpointsLabel")}</span>
+                  <textarea
+                    class="network-input network-textarea"
+                    rows="4"
+                    spellcheck={false}
+                    placeholder={t("settings.network.warpRoute.endpointsPlaceholder")}
+                    value={page.warpEndpointsDraft}
+                    disabled={page.warpRouteBusy}
+                    data-action="settings-network-warp-endpoints-input"
+                    onInput={(event) =>
+                      setPage({
+                        warpEndpointsDraft: event.currentTarget.value,
+                        warpEndpointsDirty: true,
+                        warpRouteSaved: false,
+                        warpRouteError: undefined,
+                      })
+                    }
+                  />
+                </label>
+                <div class="network-actions">
+                  <Button
+                    variant="outline"
+                    size="small"
+                    disabled={page.warpRouteBusy || (!page.warpProxyDirty && !page.warpEndpointsDirty)}
+                    data-action="settings-network-warp-route-save"
+                    onClick={() => void saveWarpRoute()}
+                  >
+                    {page.warpRouteBusy
+                      ? t("settings.network.warpRoute.saving")
+                      : t("settings.network.warpRoute.save")}
+                  </Button>
+                </div>
+                <p class="network-note" data-action="settings-network-warp-route-status">
+                  {rotation().warpEndpoints.length > 0
+                    ? t("settings.network.warpRoute.endpointCount", {
+                        count: String(rotation().warpEndpoints.length),
+                      })
+                    : t("settings.network.warpRoute.endpointDefault")}
+                </p>
+                <Show when={page.warpRouteError}>
+                  {(message) => (
+                    <div class="network-failure" role="alert" data-action="settings-network-warp-route-error">
+                      <p>{message()}</p>
+                    </div>
+                  )}
+                </Show>
+                <Show when={page.warpRouteSaved}>
+                  <span class="network-status" data-tone="accent" data-action="settings-network-warp-route-saved">
+                    {t("settings.network.warpRoute.saved")}
+                  </span>
+                </Show>
+              </section>
+            )}
+          </Show>
         </Show>
 
         <Show
@@ -1331,6 +1713,179 @@ export function SettingsNetwork() {
                           </div>
                         )}
                       </For>
+                    </div>
+                  </Show>
+                </section>
+
+                <Show when={selectedMode(page.machine) === "tor"}>
+                  <Show when={page.rotation}>
+                    {(rotation) => (
+                      <section class="settings-section" aria-label={t("settings.network.bridges.title")}>
+                        <h3 class="settings-section-title">{t("settings.network.bridges.title")}</h3>
+                        <p class="network-note">{t("settings.network.bridges.description")}</p>
+                        <textarea
+                          class="network-input network-textarea"
+                          rows="5"
+                          spellcheck={false}
+                          aria-label={t("settings.network.bridges.title")}
+                          placeholder={t("settings.network.bridges.placeholder")}
+                          value={page.bridgeDraft}
+                          disabled={page.bridgeBusy}
+                          data-action="settings-network-bridges-input"
+                          onInput={(event) =>
+                            setPage({
+                              bridgeDraft: event.currentTarget.value,
+                              bridgeDirty: true,
+                              bridgeSaved: false,
+                              bridgeError: undefined,
+                            })
+                          }
+                        />
+                        <div class="network-actions network-bridges-actions">
+                          <Button
+                            variant="outline"
+                            size="small"
+                            disabled={page.bridgeBusy || !page.bridgeDirty}
+                            data-action="settings-network-bridges-save"
+                            onClick={() => void saveBridges()}
+                          >
+                            {page.bridgeBusy
+                              ? t("settings.network.bridges.saving")
+                              : t("settings.network.bridges.save")}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="small"
+                            disabled={page.bridgeBusy || page.bridgeTestBusy}
+                            data-action="settings-network-bridges-test"
+                            onClick={() => void testBridges()}
+                          >
+                            {page.bridgeTestBusy
+                              ? t("settings.network.bridges.testing")
+                              : t("settings.network.bridges.test")}
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="small"
+                            disabled={page.bridgeBusy}
+                            data-action="settings-network-bridges-import"
+                            onClick={() => bridgeFileInput?.click()}
+                          >
+                            {t("settings.network.bridges.import")}
+                          </Button>
+                          <input
+                            ref={(el) => {
+                              bridgeFileInput = el
+                            }}
+                            class="network-file-hidden"
+                            type="file"
+                            accept=".txt,.conf,text/plain"
+                            aria-label={t("settings.network.bridges.import")}
+                            data-action="settings-network-bridges-file"
+                            onChange={(event) => void importBridges(event.currentTarget)}
+                          />
+                        </div>
+                        <p class="network-note" data-action="settings-network-bridges-status">
+                          {rotation().torBridges.length > 0
+                            ? t("settings.network.bridges.count", { count: String(rotation().torBridges.length) })
+                            : t("settings.network.bridges.empty")}
+                        </p>
+                        <Show when={page.bridgeError}>
+                          {(message) => (
+                            <div class="network-failure" role="alert" data-action="settings-network-bridges-error">
+                              <p>{message()}</p>
+                            </div>
+                          )}
+                        </Show>
+                        <Show when={page.bridgeSaved}>
+                          <span class="network-status" data-tone="accent" data-action="settings-network-bridges-saved">
+                            {t("settings.network.bridges.saved")}
+                          </span>
+                        </Show>
+                        <Show when={Object.keys(page.torTransports).length > 0}>
+                          <p class="network-note" data-action="settings-network-bridges-transports">
+                            {t("settings.network.bridges.transports", {
+                              list: Object.entries(page.torTransports)
+                                .map(([name, status]) => `${name} ${status.found ? "ok" : "missing"}`)
+                                .join(" / "),
+                            })}
+                          </p>
+                        </Show>
+                        <Show when={page.bridgeTestOk}>
+                          {(result) => (
+                            <p class="network-note" data-tone="accent" data-action="settings-network-bridges-test-result">
+                              {t("settings.network.bridges.testOk", {
+                                count: String(result().bridges),
+                                transports:
+                                  result().transports.length > 0 ? result().transports.join(", ") : "none",
+                              })}
+                            </p>
+                          )}
+                        </Show>
+                        <Show when={page.bridgeTestError}>
+                          {(message) => (
+                            <div class="network-failure" role="alert" data-action="settings-network-bridges-test-error">
+                              <p>{message()}</p>
+                            </div>
+                          )}
+                        </Show>
+                      </section>
+                    )}
+                  </Show>
+                </Show>
+
+                <section class="settings-section" aria-label={t("settings.network.diagnostics.title")}>
+                  <h3 class="settings-section-title">{t("settings.network.diagnostics.title")}</h3>
+                  <p class="network-note">{t("settings.network.diagnostics.description")}</p>
+                  <div class="network-actions network-bridges-actions">
+                    <Button
+                      variant="outline"
+                      size="small"
+                      disabled={page.diagBusy}
+                      data-action="settings-network-show-log"
+                      onClick={() => {
+                        if (page.diagLogOpen) setPage("diagLogOpen", false)
+                        else void loadDiagLog()
+                      }}
+                    >
+                      {page.diagLogOpen
+                        ? t("settings.network.diagnostics.hideLog")
+                        : t("settings.network.diagnostics.showLog")}
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="small"
+                      disabled={page.diagBusy}
+                      data-action="settings-network-copy-debug-report"
+                      onClick={() => void copyDiagReport()}
+                    >
+                      {t("settings.network.diagnostics.copyReport")}
+                    </Button>
+                    <Show when={page.diagCopied}>
+                      <span class="network-status" data-tone="accent" data-action="settings-network-report-copied">
+                        {t("settings.network.diagnostics.copied")}
+                      </span>
+                    </Show>
+                  </div>
+                  <Show when={page.diagError}>
+                    {(message) => (
+                      <p class="network-error" data-action="settings-network-diagnostics-error">
+                        {message()}
+                      </p>
+                    )}
+                  </Show>
+                  <Show when={page.diagLogOpen}>
+                    <div class="network-log-wrap" data-action="settings-network-log-viewer">
+                      <Show when={page.diagLogPath}>
+                        <span class="network-mono" data-action="settings-network-log-path">
+                          {page.diagLogPath}
+                        </span>
+                      </Show>
+                      <pre class="network-log">
+                        {page.diagLog.length > 0
+                          ? page.diagLog.join("\n")
+                          : t("settings.network.diagnostics.empty")}
+                      </pre>
                     </div>
                   </Show>
                 </section>

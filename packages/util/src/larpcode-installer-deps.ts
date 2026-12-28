@@ -92,6 +92,7 @@ export function installerDepsExpectations(
   target: InstallerDepsTarget = DEFAULT_INSTALLER_DEPS_TARGET,
 ): InstallerFileExpectation[] {
   const pins = installerDepsPins(target)
+  const windows = TARGETS[target].platform === "win32"
   return [
     { file: `warp/${pins.wireproxy.binary}`, nonEmpty: true },
     {
@@ -104,7 +105,9 @@ export function installerDepsExpectations(
     { file: "warp/LICENSE.usque", sha256: pins.licenses.usque.sha256 },
     { file: `tor/${pins.tor.binary}`, nonEmpty: true },
     { file: "tor/geoip", nonEmpty: true },
-    { file: `impersonate/${pins.impersonate.binary}`, nonEmpty: true },
+    { file: `tor/${windows ? "lyrebird.exe" : "lyrebird"}`, nonEmpty: true },
+    { file: `tor/${windows ? "conjure-client.exe" : "conjure-client"}`, nonEmpty: true },
+    { file: "impersonate/" + pins.impersonate.binary, nonEmpty: true },
     { file: "impersonate/LICENSE", nonEmpty: true },
   ]
 }
@@ -113,11 +116,14 @@ export function installerDepsExecutables(
   target: InstallerDepsTarget = DEFAULT_INSTALLER_DEPS_TARGET,
 ): string[] {
   const pins = installerDepsPins(target)
+  const windows = TARGETS[target].platform === "win32"
   return [
     `warp/${pins.wireproxy.binary}`,
     `warp/${pins.wgcf.binary}`,
     `warp/${pins.usque.binary}`,
     `tor/${pins.tor.binary}`,
+    `tor/${windows ? "lyrebird.exe" : "lyrebird"}`,
+    `tor/${windows ? "conjure-client.exe" : "conjure-client"}`,
     `impersonate/${pins.impersonate.binary}`,
   ]
 }

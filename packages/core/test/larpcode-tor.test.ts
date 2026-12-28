@@ -11,6 +11,7 @@ import {
   signalNewNym,
   socksAddr,
   startTorBridge,
+  verifyTorConfig,
 } from "@opencode/core/larpcode-tor"
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-tor-test-"))
@@ -69,10 +70,107 @@ describe("Tor configuration", () => {
     expect(torrc).not.toContain("0.0.0.0")
 
     const minimal = renderTorrc({ dataDir: "/state/tor", socksPort: 43001, controlPort: 43002 })
+    const bridged = renderTorrc({
+      dataDir: "/state/tor",
+      socksPort: 43001,
+      controlPort: 43002,
+      bridges: ["obfs4 192.0.2.1:443 AA cert=abc iat-mode=0", "snowflake 192.0.2.2:80 BB url=https://x"],
+      transportPlugins: { obfs4: "/deps/tor/obfs4proxy", snowflake: "/deps/tor/snowflake-client" },
+    })
+    expect(bridged).toContain("UseBridges 1")
+    expect(bridged).toContain("ClientTransportPlugin obfs4 exec /deps/tor/obfs4proxy")
+    expect(bridged).toContain("ClientTransportPlugin snowflake exec /deps/tor/snowflake-client")
+    expect(bridged).toContain("Bridge obfs4 192.0.2.1:443 AA cert=abc iat-mode=0")
+    expect(bridged).toContain("Bridge snowflake 192.0.2.2:80 BB url=https://x")
+    expect(minimal).not.toContain("UseBridges")
     expect(minimal).not.toContain("GeoIPFile")
     expect(minimal).not.toContain("GeoIPv6File")
     expect(minimal).toContain("SocksPort 127.0.0.1:43001")
     expect(minimal).toContain("ControlPort 127.0.0.1:43002")
+  })
+
+  test("groups multiple transports served by one PT binary into one ClientTransportPlugin line", () => {
+    const torrc = renderTorrc({
+      dataDir: "/state/tor",
+      socksPort: 43001,
+      controlPort: 43002,
+      bridges: [
+        "obfs4 192.0.2.1:443 AA cert=abc",
+        "snowflake 192.0.2.2:80 BB url=https://x",
+        "conjure 192.0.2.3:80 CC url=https://y",
+      ],
+      transportPlugins: {
+        obfs4: "/deps/tor/lyrebird",
+        snowflake: "/deps/tor/lyrebird",
+        conjure: "/deps/tor/conjure-client",
+      },
+    })
+    expect(torrc).toContain("ClientTransportPlugin obfs4,snowflake exec /deps/tor/lyrebird")
+    expect(torrc).toContain("ClientTransportPlugin conjure exec /deps/tor/conjure-client")
+    expect(torrc.match(/ClientTransportPlugin/g)?.length).toBe(2)
+  })
+
+  test("verifyTorConfig validates bridges, resolves PT siblings, and reports tor --verify-config failures", async () => {
+    const fakeDir = path.join(root, "fake-tor")
+    fs.mkdirSync(fakeDir, { recursive: true })
+    const source = path.join(root, "fake-tor.ts")
+    fs.writeFileSync(
+      source,
+      [
+        'import fs from "node:fs"',
+        "const args = process.argv.slice(2)",
+        'const file = args[args.indexOf("-f") + 1]',
+        'const torrc = file ? fs.readFileSync(file, "utf8") : ""',
+        'if (args[0] !== "--verify-config" || !file) { console.error("bad args"); process.exit(2) }',
+        'if (torrc.includes("FAIL")) { console.error("invalid torrc line"); process.exit(1) }',
+        'console.log("configuration OK")',
+        "",
+      ].join("\n"),
+    )
+    const torName = process.platform === "win32" ? "tor.exe" : "tor"
+    const fakeTor = path.join(fakeDir, torName)
+    const built = Bun.spawnSync([process.execPath, "build", "--compile", source, "--outfile", fakeTor], {
+      stdout: "ignore",
+      stderr: "pipe",
+    })
+    if (built.exitCode !== 0) throw new Error(built.stderr.toString())
+    const ptName = process.platform === "win32" ? "lyrebird.exe" : "lyrebird"
+    const lyrebird = path.join(fakeDir, ptName)
+    fs.writeFileSync(lyrebird, "")
+    const savedTor = process.env.LARPCODE_TOR_BIN
+    const savedXdg = process.env.XDG_DATA_HOME
+    process.env.LARPCODE_TOR_BIN = fakeTor
+    process.env.XDG_DATA_HOME = path.join(root, "xdg-verify")
+    try {
+      const ok = await verifyTorConfig({
+        owner: "verify-ok",
+        bridges: ["obfs4 192.0.2.1:443 AA cert=abc", "snowflake 192.0.2.2:80 BB url=https://x"],
+      })
+      expect(ok.ok).toBe(true)
+      if (!ok.ok) return
+      expect(ok.bridges).toBe(2)
+      expect(ok.transports).toEqual({ obfs4: lyrebird, snowflake: lyrebird })
+      const written = fs.readFileSync(ok.torrcPath, "utf8")
+      expect(written).toContain(`ClientTransportPlugin obfs4,snowflake exec ${lyrebird}`)
+      expect(written).toContain("Bridge obfs4 192.0.2.1:443 AA cert=abc")
+
+      const bad = await verifyTorConfig({
+        owner: "verify-fail",
+        bridges: ["obfs4 192.0.2.1:443 FAIL"],
+      })
+      expect(bad).toMatchObject({ ok: false, step: "config" })
+      if (bad.ok) return
+      expect(bad.error).toContain("invalid torrc line")
+      expect(bad.logTail).toContain("invalid torrc line")
+
+      const missing = await verifyTorConfig({ owner: "verify-missing", bridges: ["conjure 192.0.2.9:80 CC"] })
+      expect(missing).toMatchObject({ ok: false, step: "bridges" })
+    } finally {
+      if (savedTor === undefined) delete process.env.LARPCODE_TOR_BIN
+      else process.env.LARPCODE_TOR_BIN = savedTor
+      if (savedXdg === undefined) delete process.env.XDG_DATA_HOME
+      else process.env.XDG_DATA_HOME = savedXdg
+    }
   })
 
   test("geoipPaths finds sibling geoip and geoip6 files next to the binary", () => {

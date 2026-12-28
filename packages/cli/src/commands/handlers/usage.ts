@@ -6,6 +6,7 @@ import {
   type UsageLimitsMeter,
 } from "@opencode/client"
 import { Service } from "@opencode/client/effect/service"
+import { poolKindLabel, readPoolRefusal, type PoolRefusal } from "@opencode/util/larpcode-pool-refusal"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Effect } from "effect"
 import { EOL } from "node:os"
@@ -38,9 +39,10 @@ const handler = Effect.fn("cli.usage")(function* (input: Runtime.Input<typeof Co
           { signal },
         )
       })
+  const refusal = readPoolRefusal()
   const output = input.json
-    ? JSON.stringify({ limits, stats: stats ?? null }, null, 2)
-    : renderUsage(limits, stats, {
+    ? JSON.stringify({ limits, stats: stats ?? null, lastRefusal: refusal ?? null }, null, 2)
+    : renderUsage(limits, stats, refusal, {
         days,
         color: process.stdout.isTTY && process.env.NO_COLOR === undefined,
       })
@@ -64,6 +66,7 @@ const primary = "36"
 function renderUsage(
   limits: UsageLimitsInfo | null,
   stats: SessionStatsInfo | undefined,
+  refusal: PoolRefusal | undefined,
   options: { days: number; color: boolean },
 ) {
   const title = limits?.workspace.name ?? limits?.workspace.id ?? "no limits"
@@ -90,6 +93,30 @@ function renderUsage(
       `  ${style("no Go allowance or budgets on this workspace", "2", options.color)}`,
       `  ${style("free models use opencode.ai's shared pool; the LarpCode provider's Kilo Free model is a separate no-key option", "2", options.color)}`,
     )
+  }
+
+  lines.push("", style("SHARED FREE POOL", "1", options.color))
+  if (refusal) {
+    const model =
+      refusal.providerID || refusal.modelID
+        ? `${refusal.providerID ?? "?"}/${refusal.modelID ?? "?"}`
+        : "unknown"
+    const refusedAt = new Date(refusal.at).toLocaleString(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    })
+    lines.push(
+      `  model    ${model}`,
+      `  pool     ${poolKindLabel(refusal.pool)} (not a local LarpCode cap)`,
+      `  refused  ${refusedAt}${refusal.status === undefined ? "" : ` · HTTP ${refusal.status}`}`,
+      `  reset    ${refusal.resetAt === undefined ? "no reset hint from provider" : resetText(refusal.resetAt)}`,
+      `  tunnel   ${refusal.egress ?? "unknown"}`,
+      `  message  ${refusal.message}`,
+    )
+  } else {
+    lines.push(`  ${style("no shared-pool refusal recorded yet", "2", options.color)}`)
   }
 
   if (stats)

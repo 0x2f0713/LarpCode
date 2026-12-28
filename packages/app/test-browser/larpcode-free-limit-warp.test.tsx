@@ -62,6 +62,10 @@ function documentFor(error: { type: string; message: string; retryAfterMs: numbe
 
 let sessionDocument = documentFor(freeLimit)
 let opened = 0
+let chosen = 0
+let retried: { sessionID: string; messageID: string }[] = []
+let reset = 0
+let copied = 0
 let actions: SessionUserActions = { egressMode: "direct", openNetworkSettings: () => opened++ }
 const originalMatchMedia = globalThis.matchMedia
 
@@ -117,11 +121,18 @@ function mount(next = false) {
   const host = document.createElement("div")
   document.body.append(host)
   const dispose = render(() => createComponent(Root, { next }), host)
-  const hint = () => host.querySelector<HTMLButtonElement>('[role="status"] button')
+  const hint = () =>
+    Array.from(host.querySelectorAll<HTMLButtonElement>('[role="status"] button')).find(
+      (item) => item.textContent === "Switch to WARP mode → Network settings",
+    ) ?? null
+  const buttons = () => Array.from(host.querySelectorAll<HTMLButtonElement>('[role="status"] button'))
+  const button = (label: string) => buttons().find((item) => item.textContent === label)
   const status = () => host.querySelector<HTMLElement>('[role="status"]')
   return {
     host,
     hint,
+    buttons,
+    button,
     status,
     dispose: () => {
       dispose()
@@ -133,6 +144,10 @@ function mount(next = false) {
 afterEach(() => {
   sessionDocument = documentFor(freeLimit)
   opened = 0
+  chosen = 0
+  retried = []
+  reset = 0
+  copied = 0
   actions = { egressMode: "direct", openNetworkSettings: () => opened++ }
   globalThis.matchMedia = originalMatchMedia
 })
@@ -141,6 +156,65 @@ describe.each([
   ["current", false],
   ["next", true],
 ] as const)("%s timeline free-limit WARP hint", (_, next) => {
+  test("offers user-clicked recovery actions and keeps the Direct hint without Reset & rotate", () => {
+    globalThis.matchMedia = ((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    })) as typeof matchMedia
+    actions = {
+      egressMode: "direct",
+      openNetworkSettings: () => opened++,
+      chooseModel: () => chosen++,
+      retryOnce: (input) => void retried.push(input),
+      resetAndRotate: () => reset++,
+      copyDebugReport: () => copied++,
+    }
+    const view = mount(next)
+
+    try {
+      expect(view.status()?.textContent).toContain("Shared free pool with stock OpenCode")
+      expect(view.buttons().map((button) => button.textContent)).toEqual([
+        "Switch model",
+        "Retry once",
+        "Copy debug report",
+        "Switch to WARP mode → Network settings",
+      ])
+      view.button("Switch model")?.click()
+      view.button("Retry once")?.click()
+      view.button("Copy debug report")?.click()
+      expect(chosen).toBe(1)
+      expect(retried).toEqual([{ sessionID: "session", messageID: "msg_assistant" }])
+      expect(copied).toBe(1)
+      expect(reset).toBe(0)
+      view.button("Switch to WARP mode → Network settings")?.click()
+      expect(opened).toBe(1)
+    } finally {
+      view.dispose()
+    }
+  })
+
+  test.each(["warp", "tor"] as const)("shows Reset & rotate in %s mode", (mode) => {
+    actions = {
+      egressMode: mode,
+      chooseModel: () => chosen++,
+      retryOnce: () => {},
+      resetAndRotate: () => reset++,
+      copyDebugReport: () => {},
+    }
+    const view = mount(next)
+
+    try {
+      expect(view.status()?.textContent).not.toContain("Shared free pool with stock OpenCode")
+      expect(view.hint()).toBeNull()
+      view.button("Reset & rotate")?.click()
+      expect(reset).toBe(1)
+    } finally {
+      view.dispose()
+    }
+  })
+
   test("shows the hint for a Direct-mode refusal and opens Network settings", () => {
     globalThis.matchMedia = ((query: string) => ({
       matches: query === "(prefers-reduced-motion: reduce)",

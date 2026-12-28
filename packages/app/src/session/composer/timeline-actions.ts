@@ -21,6 +21,9 @@ export function createTimelineActions(
     pending: TimelinePendingActions
     egressMode?: SessionUserActions["egressMode"]
     openNetworkSettings?: SessionUserActions["openNetworkSettings"]
+    retryOnce?: SessionUserActions["retryOnce"]
+    resetAndRotate?: SessionUserActions["resetAndRotate"]
+    copyDebugReport?: SessionUserActions["copyDebugReport"]
   },
 ): SessionUserActions {
   const pending: PendingActions = {
@@ -51,6 +54,15 @@ export function createTimelineActions(
     },
     get openNetworkSettings() {
       return view.isChild() ? undefined : actions.openNetworkSettings
+    },
+    get retryOnce() {
+      return view.isChild() ? undefined : actions.retryOnce
+    },
+    get resetAndRotate() {
+      return view.isChild() ? undefined : actions.resetAndRotate
+    },
+    get copyDebugReport() {
+      return view.isChild() ? undefined : actions.copyDebugReport
     },
     openAttachment: actions.openAttachment,
   }

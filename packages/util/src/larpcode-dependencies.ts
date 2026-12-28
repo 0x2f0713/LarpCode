@@ -3,15 +3,18 @@ import path from "node:path"
 import {
   dependencyEnv,
   IMPERSONATE_VERSION,
+  missingAssetMessage,
   resolveAsset,
   TOR_VERSION,
   USQUE_VERSION,
   WGCF_VERSION,
   WIREPROXY_VERSION,
   type EgressDependencyID,
+  type PinnedAssetID,
+  type TorTransportAssetID,
 } from "./larpcode-egress-manifest.js"
 import type { WarpProtocol } from "./larpcode-settings.js"
-import { installedAsset } from "./larpcode-deps-install.js"
+import { installDependency, installedAsset, type InstallOptions } from "./larpcode-deps-install.js"
 import { larpcodeDataDir } from "./larpcode-egress-state.js"
 
 // Shared dependency probes. The CLI doctor, the server-side LarpCode
@@ -134,6 +137,190 @@ export function findTor(): string | undefined {
 
 export function findImpersonate(): string | undefined {
   return resolveDependency("impersonate").path
+}
+
+export type EnsureDependencyResult = {
+  readonly id: PinnedAssetID
+  readonly ok: boolean
+  readonly path?: string
+  readonly source?: DependencySource
+  readonly installed?: boolean
+  readonly error?: string
+  readonly attemptedUrls?: readonly string[]
+}
+
+export type EnsureDependenciesOptions = InstallOptions & {
+  /** Resolve only; never download or install. */
+  readonly skipInstall?: boolean
+  readonly onInstalling?: (info?: { readonly id: PinnedAssetID; readonly name: string; readonly version: string }) => void
+}
+
+export type EnsureDependenciesResult = {
+  readonly ok: boolean
+  readonly results: readonly EnsureDependencyResult[]
+}
+
+/**
+ * Resolve one dependency (env -> bundled -> managed -> PATH) and, when missing
+ * and installs are allowed, download/verify/install it under the managed root.
+ * Returns a structured result instead of throwing.
+ */
+export async function ensureDependency(
+  id: PinnedAssetID,
+  options: EnsureDependenciesOptions = {},
+): Promise<EnsureDependencyResult> {
+  const resolved = isTorTransportAsset(id) ? resolveTorTransportAsset(id) : resolveDependency(id)
+  if (!("reason" in resolved)) {
+    return { id, ok: true, path: resolved.path, source: resolved.source, installed: false, attemptedUrls: [] }
+  }
+  if (resolved.reason !== "missing" || options.skipInstall) {
+    const error =
+      resolved.reason === "disabled"
+        ? `${id} is disabled by ${dependencyEnv[id]}`
+        : resolved.reason === "invalid-env"
+          ? `${dependencyEnv[id]} points to ${resolved.envValue ?? ""}, which does not exist (explicit override fails closed).`
+          : `Missing dependency: ${id}`
+    return { id, ok: false, error, attemptedUrls: [] }
+  }
+  const asset = resolveAsset(id, options.platform, options.arch)
+  if (!asset) {
+    return { id, ok: false, error: missingAssetMessage(id, options.platform, options.arch), attemptedUrls: [] }
+  }
+  options.onInstalling?.({ id, name: asset.name, version: asset.version })
+  try {
+    const result = await installDependency(id, options)
+    if (!result.ok) {
+      return { id, ok: false, installed: false, error: result.error, attemptedUrls: result.attemptedUrls }
+    }
+    return {
+      id,
+      ok: true,
+      path: result.path,
+      source: "managed",
+      installed: result.installed,
+      attemptedUrls: result.attemptedUrls,
+    }
+  } finally {
+    options.onInstalling?.(undefined)
+  }
+}
+
+/** Ensure several dependencies in order; aggregates structured per-id results. */
+export async function ensureDependencies(
+  ids: ReadonlyArray<PinnedAssetID>,
+  options: EnsureDependenciesOptions = {},
+): Promise<EnsureDependenciesResult> {
+  const results: EnsureDependencyResult[] = []
+  for (const id of ids) results.push(await ensureDependency(id, options))
+  return { ok: results.every((result) => result.ok), results }
+}
+
+const TOR_TRANSPORT_BINARIES: Record<string, { readonly env: string; readonly names: readonly string[] }> = {
+  obfs4: { env: "LARPCODE_OBFS4PROXY_BIN", names: ["obfs4proxy", "lyrebird"] },
+  snowflake: { env: "LARPCODE_SNOWFLAKE_CLIENT_BIN", names: ["snowflake-client", "lyrebird"] },
+  meek_lite: { env: "LARPCODE_MEEK_CLIENT_BIN", names: ["meek-client", "lyrebird"] },
+  meek: { env: "LARPCODE_MEEK_CLIENT_BIN", names: ["meek-client", "lyrebird"] },
+  webtunnel: { env: "LARPCODE_WEBTUNNEL_CLIENT_BIN", names: ["webtunnel-client", "lyrebird"] },
+  conjure: { env: "LARPCODE_CONJURE_CLIENT_BIN", names: ["conjure-client"] },
+}
+
+function transportNames(spec: { readonly names: readonly string[] }): string[] {
+  const suffixes = process.platform === "win32" ? [".exe", ""] : [""]
+  return spec.names.flatMap((name) => suffixes.map((suffix) => name + suffix))
+}
+
+export function isTorTransportAsset(id: PinnedAssetID): id is TorTransportAssetID {
+  return id === "lyrebird" || id === "conjure-client"
+}
+
+/** Pinned Tor pluggable-transport asset that provides a bridge transport. */
+export function torTransportAssetID(transport: string): TorTransportAssetID | undefined {
+  if (!TOR_TRANSPORT_BINARIES[transport]) return undefined
+  return transport === "conjure" ? "conjure-client" : "lyrebird"
+}
+
+function transportAssetBinaryNames(id: TorTransportAssetID): string[] {
+  const suffixes = process.platform === "win32" ? [".exe", ""] : [""]
+  return suffixes.map((suffix) => id + suffix)
+}
+
+function bundledTorTransportDirs(): string[] {
+  const directories: string[] = []
+  for (const folder of ["deps/tor", "deps/tor/pluggable_transports"]) {
+    const bundled = findBundled(...folder.split("/"))
+    if (bundled) directories.push(bundled)
+  }
+  return directories
+}
+
+function torSiblingTransportDirs(): string[] {
+  const tor = findTor()
+  if (!tor) return []
+  const dir = path.dirname(tor)
+  return [dir, path.join(dir, "pluggable_transports")]
+}
+
+function resolveTorTransportAsset(id: TorTransportAssetID): DependencyResolution {
+  const envName = dependencyEnv[id]
+  const override = process.env[envName]
+  if (override !== undefined && override !== "") {
+    if (isFile(override)) return { path: override, source: "env" }
+    return { reason: "invalid-env", envValue: override }
+  }
+  const names = transportAssetBinaryNames(id)
+  for (const directory of [...torSiblingTransportDirs(), ...bundledTorTransportDirs()]) {
+    for (const name of names) {
+      const candidate = path.join(directory, name)
+      if (isFile(candidate)) return { path: candidate, source: "bundled" }
+    }
+  }
+  const asset = resolveAsset(id)
+  if (asset) {
+    const managed = installedAsset(id, asset, larpcodeDataDir())
+    if (managed) return { path: managed, source: "managed" }
+  }
+  const onPath = findOnPath(names)
+  if (onPath) return { path: onPath, source: "path" }
+  return { reason: "missing" }
+}
+
+/**
+ * Pluggable-transport client for a bridge transport: env override, sibling of
+ * the Tor binary (including the Expert Bundle's pluggable_transports/ and the
+ * flattened managed install), bundled Tor folder, then PATH. Returns undefined
+ * when absent. Tor 16 bundles lyrebird as obfs4/meek_lite/webtunnel/snowflake.
+ */
+export function findTorTransportBinary(transport: string): string | undefined {
+  const spec = TOR_TRANSPORT_BINARIES[transport]
+  if (!spec) return undefined
+  const override = process.env[spec.env]
+  if (override !== undefined && override !== "" && isFile(override)) return override
+  const names = transportNames(spec)
+  const directories = [...torSiblingTransportDirs(), ...bundledTorTransportDirs()]
+  for (const directory of directories) {
+    for (const name of names) {
+      const candidate = path.join(directory, name)
+      if (isFile(candidate)) return candidate
+    }
+  }
+  const assetID = torTransportAssetID(transport)
+  if (assetID) {
+    const asset = resolveAsset(assetID)
+    if (asset) {
+      const managed = installedAsset(assetID, asset, larpcodeDataDir())
+      if (managed) return managed
+    }
+  }
+  return findOnPath(names)
+}
+
+export function torTransportBinaryStatus(): Record<string, { readonly found: boolean; readonly path?: string }> {
+  const out: Record<string, { readonly found: boolean; readonly path?: string }> = {}
+  for (const transport of Object.keys(TOR_TRANSPORT_BINARIES)) {
+    const binary = findTorTransportBinary(transport)
+    out[transport] = binary ? { found: true, path: binary } : { found: false }
+  }
+  return out
 }
 
 export function findBundled(...parts: string[]): string | undefined {

@@ -5,6 +5,7 @@ import path from "node:path"
 import { pathToFileURL } from "node:url"
 import {
   EgressNotReadyError,
+  buildEgressDebugReport,
   clientDescriptor,
   diagLogPath,
   getEgressSnapshot,
@@ -12,6 +13,8 @@ import {
   logEgressDecision,
   markEgressRequest,
   publicEgressState,
+  readDiagTail,
+  redactDiagnosticText,
   resetEgressSnapshot,
   safeEndpoint,
   setEgressSnapshot,
@@ -221,6 +224,18 @@ describe("egress snapshot registry", () => {
 
     const bare = new EgressNotReadyError({ mode: "warp", phase: "starting" })
     expect(bare.message).toBe("WARP is not ready. Open Network settings or switch to Direct.")
+
+    const guided = new EgressNotReadyError({
+      mode: "warp",
+      phase: "failed",
+      step: "trace",
+      error:
+        "trace probe timed out. The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch the WARP protocol to WireGuard in Network settings, switch to Direct, or copy the diagnostics report for debugging.",
+    })
+    expect(guided.message).toBe(
+      "WARP is not ready: trace: trace probe timed out. The WARP tunnel did not complete Cloudflare's readiness trace in time. Retry setup or Test connection; if it keeps timing out, switch the WARP protocol to WireGuard in Network settings, switch to Direct, or copy the diagnostics report for debugging.",
+    )
+    expect(guided.message).not.toContain("Open Network settings or switch to Direct.")
   })
 })
 
@@ -274,5 +289,68 @@ describe("egress diagnostics", () => {
 
     writeDiag("[test] explicit line")
     expect(fs.readFileSync(diagLogPath(), "utf8")).toContain("[test] explicit line")
+  })
+
+  test("redactDiagnosticText scrubs credentials, query secrets, and home paths", () => {
+    const home = os.homedir()
+    const text = [
+      "Authorization: Bearer abc.def.ghi",
+      "cookie: session=supersecret; other=1",
+      "proxy=http://user:pass@127.0.0.1:41001",
+      "url https://example.test/cb?token=abc123&ok=1",
+      `config ${path.join(home, "opencode", "settings.json")}`,
+      `win ${home.replace(/\\/g, "/")}/opencode`,
+    ].join("\n")
+    const redacted = redactDiagnosticText(text)
+    expect(redacted).not.toContain("abc.def.ghi")
+    expect(redacted).not.toContain("supersecret")
+    expect(redacted).not.toContain("user:pass")
+    expect(redacted).not.toContain("abc123")
+    expect(redacted).toContain("token=[redacted]")
+    expect(redacted).toContain("ok=1")
+    expect(redacted).not.toContain(home)
+    expect(redacted).toContain("config ~")
+  })
+
+  test("readDiagTail returns the newest lines redacted and flags dropped entries", () => {
+    for (let i = 0; i < 6; i++) writeDiag(`[test] line ${i} Authorization: Bearer secret-${i}`)
+    const tail = readDiagTail(3)
+    expect(tail.path).toBe(diagLogPath())
+    expect(tail.lines).toHaveLength(3)
+    expect(tail.lines[2]).toContain("[test] line 5")
+    expect(tail.lines[0]).toContain("[redacted]")
+    expect(tail.lines.join("\n")).not.toContain("secret-")
+    expect(tail.dropped).toBe(true)
+    expect(tail.bytes).toBeGreaterThan(0)
+
+    fs.rmSync(diagLogPath(), { force: true })
+    expect(readDiagTail()).toEqual({
+      path: diagLogPath(),
+      lines: [],
+      bytes: 0,
+      dropped: false,
+    })
+  })
+
+  test("buildEgressDebugReport includes sections and redacts secrets in settings and logs", () => {
+    writeDiag("[test] Bearer topsecret")
+    const report = buildEgressDebugReport({
+      app: { version: "1.1.0" },
+      settings: { egress: "warp", token: "set-me-not" },
+      dependencies: [{ id: "usque", ok: true }],
+      snapshot: { mode: "warp", phase: "ready", exitIp: "203.0.113.9" },
+      rotations: [],
+      burned: [],
+      requestLog: [],
+      ipUsage: [],
+    })
+    expect(report).toContain("LarpCode debug report ")
+    expect(report).toContain("## app")
+    expect(report).toContain('"version": "1.1.0"')
+    expect(report).toContain("## dependencies")
+    expect(report).toContain('"exitIp": "203.0.113.9"')
+    expect(report).toContain("## logTail")
+    expect(report).not.toContain("topsecret")
+    expect(report).not.toContain("set-me-not")
   })
 })

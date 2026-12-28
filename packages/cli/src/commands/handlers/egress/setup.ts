@@ -1,6 +1,5 @@
-import { installDependency } from "@opencode/util/larpcode-deps-install"
-import { requiredDependencies } from "@opencode/util/larpcode-dependencies"
-import { resolveAsset, type EgressDependencyID } from "@opencode/util/larpcode-egress-manifest"
+import { ensureDependency, requiredDependencies } from "@opencode/util/larpcode-dependencies"
+import type { EgressDependencyID } from "@opencode/util/larpcode-egress-manifest"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect } from "effect"
 import { EOL } from "node:os"
@@ -23,19 +22,20 @@ const handler = Effect.fn("cli.egress.setup")(function* () {
     write(`${mode === "tor" ? "Installing Tor dependencies" : "Installing WARP dependencies"} for mode ${mode}${protocolLabel}.`)
     const ids: EgressDependencyID[] = requiredDependencies(mode, protocol)
     for (const id of ids) {
-      const asset = resolveAsset(id)
-      if (!asset) {
-        const error = `No ${id} build is available for this platform.`
-        writeDependencyNotice({ mode, protocol, step: "dependency", error })
+      const result = yield* attempt(() =>
+        ensureDependency(id, {
+          onInstalling: (info) => {
+            if (info) write(`Installing ${info.name} ${info.version}…`)
+          },
+        }),
+      )
+      if (!result.ok || !result.path) {
+        const error = result.error ?? `No ${id} build is available for this platform.`
+        const step = result.attemptedUrls?.length ? `install-${id}` : "dependency"
+        writeDependencyNotice({ mode, protocol, step, error })
         return yield* Effect.fail(new Error(error))
       }
-      write(`Installing ${asset.name} ${asset.version}…`)
-      const result = yield* attempt(() => installDependency(id))
-      if (!result.ok) {
-        writeDependencyNotice({ mode, protocol, step: `install-${id}`, error: result.error })
-        return yield* Effect.fail(new Error(result.error))
-      }
-      write(`Installed ${result.asset.name} ${result.asset.version} · ${result.path}`)
+      write(`Ready ${id} · ${result.path}`)
     }
     write(
       [

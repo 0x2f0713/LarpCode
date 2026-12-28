@@ -52,6 +52,7 @@ type AutoJbSnapshot = {
   content?: string
   profile?: string
   presets?: PresetSnapshot[]
+  autoJbFreeModels?: boolean
 }
 type BackupPayload = {
   kind: "larpcode-backup-payload"
@@ -67,12 +68,12 @@ export type BackupSummary = {
   bytes: number
   created: string
   settings: { egress: LarpcodeSettings.Egress; autoRotate: boolean; keys: number }
-  autoJb: { enabled: boolean; custom: boolean; presets: number; localFiles: number }
+  autoJb: { enabled: boolean; custom: boolean; presets: number; localFiles: number; autoJbFreeModels?: boolean }
 }
 
 export type RestoreResult = {
   settings: { keys: number; egress: LarpcodeSettings.Egress }
-  autoJb: { enabled: boolean; presets: number; localFiles: number }
+  autoJb: { enabled: boolean; presets: number; localFiles: number; autoJbFreeModels?: boolean }
   kept: string[]
 }
 
@@ -169,6 +170,7 @@ function pickAutoJb(raw: Record<string, unknown>): AutoJbSnapshot {
   }
   if (typeof raw.profile === "string" && raw.profile.length > 0 && raw.profile.length <= 100) out.profile = raw.profile
   if (raw.presets !== undefined) out.presets = readPresets(raw.presets)
+  if (typeof raw.autoJbFreeModels === "boolean") out.autoJbFreeModels = raw.autoJbFreeModels
   return out
 }
 
@@ -268,6 +270,9 @@ export function createBackup(rawPassphrase: unknown, now = new Date()): BackupSu
       custom: typeof payload.autoJb.content === "string",
       presets: payload.autoJb.presets?.length ?? 0,
       localFiles: Object.keys(payload.autoJbLocal).length,
+      ...(payload.autoJb.autoJbFreeModels !== undefined
+        ? { autoJbFreeModels: payload.autoJb.autoJbFreeModels }
+        : {}),
     },
   }
 }
@@ -486,6 +491,9 @@ export function restoreBackup(raw: unknown, rawPassphrase: unknown, now = Date.n
       enabled: payload.autoJb.enabled === true,
       presets: payload.autoJb.presets?.length ?? 0,
       localFiles: Object.keys(payload.autoJbLocal).length,
+      ...(payload.autoJb.autoJbFreeModels !== undefined
+        ? { autoJbFreeModels: payload.autoJb.autoJbFreeModels }
+        : {}),
     },
     kept,
   }
@@ -505,6 +513,9 @@ export function backupSummary() {
       custom: typeof payload.autoJb.content === "string",
       presets: payload.autoJb.presets?.length ?? 0,
       localFiles: Object.keys(payload.autoJbLocal).length,
+      ...(payload.autoJb.autoJbFreeModels !== undefined
+        ? { autoJbFreeModels: payload.autoJb.autoJbFreeModels }
+        : {}),
     },
     maxBytes: MAX_PAYLOAD_BYTES,
   }
