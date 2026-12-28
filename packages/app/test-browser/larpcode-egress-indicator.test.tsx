@@ -139,6 +139,15 @@ const viewOf = (button: HTMLButtonElement) => ({
   action: button.dataset.action,
 })
 
+function expectedTitle(state: PublicEgressState) {
+  if (state.mode === "direct") return "Network settings"
+  const lines = ["Network settings", `Phase: ${state.phase}`]
+  if (state.step) lines.push(`Step: ${state.step}`)
+  if (state.exitIp) lines.push(`Exit IP: ${state.exitIp}`)
+  if (state.error) lines.push(`Error: ${state.error}`)
+  return lines.join("\n")
+}
+
 describe("titlebar egress indicator", () => {
   test("shows loading until the server answers, then opens Network settings on click", async () => {
     const pending = Promise.withResolvers<Response>()
@@ -230,7 +239,7 @@ describe("titlebar egress indicator", () => {
     },
     {
       name: "WARP starting",
-      state: { mode: "warp", phase: "starting" },
+      state: { mode: "warp", phase: "starting", step: "registering" },
       label: "WARP starting…",
       tone: "warning",
       dataState: "warp-starting",
@@ -309,7 +318,7 @@ describe("titlebar egress indicator", () => {
         tone,
         label,
         text: label,
-        title: "Network settings",
+        title: expectedTitle(state),
         action: "titlebar-network",
       })
     } finally {

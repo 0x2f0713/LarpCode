@@ -639,10 +639,22 @@ larpcode egress bridges add <bridge...>   # add one or more Tor bridge lines
 larpcode egress bridges remove <index|all> # remove a bridge by 1-based index, or all
 larpcode egress bridges import <file>     # replace saved bridges with lines from a file
 larpcode egress bridges test     # validate bridge lines, PT binaries, and the generated torrc
+larpcode egress logs [--tail N] [--json] [--copy]  # persistent network diagnostics log
+larpcode egress report [--out <file>] [--include-bridges] [--copy]  # redacted debug report
 larpcode backup export [file]     # encrypted backup of settings, Auto JB sets, and local drop-ins
 larpcode backup restore <file>    # restore an encrypted backup and re-apply the saved egress mode
-larpcode doctor                   # server, data dir, database, deps, proxy env, PIDs, tunnel, probe
+larpcode doctor [--json] [--report] [--copy]  # server, data dir, database, deps, bridges, endpoints, log, tunnel, probe
 ```
+
+`larpcode doctor --report` prints the doctor checks followed by the same
+redacted debug report as `larpcode egress report`; `--json` returns the checks
+and the report together, and `--copy` copies the report to the clipboard. The
+plain doctor output includes Tor bridge transport readiness, custom WARP
+endpoints or the default Anycast pool count, WARP upstream proxy state, and
+the most recent diagnostics log line with an error. In the TUI, **LarpCode
+settings → Diagnostics** offers **Network log** (scrollable, copy with `c`) and
+**Copy debug report**; the desktop Network page has the same log viewer and
+copy action.
 
 `larpcode egress mode` writes `larpcode-settings.json` when no server is
 running, or posts the change to a running server (which applies it
@@ -754,7 +766,35 @@ routed by LarpCode.
   routed request, installing dependency, and last error. `larpcode egress test`
   re-proves the active tunnel. `larpcode doctor` checks the server, data
   directory, database, dependencies, user proxy environment, saved mode,
-  stale/live tunnel PIDs, live tunnel state, and (when ready) runs a probe.
+  Tor bridge transports and PT binaries, custom WARP endpoints, the WARP
+  upstream proxy, the latest diagnostics log errors, stale/live tunnel PIDs,
+  live tunnel state, and (when ready) runs a probe. Use
+  `larpcode doctor --report [--copy]` or **Settings → Network → Diagnostics**
+  to attach the redacted report to a bug report.
+- **Real-binary smoke** - `LARPCODE_EGRESS_SMOKE=1 bun script/egress-smoke.ts`
+  resolves the helpers for the selected mode, runs each binary once, and prints
+  a JSON summary. Add `LARPCODE_EGRESS_SMOKE_CLI=1` for doctor/status checks,
+  `LARPCODE_EGRESS_SMOKE_LIVE=1` for a tunnel test, and
+  `LARPCODE_EGRESS_SMOKE_ROTATE=1` to rotate (which changes the exit identity).
+  Without `LARPCODE_EGRESS_SMOKE=1` the script skips and exits 0.
+
+### Manual QA matrix
+
+Run this before a release on each platform. Automated coverage exists for the
+unit, CLI subprocess, TUI helper, and titlebar indicator layers; the live
+helper/tunnel rows are manual.
+
+| Target / scenario | Check |
+| --- | --- |
+| Windows x64, Linux x64, macOS arm64 | `doctor --json`, `egress status`, setup + `egress test` in WARP MASQUE, WARP WireGuard, Tor, and Direct |
+| Windows arm64 / Linux arm64 | MASQUE unavailable path suggests WireGuard; WireGuard helpers resolve; Tor/Direct still work |
+| Arch packaged build | bundled/managed helpers resolve without env overrides; PT binaries found beside `tor` |
+| With and without proxy env | WARP sidecars ignore inherited proxy env; `warpUpstreamProxy` applies only to registration helpers; `NO_PROXY` hosts stay direct |
+| Offline / blocked registration | clear dependency/offline error with URL/SHA/path, no infinite retry loop, last-good config preserved |
+| Rate-limited registration | 15-minute backoff reported, last-good config reused, lock prevents concurrent registrations |
+| ISP-block simulation (block CF API / Tor) | custom WARP endpoints and upstream proxy work; Tor bridges validate with `egress bridges test` and bootstrap |
+| Rotate reliability | user-clicked rotate proves a new exit, restores on failure, does not change protocol automatically, respects hourly cap |
+| Diagnostics | `egress logs`, `egress report`, `doctor --report`, TUI **Network log** / **Copy debug report**, and titlebar tooltip show phase/step/exit/error; report redacts tokens, proxy credentials, and bridges by default |
 
 ### Common fixes
 

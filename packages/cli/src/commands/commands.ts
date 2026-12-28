@@ -433,6 +433,14 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
       globalFlags: ServerFlags,
       params: {
         json: Flag.Boolean("json").pipe(Flag.withDescription("Output diagnostics as JSON"), Flag.withDefault(false)),
+        report: Flag.Boolean("report").pipe(
+          Flag.withDescription("Include the redacted debug report for bug reports"),
+          Flag.withDefault(false),
+        ),
+        copy: Flag.Boolean("copy").pipe(
+          Flag.withDescription("Copy the debug report to the clipboard (with --report)"),
+          Flag.withDefault(false),
+        ),
       },
     }),
     Spec.make("egress", {

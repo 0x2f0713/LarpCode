@@ -246,9 +246,11 @@ normal connection. Choose the route in **Settings → Network** or with
   `toolWaitTimeoutMs`, or `LARPCODE_*_TIMEOUT_MS`) and time out to
   `provider.timeout` rather than leaving a session spinning; see
   [docs/network.md](./docs/network.md#warp-upstream-proxy-custom-endpoints-and-wrong-route-detection).
-- **Status:** the titlebar indicator shows the active route and exit IP; click
-  it to open **Settings → Network**. In the TUI, use the network status item or
-  `larpcode egress status` / `larpcode doctor`.
+- **Status:** the titlebar indicator shows the active route and exit IP; hover
+  it for phase, step, exit IP, and any error, or click it to open
+  **Settings → Network**. In the TUI, use the network status item,
+  **LarpCode settings → Diagnostics** for the network log / **Copy debug
+  report**, or `larpcode egress status` / `larpcode doctor [--report]`.
 - **Direct parity:** in Direct mode LarpCode sends the same request shape as
   stock OpenCode to `opencode.ai` - same method, path, body, system messages,
   and semantic headers - with no hidden retries, probes, or extra
@@ -290,7 +292,7 @@ Useful commands:
 | `larpcode usage`    | Limits, reset times, last shared-pool refusal, and local activity graphs                          |
 | `larpcode reset`    | Clear local usage counters (`--deep` also clears sessions)                                        |
 | `larpcode settings` | LarpCode switches, Auto JB, dependencies, and paths                                               |
-| `larpcode doctor`   | Check server, database, egress helpers, proxy env, tunnel state, and curl-impersonate             |
+| `larpcode doctor`   | Check server, database, egress helpers, bridges, endpoints, diagnostics log, tunnel state, and probe (`--report [--copy]` builds a redacted bug report) |
 | `larpcode egress`   | Inspect or control the app-scoped tunnel (`status`, `mode`, `setup`, `test`, `rotate`, `stop`)     |
 | `larpcode backup`   | Export or restore an encrypted backup of settings, Auto JB sets, and local drop-ins (`export`, `restore`) |
 | `larpcode upgrade`  | Update the standalone CLI from the release feed                                                   |

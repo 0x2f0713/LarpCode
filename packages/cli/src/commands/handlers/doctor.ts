@@ -1,8 +1,15 @@
 import { Global } from "@opencode/util/global"
-import { dependencyFailureNotice, inspect } from "@opencode/util/larpcode-dependencies"
-import { isPidAlive, larpcodeDataDir } from "@opencode/util/larpcode-egress-state"
+import { dependencyFailureNotice, inspect, torTransportBinaryStatus } from "@opencode/util/larpcode-dependencies"
+import {
+  diagLogPath,
+  isPidAlive,
+  larpcodeDataDir,
+  readDiagTail,
+  redactDiagnosticText,
+} from "@opencode/util/larpcode-egress-state"
 import { readPidRecord } from "@opencode/util/larpcode-egress-supervisor"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
+import { WARP_ENDPOINTS } from "@opencode/util/larpcode-warp-pool"
 import { OpenCode } from "@opencode/client"
 import { Service } from "@opencode/client/effect/service"
 import { Effect } from "effect"
@@ -16,7 +23,7 @@ import { ServerConnection } from "../../services/server-connection"
 import { errorMessage } from "../../util/error"
 import { OPENCODE_VERSION } from "../../version"
 import { request } from "./stats"
-import { fetchJson, isEgressState, readState } from "./egress/shared"
+import { attempt, collectDebugReport, copyToClipboard, fetchJson, isEgressState, readState } from "./egress/shared"
 
 type Status = "ok" | "warn" | "fail" | "info"
 
@@ -120,6 +127,64 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
     detail: `${settings.egress} (${sources.egress})${
       settings.egress === "warp" ? ` · ${settings.warpProtocol} (${sources.warpProtocol})` : ""
     }${settings.egress === "direct" ? " · normal connection" : ""}`,
+  })
+
+  const bridges = settings.torBridges
+  if (bridges.length === 0) {
+    checks.push({
+      name: "Tor bridges",
+      status: "info",
+      detail: "No bridges configured (direct Tor).",
+    })
+  } else {
+    const transports = [...new Set(bridges.map((line) => line.trim().split(/\s+/)[0] ?? "bridge"))]
+    const binaryStatus = torTransportBinaryStatus()
+    const missing = transports.filter((transport) => binaryStatus[transport]?.found === false)
+    checks.push({
+      name: "Tor bridges",
+      status: missing.length > 0 ? "warn" : "ok",
+      detail: `${bridges.length} bridge${bridges.length === 1 ? "" : "s"} · transports: ${transports.join(", ")}${
+        missing.length > 0 ? ` · missing PT: ${missing.join(", ")}` : " · PT ready"
+      }`,
+      hint:
+        missing.length > 0
+          ? "Set LARPCODE_<TRANSPORT>_BIN or run `larpcode egress setup` in Tor mode to install the missing pluggable transport."
+          : undefined,
+    })
+  }
+
+  checks.push({
+    name: "WARP endpoints",
+    status: "info",
+    detail:
+      settings.warpEndpoints.length > 0
+        ? `${settings.warpEndpoints.length} custom: ${settings.warpEndpoints.join(", ")}`
+        : `Default Anycast pool (${WARP_ENDPOINTS.length} endpoints)`,
+    hint:
+      settings.warpEndpoints.length > 0
+        ? undefined
+        : "Set custom endpoints in Settings · Network (WARP) or LARPCODE_WARP_ENDPOINTS for blocked networks.",
+  })
+
+  checks.push({
+    name: "WARP upstream proxy",
+    status: settings.warpUpstreamProxy ? "ok" : "info",
+    detail: settings.warpUpstreamProxy
+      ? redactDiagnosticText(settings.warpUpstreamProxy)
+      : "Not configured (registration helpers connect directly).",
+  })
+
+  const logTail = readDiagTail(200)
+  const errorLine = [...logTail.lines]
+    .reverse()
+    .find((line) => /\berror\b|failed|wrong-exit|timed out|refused|unreachable/i.test(line))
+  checks.push({
+    name: "Diagnostics log",
+    status: errorLine ? "warn" : "info",
+    detail: `${diagLogPath()} · ${logTail.lines.length} recent line${
+      logTail.lines.length === 1 ? "" : "s"
+    }${errorLine ? " · recent error" : " · no recent errors"}`,
+    hint: errorLine ? redactDiagnosticText(errorLine).slice(0, 300) : undefined,
   })
 
   const pidFiles = egressPidFiles()
@@ -253,19 +318,40 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
     detail: `${process.execPath} · v${OPENCODE_VERSION}`,
   })
 
-  const output = input.json
-    ? JSON.stringify(
-        {
-          ok: !checks.some((check) => check.status === "fail" && check.critical),
-          checks,
-          warnings: checks.filter((check) => check.status === "warn" || check.status === "fail"),
-        },
-        null,
-        2,
-      )
-    : render(checks)
-  process.stdout.write(output + EOL)
-  if (checks.some((check) => check.status === "fail" && check.critical)) process.exitCode = 1
+  const ok = !checks.some((check) => check.status === "fail" && check.critical)
+  const warnings = checks.filter((check) => check.status === "warn" || check.status === "fail")
+  const target = server._tag === "Success" ? { endpoint: server.success.endpoint, url: server.success.url } : undefined
+  if (input.report) {
+    const bundle = yield* attempt(() => collectDebugReport(false, target))
+    const report = redactDiagnosticText(bundle.report)
+    const output = input.json
+      ? JSON.stringify(
+          {
+            ok,
+            checks,
+            warnings,
+            report,
+            logPath: bundle.logPath,
+            settingsPath: bundle.settingsPath,
+          },
+          null,
+          2,
+        )
+      : `${render(checks)}${EOL}${EOL}${report}`
+    process.stdout.write(output + EOL)
+    if (input.copy) {
+      if (copyToClipboard(report + EOL)) {
+        process.stderr.write("Copied debug report to the clipboard." + EOL)
+      } else {
+        process.stderr.write("Could not copy the report to the clipboard on this system." + EOL)
+        process.exitCode = 1
+      }
+    }
+  } else {
+    const output = input.json ? JSON.stringify({ ok, checks, warnings }, null, 2) : render(checks)
+    process.stdout.write(output + EOL)
+  }
+  if (!ok) process.exitCode = 1
 })
 
 export default Runtime.handler(Commands.commands.doctor, (input) =>

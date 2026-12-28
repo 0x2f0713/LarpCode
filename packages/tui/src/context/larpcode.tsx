@@ -249,6 +249,14 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
         }
       })
 
+    const networkLog = (tail = 200) =>
+      call<{ path: string; lines: string[]; bytes: number; dropped: number }>(`/_larpcode/egress/logs?tail=${tail}`)
+
+    const debugReport = (includeBridges = false) =>
+      call<{ report: string; logPath?: string; settingsPath?: string }>(
+        `/_larpcode/egress/diagnostics${includeBridges ? "?includeBridges=1" : ""}`,
+      )
+
     // A managed service reconnect can replace the port and password, so refresh
     // against the endpoint that is current now instead of the one first seen.
     createEffect(
@@ -287,6 +295,8 @@ export const { use: useLarpcode, provider: LarpcodeProvider } = createSimpleCont
       refreshCatalog,
       resetLimits,
       egressAction,
+      networkLog,
+      debugReport,
     }
   },
 })

@@ -9,6 +9,7 @@ import {
   type LarpcodeSettingSource,
   type LarpcodeWarpProtocol,
 } from "../context/larpcode"
+import { useClipboard } from "../context/clipboard"
 import { useLocal } from "../context/local"
 import { useTheme } from "../context/theme"
 import { DialogHeader, DialogLayout, useDialog } from "../ui/dialog"
@@ -16,6 +17,7 @@ import { DialogConfirm } from "../ui/dialog-confirm"
 import { DialogSelect, DialogSelectChoice } from "../ui/dialog-select"
 import { useToast } from "../ui/toast"
 import { DialogConfig } from "./dialog-config"
+import { DialogLarpcodeLog } from "./dialog-larpcode-log"
 import { clearUsageAlertState, useUsageLimits } from "./usage"
 import { compactEgressLabel, describeEgressState } from "../util/egress-label"
 
@@ -75,6 +77,7 @@ export function DialogLarpcodeSettings() {
   const larpcode = useLarpcode()
   const dialog = useDialog()
   const toast = useToast()
+  const clipboard = useClipboard()
   const theme = useTheme().surface("dialog")
   const newDesigns = useNewDesigns()
   const limits = useUsageLimits()
@@ -308,6 +311,29 @@ export function DialogLarpcodeSettings() {
         },
       )
     }
+
+    result.push(
+      {
+        title: "Network log",
+        category: "Diagnostics",
+        value: "networkLog",
+        description:
+          "Show the persistent LarpCode network diagnostics log (tunnel setup, route decisions, rotations, errors).",
+        keywords: "network log diagnostics egress debug report tunnel route errors",
+        footer: "show",
+        open: true,
+      },
+      {
+        title: "Copy debug report",
+        category: "Diagnostics",
+        value: "copyReport",
+        description:
+          "Build a redacted debug report (versions, dependencies, tunnel state, rotation history, log tail) and copy it to the clipboard.",
+        keywords: "debug report copy diagnostics bug report support clipboard",
+        footer: "copy",
+        open: true,
+      },
+    )
 
     result.push(
       {
@@ -564,6 +590,17 @@ export function DialogLarpcodeSettings() {
     }
   }
 
+  async function copyDebugReport() {
+    if (larpcode.saving()) return
+    try {
+      const body = await larpcode.debugReport()
+      await clipboard.write(body.report)
+      toast.show({ message: "Debug report copied to the clipboard", variant: "success" })
+    } catch (error) {
+      toast.error(error)
+    }
+  }
+
   function describe(dependency: LarpcodeDependency) {
     toast.show({
       title: dependency.name,
@@ -763,6 +800,11 @@ export function DialogLarpcodeSettings() {
     if (value === "egressTest") return void runEgressAction("test")
     if (value === "egressRotate") return void runEgressAction("rotate")
     if (value === "egressStop") return void runEgressAction("stop")
+    if (value === "networkLog")
+      return void dialog.replace(() => (
+        <DialogLarpcodeLog onBack={() => dialog.replace(() => <DialogLarpcodeSettings />)} />
+      ))
+    if (value === "copyReport") return void copyDebugReport()
     if (value === "recheck") {
       await larpcode.refresh()
       if (larpcode.error()) return toast.error(larpcode.error())

@@ -100,6 +100,17 @@ export function LarpcodeEgressIndicator() {
   })
 
   const view = createMemo(() => indicatorView(feed.state))
+  const tooltip = createMemo(() => {
+    const base = t("shell.network.open")
+    const current = feed.state
+    if (current.status !== "ready" || current.snapshot.mode === "direct") return base
+    const snapshot = current.snapshot
+    const lines = [base, t("shell.network.tooltip.phase", { phase: snapshot.phase })]
+    if (snapshot.step) lines.push(t("shell.network.tooltip.step", { step: snapshot.step }))
+    if (snapshot.exitIp) lines.push(t("shell.network.tooltip.exitIp", { ip: snapshot.exitIp }))
+    if (snapshot.error) lines.push(t("shell.network.tooltip.error", { error: snapshot.error }))
+    return lines.join("\n")
+  })
 
   return (
     <button
@@ -109,7 +120,7 @@ export function LarpcodeEgressIndicator() {
       data-state={view().state}
       data-action="titlebar-network"
       aria-label={t(view().key, view().params)}
-      title={t("shell.network.open")}
+      title={tooltip()}
       onClick={() => showNetwork()}
     >
       <span class="larpcode-egress-indicator-dot" aria-hidden="true" />
