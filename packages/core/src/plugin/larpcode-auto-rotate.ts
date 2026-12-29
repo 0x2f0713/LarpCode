@@ -356,6 +356,25 @@ const autoState = {
   waveWindow: [] as number[],
 }
 
+type SharedAutoResumeState = {
+  readonly inFlight: Set<string>
+}
+
+const SHARED_AUTO_RESUME_KEY = Symbol.for("larpcode.autoRotate.resumeState")
+
+function sharedAutoResumeState(): SharedAutoResumeState {
+  const global = globalThis as Record<symbol, SharedAutoResumeState | undefined>
+  if (!global[SHARED_AUTO_RESUME_KEY]) {
+    global[SHARED_AUTO_RESUME_KEY] = { inFlight: new Set<string>() }
+  }
+  return global[SHARED_AUTO_RESUME_KEY]!
+}
+
+function isStaleAutoResetTrigger(trigger: AutoResetTrigger): boolean {
+  const lastPromptAt = autoState.lastPromptAt.get(trigger.sessionID) ?? 0
+  return trigger.at <= lastPromptAt
+}
+
 function clearAutoResetState(): void {
   autoState.generation += 1
   autoState.running = false
@@ -1918,7 +1937,16 @@ async function runAutoResetLoop(ctx: ProbeContext, services: AutoResetServices, 
         autoState.queue.length = 0
         return
       }
-      const batch = autoState.queue.splice(0, autoState.queue.length)
+      const queued = autoState.queue.splice(0, autoState.queue.length)
+      if (queued.length === 0) continue
+      const batch: AutoResetTrigger[] = []
+      for (const trigger of queued) {
+        if (isStaleAutoResetTrigger(trigger)) {
+          writeDiag(`[auto-reset] stale trigger skipped id=${trigger.id} session=${trigger.sessionID}`)
+          continue
+        }
+        batch.push(trigger)
+      }
       if (batch.length === 0) continue
       autoState.waveWindow.push(at)
       let retryAfterMs = 0
@@ -2183,8 +2211,14 @@ async function runAutoResetPass(
   )
   if (!autoContinue) return {}
 
+  const resumeState = sharedAutoResumeState()
   for (const sessionID of participants) {
     if (gen !== autoState.generation) return {}
+    if (resumeState.inFlight.has(sessionID)) {
+      writeDiag(`[auto-reset] prompt skipped in-flight session=${sessionID}`)
+      continue
+    }
+    resumeState.inFlight.add(sessionID)
     try {
       await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
       // Record only after the prompt was accepted; a refused prompt is not a
@@ -2193,6 +2227,8 @@ async function runAutoResetPass(
     } catch (caught) {
       // One chat refusing the prompt must not stop the rest of the wave.
       console.warn(`[larpcode-auto-rotate] auto reset prompt failed for ${sessionID}: ${String(caught)}`)
+    } finally {
+      resumeState.inFlight.delete(sessionID)
     }
   }
   return {}
@@ -2347,6 +2383,7 @@ export function resetAutoRotateState(): void {
 export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}): void {
   clearAutoRotateState()
   clearAutoResetState()
+  sharedAutoResumeState().inFlight.clear()
   timing = { ...DEFAULT_TIMING, probeMode: defaultProbeMode(), ...overrides.timing }
   rotateOverride = overrides.rotate
   traceOverride = overrides.traceOverride

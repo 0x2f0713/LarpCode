@@ -728,11 +728,11 @@ export async function waitEgressReady(timeoutMs = 35_000, rotationTimeoutMs = 40
   throw new EgressNotReadyError(snapshot, snapshot.phase === "starting" ? "timed out waiting for readiness" : undefined)
 }
 
-async function stopActive(): Promise<void> {
+async function stopActive(options: { keepTor?: boolean } = {}): Promise<void> {
   const owner = egressOwner()
   activeWarp = undefined
   activeWarpProtocol = undefined
-  activeTor = undefined
+  if (!options.keepTor) activeTor = undefined
   const errors: string[] = []
   try {
     await operations.stopWarp(owner)
@@ -744,10 +744,12 @@ async function stopActive(): Promise<void> {
   } catch (error) {
     errors.push(`WARP MASQUE stop failed: ${errorMessage(error)}`)
   }
-  try {
-    await operations.stopTor(owner)
-  } catch (error) {
-    errors.push(`Tor stop failed: ${errorMessage(error)}`)
+  if (!options.keepTor) {
+    try {
+      await operations.stopTor(owner)
+    } catch (error) {
+      errors.push(`Tor stop failed: ${errorMessage(error)}`)
+    }
   }
   if (errors.length > 0) throw new Error(errors.join("; "))
 }
@@ -781,8 +783,12 @@ async function applyModeLocked(
   const carried = historyFields(previous)
   clearWarpRecovery(true)
   if (isCancelled(token)) return cancelledOperation(mode)
+  // Keep the supervised Tor daemon (and its HTTP bridge) warm across Tor and
+  // WARP switches so switching back does not pay bootstrap again. Direct,
+  // explicit stop, and shutdown still tear it down.
+  const keepTor = mode !== "direct" && (previous.mode === "tor" || activeTor !== undefined)
   try {
-    await stopActive()
+    await stopActive({ keepTor })
   } catch (error) {
     if (isCancelled(token)) return cancelledOperation(mode)
     return failedOperation(mode, "stop", errorMessage(error), carried)

@@ -351,15 +351,22 @@ LarpCode's chosen exit, not merely after a process starts.
      step `"config"` carries Tor's output in `logTail`.
   2. An ephemeral `SocksPort 127.0.0.1:<random>` and `ControlPort
      127.0.0.1:<random>` are written to `torrc` with `CookieAuthentication 1`,
+     an explicit `CookieAuthFile <dir>/tordata/control_auth_cookie`,
      `DataDirectory <dir>/tordata`, `ClientOnly 1`, `AvoidDiskWrites 1`, and
-     GeoIP paths when found. When `torBridges` are saved it also writes
-     `UseBridges 1`, `ClientTransportPlugin` lines for the resolved PT binaries,
-     and one `Bridge` line per entry.
+     GeoIP paths when found. All torrc paths use forward slashes. When
+     `torBridges` are saved it also writes `UseBridges 1`,
+     `ClientTransportPlugin` lines for the resolved PT binaries, and one
+     `Bridge` line per entry.
   3. The supervised Tor process must log `Bootstrapped 100%` (up to 180 seconds
      with bridges).
   4. A TLS request through the SOCKS listener to
-     `https://check.torproject.org/api/ip` must return `IsTor: true` and an
-     `IP`. Failure stops Tor and moves the state to `failed`.
+     `https://www.cloudflare.com/cdn-cgi/trace` must report an `ip=` exit
+     address, falling back to `https://api.ipify.org` (bare IP only). Failure
+     stops Tor and moves the state to `failed`.
+  5. A live supervised Tor daemon whose torrc matches the current config,
+     control cookie, ports, and exit proof is reused warm instead of restarted.
+     Switching between Tor and WARP keeps it warm; Direct, explicit stop, and
+     LarpCode shutdown still stop it.
 - The phase becomes `ready` after proof and `active` only once a real model
   request receives response headers through the verified tunnel.
 
@@ -444,11 +451,12 @@ profile is restored/kept rather than claiming rotation.
 - `tordata/` — Tor data directory, including `control_auth_cookie`.
 - `tor.pid`, `tor.log` — PID record and capped log.
 
-Rotation authenticates to the control port with the cookie, sends
-`SIGNAL NEWNYM`, waits, and proves the new exit through
-`check.torproject.org` (`IsTor: true`), retrying up to twice if the exit IP is
-unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
-`failed` vocabulary.
+Rotation authenticates to the control port with the cookie, excludes burned
+exit IPs with `SETCONF ExcludeExitNodes`, switches to a fresh isolated SOCKS
+circuit username, drops live bridge tunnels, and proves the new exit IP through
+Cloudflare's trace with the ipify fallback (retrying up to 40 probes if the exit
+IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
+`unverified` / `failed` vocabulary.
 
 ### Rotation cap and auto-rotate
 

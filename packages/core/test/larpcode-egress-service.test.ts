@@ -244,6 +244,66 @@ describe("egress service ownership and modes", () => {
     expect(await service.waitEgressReady(10, 10)).toMatchObject({ mode: "direct", phase: "failed" })
   })
 
+  test("keeps Tor warm across Tor and WARP switches, but Direct still stops it", async () => {
+    process.env.LARPCODE_EGRESS = "tor"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    const torTunnel = {
+      dir: root,
+      torrcPath: path.join(root, "torrc"),
+      pidFile: path.join(root, "tor.pid"),
+      logPath: path.join(root, "tor.log"),
+      cookiePath: path.join(root, "control_auth_cookie"),
+      socksPort: 42001,
+      controlPort: 42002,
+      httpPort: 42003,
+      socksUrl: "socks5://127.0.0.1:42001",
+      httpUrl: "http://127.0.0.1:42003",
+      exitIp: "198.51.100.8",
+    }
+    const warpTunnel = {
+      dir: root,
+      configPath: path.join(root, "wireproxy.conf"),
+      pidFile: path.join(root, "wireproxy.pid"),
+      logPath: path.join(root, "wireproxy.log"),
+      httpPort: 41001,
+      socksPort: 41002,
+      healthPort: 41003,
+      username: "u:p",
+      password: "p",
+      httpUrl: "http://u:p@127.0.0.1:41001",
+      socksUrl: "socks5://u:p@127.0.0.1:41002",
+      exitIp: "203.0.113.5",
+    }
+    let torStops = 0
+    let torSetups = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {
+        torStops += 1
+      },
+      setupTor: async () => {
+        torSetups += 1
+        return { ok: true as const, tunnel: torTunnel }
+      },
+      setupWarp: async () => ({ ok: true as const, tunnel: warpTunnel }),
+    })
+
+    expect(await service.applyEgressMode("tor")).toMatchObject({ ok: true, state: { mode: "tor", phase: "ready" } })
+    expect(torStops).toBe(1)
+    expect(torSetups).toBe(1)
+
+    expect(await service.applyEgressMode("warp")).toMatchObject({ ok: true, state: { mode: "warp", phase: "ready" } })
+    expect(torStops).toBe(1)
+
+    expect(await service.applyEgressMode("tor")).toMatchObject({ ok: true, state: { mode: "tor", phase: "ready" } })
+    expect(torStops).toBe(1)
+    expect(torSetups).toBe(2)
+
+    expect(await service.applyEgressMode("direct")).toMatchObject({ ok: true, state: { mode: "direct", phase: "off" } })
+    expect(torStops).toBe(2)
+  })
+
   test("WARP startup throw fails closed instead of leaving starting or falling back to Tor", async () => {
     process.env.LARPCODE_EGRESS = "warp"
     process.env.LARPCODE_WARP_PROTOCOL = "wireguard"

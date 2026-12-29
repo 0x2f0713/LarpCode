@@ -909,6 +909,80 @@ describe("autoReset loop guards", () => {
     expect(dbRuns).toHaveLength(4)
   })
 
+  test("a queued trigger at or before the session's last continue prompt is skipped", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    promptHook = (sessionID) => (sessionID === "ses_chat" ? gate : undefined)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    // A distinct response from the same failed turn arrives before the
+    // continue prompt is accepted; it must not trigger a second wave/prompt.
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await sleep(20)
+    release()
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("stale queued triggers are filtered without dropping a newer session from the same batch", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_a", {})
+    sessions.set("ses_b", {})
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    promptHook = (sessionID) => (sessionID === "ses_a" ? gate : undefined)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
+    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_b")
+    await sleep(20)
+    release()
+    await waitFor(() => promptCalls.length >= 2, "fresh session prompt")
+    await sleep(40)
+
+    expect(promptCalls).toEqual([
+      { sessionID: "ses_a", text: "continue" },
+      { sessionID: "ses_b", text: "continue" },
+    ])
+    expect(dbRuns).toHaveLength(4)
+  })
+
+  test("skips a continue that is already in flight in another plugin instance", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const key = Symbol.for("larpcode.autoRotate.resumeState")
+    const host = globalThis as Record<symbol, { inFlight: Set<string> } | undefined>
+    const previous = host[key]
+    host[key] = { inFlight: new Set(["ses_chat"]) }
+    try {
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await sleep(60)
+      expect(promptCalls).toHaveLength(0)
+      expect(dbRuns).toHaveLength(2)
+
+      host[key]!.inFlight.delete("ses_chat")
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await waitFor(() => promptCalls.length === 1, "prompt after in-flight guard cleared")
+      expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    } finally {
+      if (previous === undefined) delete host[key]
+      else host[key] = previous
+    }
+  })
+
   test("a trigger during an in-flight wave is drained by one follow-up pass after the wave cooldown", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })

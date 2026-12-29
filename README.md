@@ -198,8 +198,11 @@ normal connection. Choose the route in **Settings → Network** or with
   instead of silently falling back to your normal connection. The tunnel stops
   when LarpCode closes.
 - **Tor** runs an app-owned Tor process with random loopback ports and cookie
-  authentication, and proves readiness with `IsTor: true`. Only `opencode.ai`
-  requests use it, and it stops when LarpCode closes. If your network blocks
+  authentication, and proves readiness with the exit IP from Cloudflare's trace
+  (`https://www.cloudflare.com/cdn-cgi/trace`, falling back to `api.ipify.org`).
+  The warm Tor daemon is reused across Tor/WARP switches and stops on Direct,
+  explicit stop, or when LarpCode closes. Only `opencode.ai`
+  requests use it. If your network blocks
   Tor, add bridge lines (obfs4, snowflake, meek_lite, webtunnel, or conjure) in
   **Settings > Network > Tor** or with
   `larpcode egress bridges add|import <line|file>`; LarpCode resolves the
