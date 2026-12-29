@@ -10,7 +10,7 @@
 
 import { createServer } from "node:net"
 import { generateKeyPairSync, randomBytes } from "node:crypto"
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { ensureDependencies, findWgcf, findWireproxy } from "./larpcode-dependencies.js"
 import { withUpstreamProxyEnv } from "./larpcode-egress-env.js"
@@ -30,6 +30,7 @@ import {
   spawnSupervisor,
   stopSupervisedPid,
   tailLogLines,
+  writePidRecord,
   type SupervisorSpec,
 } from "./larpcode-egress-supervisor.js"
 import { WGCF_VERSION, WIREPROXY_VERSION, missingAssetMessage, resolveAsset } from "./larpcode-egress-manifest.js"
@@ -41,11 +42,11 @@ import {
   classifyRegistrationFailure,
   clearRegistrationBackoff,
   noteRegistrationBackoff,
+  registrationBackoffDuration,
   registrationBackoffRemaining,
   tuneWarpProfile,
   validWarpEndpoint,
   warpEndpointPool,
-  REGISTRATION_BACKOFF_MS,
 } from "./larpcode-warp-pool.js"
 
 export type WarpInstalling = { id: string; name: string; version: string }
@@ -413,6 +414,23 @@ type ProfileCandidate = {
   readonly accountPath?: string
 }
 
+type ProfileEndpointPaths = {
+  readonly configPath: string
+  readonly profilePath: string
+  readonly pidFile: string
+  readonly logPath: string
+  readonly cleanupPidFiles?: ReadonlyArray<string>
+  /** Publish profile/cache immediately; rotation candidates are promoted only on adoption. */
+  readonly promoteOnSuccess: boolean
+}
+
+type ProfileEndpointSuccess = {
+  readonly ok: true
+  readonly tunnel: WarpTunnel
+  readonly tunedProfile: string
+  readonly accountPath?: string
+}
+
 type TunnelDeps = { readonly wireproxy: string; readonly wgcf: string }
 
 type FreshIdentity = {
@@ -426,6 +444,54 @@ function tempIdentityPaths(dir: string, tag: string): { accountPath: string; pro
   return {
     accountPath: join(dir, `wgcf-account.${tag}.toml`),
     profilePath: join(dir, `wgcf-profile.${tag}.conf`),
+  }
+}
+
+const ROTATION_CANDIDATE_TAGS = ["fresh", "backup", "rotated"] as const
+
+type RotationCandidatePaths = {
+  readonly configPath: string
+  readonly profilePath: string
+  readonly pidFile: string
+  readonly logPath: string
+}
+
+function rotationCandidatePaths(dir: string, tag: string): RotationCandidatePaths {
+  return {
+    configPath: join(dir, `wireproxy.rotate.${tag}.conf`),
+    profilePath: join(dir, `wgcf-profile.rotate.${tag}.conf`),
+    pidFile: join(dir, `wireproxy.rotate.${tag}.pid`),
+    logPath: join(dir, `wireproxy.rotate.${tag}.log`),
+  }
+}
+
+/**
+ * Remove rotation candidates left by a crash or an earlier attempt. A fixed
+ * pid record may point at a candidate config after adoption; keep that pair
+ * while the adopted child is still alive so restart never deletes its files.
+ */
+async function cleanupStaleRotationCandidates(dir: string): Promise<void> {
+  const fixed = readPidRecord(join(dir, PID_FILE))
+  const fixedAlive = fixed !== undefined && fixed.childPid > 0 && isAlive(fixed.childPid)
+  for (const tag of ROTATION_CANDIDATE_TAGS) {
+    const paths = rotationCandidatePaths(dir, tag)
+    const record = readPidRecord(paths.pidFile)
+    const adopted =
+      fixedAlive &&
+      fixed !== undefined &&
+      record !== undefined &&
+      fixed.childPid === record.childPid &&
+      fixed.supervisorPid === record.supervisorPid
+    if (!adopted) {
+      await stopSupervisedPid(paths.pidFile)
+      removePidFile(paths.pidFile)
+    }
+    if (fixedAlive && fixed?.configPath === paths.configPath) continue
+    if (!adopted) {
+      rmSync(paths.configPath, { force: true })
+      rmSync(paths.profilePath, { force: true })
+      rmSync(paths.logPath, { force: true })
+    }
   }
 }
 
@@ -753,12 +819,13 @@ async function registerFreshIdentity(
       cleanupTempIdentity(dir, tag)
       const detail = clean(registered.stderr || registered.stdout || registered.error || "register failed")
       const kind = classifyRegistrationFailure(detail)
-      if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, REGISTRATION_BACKOFF_MS, detail.slice(0, 200))
+      const duration = registrationBackoffDuration(detail)
+      if (kind === "rate-limit") noteRegistrationBackoff(dir, undefined, duration, detail.slice(0, 200))
       log(`[warp] register failed kind=${kind} code=${registered.code} ${detail.slice(0, 300)}`)
       return {
         ok: false,
         step: "register",
-        ...(kind === "rate-limit" ? { retryAfterMs: REGISTRATION_BACKOFF_MS } : {}),
+        ...(kind === "rate-limit" ? { retryAfterMs: duration } : {}),
         error: wgcfRegisterFailureMessage(registered.code, detail),
       }
     }
@@ -892,12 +959,14 @@ async function tryProfileEndpoints(
   limit: number,
   log: (line: string) => void,
   reject?: (ip: string) => WarpIdentityRejection | undefined,
-): Promise<{ ok: true; tunnel: WarpTunnel } | Failure> {
+  paths?: ProfileEndpointPaths,
+): Promise<ProfileEndpointSuccess | Failure> {
   const { wireproxy } = deps
-  const pidFile = join(dir, PID_FILE)
-  const logPath = join(dir, LOG_FILE)
-  const configPath = join(dir, CONFIG_FILE)
-  const attemptProfilePath = join(dir, ACTIVE_PROFILE_FILE)
+  const pidFile = paths?.pidFile ?? join(dir, PID_FILE)
+  const logPath = paths?.logPath ?? join(dir, LOG_FILE)
+  const configPath = paths?.configPath ?? join(dir, CONFIG_FILE)
+  const attemptProfilePath = paths?.profilePath ?? join(dir, ACTIVE_PROFILE_FILE)
+  const promoteOnSuccess = paths?.promoteOnSuccess ?? true
   const endpoints = candidates.slice(0, attemptLimit(options, limit))
   const fetchImpl = options.probeFetch ?? rawFetch()
   const overallTimeoutMs = Math.max(250, options.readyTimeoutMs ?? TUNNEL_DEADLINE_MS)
@@ -962,6 +1031,9 @@ async function tryProfileEndpoints(
         parentPid: process.pid,
         pidFile,
         logPath,
+        ...(paths?.cleanupPidFiles && paths.cleanupPidFiles.length > 0
+          ? { cleanupPidFiles: paths.cleanupPidFiles }
+          : {}),
       }
 
       let handshakeStarted = 0
@@ -1111,10 +1183,12 @@ async function tryProfileEndpoints(
         continue
       }
 
-      promoteProfile(dir, tunedProfile, profile.accountPath)
+      if (promoteOnSuccess) promoteProfile(dir, tunedProfile, profile.accountPath)
       log(`[warp] ready ip=${trace.ip} endpoint=${endpoint}`)
       return {
         ok: true,
+        tunedProfile,
+        ...(profile.accountPath ? { accountPath: profile.accountPath } : {}),
         tunnel: {
           dir,
           configPath,
@@ -1150,6 +1224,7 @@ export async function setupWarp(options: WarpSetupOptions = {}): Promise<WarpSet
   cleanupStalePid(pidFile, dir)
   await stopSupervisedPid(pidFile)
   removePidFile(pidFile)
+  await cleanupStaleRotationCandidates(dir)
 
   const deps = await resolveDeps(options)
   if (!deps.ok) return deps
@@ -1295,6 +1370,7 @@ export async function stopWarp(owner = "default"): Promise<void> {
   const pidFile = join(dir, PID_FILE)
   await stopSupervisedPid(pidFile)
   removePidFile(pidFile)
+  await cleanupStaleRotationCandidates(dir)
   writeDiag(`[warp] stopped owner=${owner}`)
 }
 
@@ -1407,10 +1483,12 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     log(`[warp] ${line}`)
   }
   const dir = warpStateDir(options.owner)
+  mkdirSync(dir, { recursive: true })
   const pidFile = join(dir, PID_FILE)
   const profilePath = join(dir, PROFILE_FILE)
   const accountPath = join(dir, ACCOUNT_FILE)
   const cachedProfilePath = join(dir, CACHED_PROFILE_FILE)
+  await cleanupStaleRotationCandidates(dir)
   const hadLiveTunnel = (() => {
     const record = readPidRecord(pidFile)
     return record !== undefined && record.childPid > 0 && isAlive(record.childPid)
@@ -1499,11 +1577,136 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   let identityFailure: Failure | undefined
   let retryAfterMs: number | undefined
   const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
-  let stoppedCurrent = false
   let rekeyed = false
   let lastRotated: ProfileCandidate | undefined
+  let stoppedCurrent = false
   const rotatePaths = tempIdentityPaths(dir, "rotate")
-  const keptPrevious = () => hadLiveTunnel && !stoppedCurrent
+  const oldAlive = (): boolean => {
+    const record = readPidRecord(pidFile)
+    return record !== undefined && record.childPid > 0 && isAlive(record.childPid)
+  }
+  const keptPrevious = () => hadLiveTunnel && oldAlive()
+  const cleanupCandidate = async (tag: string): Promise<void> => {
+    const paths = rotationCandidatePaths(dir, tag)
+    await stopSupervisedPid(paths.pidFile)
+    removePidFile(paths.pidFile)
+    rmSync(paths.configPath, { force: true })
+    rmSync(paths.profilePath, { force: true })
+    rmSync(paths.logPath, { force: true })
+  }
+  const runCandidate = async (
+    tag: string,
+    profile: ProfileCandidate,
+  ): Promise<ProfileEndpointSuccess | Failure> => {
+    const paths = rotationCandidatePaths(dir, tag)
+    try {
+      rmSync(paths.configPath, { force: true })
+      rmSync(paths.profilePath, { force: true })
+      rmSync(paths.logPath, { force: true })
+      rmSync(paths.pidFile, { force: true })
+    } catch {
+      /* best effort before a fresh attempt */
+    }
+    const result = await tryProfileEndpoints(
+      deps,
+      options,
+      dir,
+      rotationCandidates,
+      profile,
+      ROTATION_ENDPOINT_ATTEMPTS,
+      log,
+      rejectIdentity,
+      {
+        configPath: paths.configPath,
+        profilePath: paths.profilePath,
+        pidFile: paths.pidFile,
+        logPath: paths.logPath,
+        cleanupPidFiles: [pidFile],
+        promoteOnSuccess: false,
+      },
+    )
+    if (!result.ok) {
+      await cleanupCandidate(tag)
+      return result
+    }
+    const record = readPidRecord(paths.pidFile)
+    if (!record || record.childPid <= 0 || !isAlive(record.childPid)) {
+      await cleanupCandidate(tag)
+      return {
+        ok: false,
+        step: "start",
+        error: `WARP ${tag} candidate verified but its pid record is missing or stale`,
+        retryable: true,
+      }
+    }
+    return result
+  }
+  const adoptCandidate = async (tag: string, result: ProfileEndpointSuccess): Promise<WarpRotationOutcome> => {
+    const paths = rotationCandidatePaths(dir, tag)
+    if (options.cancelled?.()) {
+      await cleanupCandidate(tag)
+      return cancelledOutcome(true)
+    }
+    // The candidate is verified on its own loopback ports and files. Only now
+    // stop the previous tunnel and publish the winner to the fixed paths.
+    step("stop current tunnel")
+    await stopSupervisedPid(pidFile)
+    removePidFile(pidFile)
+    stoppedCurrent = true
+    const activeProfilePath = join(dir, ACTIVE_PROFILE_FILE)
+    try {
+      writeFileSync(activeProfilePath, result.tunedProfile, { encoding: "utf8", mode: 0o600 })
+      const candidateConfig = readFileSync(paths.configPath, "utf8")
+      const fixedConfig = candidateConfig.replace(/^WGConfig = .*$/m, `WGConfig = ${activeProfilePath}`)
+      writeFileSync(join(dir, CONFIG_FILE), fixedConfig, { encoding: "utf8", mode: 0o600 })
+      promoteProfile(dir, result.tunedProfile, result.accountPath)
+    } catch (error) {
+      // The candidate is still serving; failing to rewrite the fixed config
+      // must not pretend the old tunnel is still the active one.
+      step(`promote config error=${error instanceof Error ? error.message : String(error)}`)
+      await cleanupCandidate(tag)
+      return {
+        status: "failed",
+        step: "promote",
+        error: `Could not publish the verified WARP profile: ${error instanceof Error ? error.message : String(error)}`,
+        ip_before: ipBefore,
+        steps,
+      }
+    }
+    try {
+      if (existsSync(paths.pidFile)) {
+        rmSync(pidFile, { force: true })
+        renameSync(paths.pidFile, pidFile)
+      }
+    } catch (error) {
+      const record = readPidRecord(paths.pidFile)
+      if (record) {
+        try {
+          writePidRecord(pidFile, record)
+          rmSync(paths.pidFile, { force: true })
+        } catch {
+          /* keep the candidate pid path so the supervisor can still stop it */
+        }
+      }
+      step(`candidate pid swap error=${error instanceof Error ? error.message : String(error)}`)
+    }
+    return rotationResult(
+      ipBefore,
+      { ...result.tunnel, configPath: join(dir, CONFIG_FILE), pidFile },
+      steps,
+    )
+  }
+  const handleFailure = async (tag: string, result: Failure): Promise<WarpRotationOutcome | undefined> => {
+    if (result.step === "cancelled" || options.cancelled?.()) {
+      await cleanupCandidate(tag)
+      return cancelledOutcome(true)
+    }
+    firstFailure ??= result
+    if (isIdentityFailure(result)) identityFailure ??= result
+    if (result.retryAfterMs !== undefined) retryAfterMs ??= result.retryAfterMs
+    step(`${tag} profile failed step=${result.step} error=${result.error}`)
+    return undefined
+  }
 
   try {
     // First try Cloudflare's own in-place key rotation: like `warp-cli tunnel
@@ -1576,28 +1779,10 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
           label: "rotated-key",
           accountPath: rotatePaths.accountPath,
         }
-        if (!stoppedCurrent) {
-          step("stop current tunnel")
-          await stopSupervisedPid(pidFile)
-          removePidFile(pidFile)
-          stoppedCurrent = true
-        }
-        if (options.cancelled?.()) return cancelledOutcome()
-        const rotatedResult = await tryProfileEndpoints(
-          deps,
-          options,
-          dir,
-          rotationCandidates,
-          lastRotated,
-          ROTATION_ENDPOINT_ATTEMPTS,
-          log,
-          rejectIdentity,
-        )
-        if (rotatedResult.ok) return rotationResult(ipBefore, rotatedResult.tunnel, steps)
-        if (rotatedResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
-        if (isIdentityFailure(rotatedResult)) identityFailure = rotatedResult
-        if (rotatedResult.retryAfterMs !== undefined) retryAfterMs = rotatedResult.retryAfterMs
-        step(`rotated profile failed step=${rotatedResult.step} error=${rotatedResult.error}`)
+        const rotatedResult = await runCandidate("rotated", lastRotated)
+        if (rotatedResult.ok) return await adoptCandidate("rotated", rotatedResult)
+        const rotatedStopped = await handleFailure("rotated", rotatedResult)
+        if (rotatedStopped) return rotatedStopped
         // Another key rotation only makes sense when the identity itself was
         // rejected; a network/config failure will not be fixed by a new key.
         if (!isIdentityFailure(rotatedResult)) break
@@ -1629,98 +1814,75 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
       }
     }
 
-    try {
-      if (!stoppedCurrent) {
-        step("stop current tunnel")
-        await stopSupervisedPid(pidFile)
-        removePidFile(pidFile)
-        stoppedCurrent = true
-      }
-      if (options.cancelled?.()) return cancelledOutcome()
+    const freshResult = await runCandidate("fresh", {
+      profileText: fresh.profileText,
+      label: "fresh",
+      accountPath: fresh.accountPath,
+    })
+    if (freshResult.ok) return await adoptCandidate("fresh", freshResult)
+    const freshStopped = await handleFailure("fresh", freshResult)
+    if (freshStopped) return freshStopped
 
-      const freshResult = await tryProfileEndpoints(
-        deps,
-        options,
-        dir,
-        rotationCandidates,
-        { profileText: fresh.profileText, label: "fresh", accountPath: fresh.accountPath },
-        ROTATION_ENDPOINT_ATTEMPTS,
-        log,
-        rejectIdentity,
-      )
-      if (freshResult.ok) return rotationResult(ipBefore, freshResult.tunnel, steps)
-      if (freshResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
-      firstFailure = freshResult
-      if (isIdentityFailure(freshResult)) identityFailure = freshResult
-      step(`fresh profile failed step=${freshResult.step} error=${freshResult.error}`)
-
-      step("register backup wgcf identity")
-      const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
-      if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
+    step("register backup wgcf identity")
+    const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
+    if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
+      cleanupTempIdentity(dir, "backup")
+      return cancelledOutcome(keptPrevious())
+    }
+    if (backup.ok) {
+      try {
+        const backupResult = await runCandidate("backup", {
+          profileText: backup.profileText,
+          label: "backup",
+          accountPath: backup.accountPath,
+        })
+        if (backupResult.ok) return await adoptCandidate("backup", backupResult)
+        const backupStopped = await handleFailure("backup", backupResult)
+        if (backupStopped) return backupStopped
+      } finally {
         cleanupTempIdentity(dir, "backup")
-        return cancelledOutcome()
       }
-      if (backup.ok) {
-        try {
-          const backupResult = await tryProfileEndpoints(
-            deps,
-            options,
-            dir,
-            rotationCandidates,
-            { profileText: backup.profileText, label: "backup", accountPath: backup.accountPath },
-            ROTATION_ENDPOINT_ATTEMPTS,
-            log,
-            rejectIdentity,
-          )
-          if (backupResult.ok) return rotationResult(ipBefore, backupResult.tunnel, steps)
-          if (backupResult.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
-          if (isIdentityFailure(backupResult)) identityFailure ??= backupResult
-          if (backupResult.retryAfterMs !== undefined) retryAfterMs = backupResult.retryAfterMs
-          step(`backup profile failed step=${backupResult.step} error=${backupResult.error}`)
-        } finally {
-          cleanupTempIdentity(dir, "backup")
-        }
-      } else {
-        if (backup.retryAfterMs !== undefined) retryAfterMs = backup.retryAfterMs
-        step(`backup register failed step=${backup.step} error=${backup.error}`)
-      }
+    } else {
+      if (backup.retryAfterMs !== undefined) retryAfterMs ??= backup.retryAfterMs
+      step(`backup register failed step=${backup.step} error=${backup.error}`)
+    }
 
-      if (options.cancelled?.()) return cancelledOutcome()
-      // After a successful in-place key rotation the old account key is no
-      // longer valid server-side, so restore the latest rotated profile instead.
-      const restoreProfile = rekeyed && lastRotated ? lastRotated : previous
-      if (restoreProfile) {
-        const restoredRotated = rekeyed && lastRotated !== undefined
-        step(restoredRotated ? "restore rotated profile" : "restore previous profile")
-        const candidates = restoredRotated ? rotationCandidates : restoreCandidates
-        const restored = await tryProfileEndpoints(deps, options, dir, candidates, restoreProfile, 3, log)
-        if (restored.ok) {
-          const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
-          return restoredWarpRotation(
-            ipBefore,
-            restored.tunnel,
-            identityFailure ?? firstFailure,
-            retryAfterMs,
-            steps,
-            restoredRejection,
-          )
-        }
-        if (restored.step === "cancelled" || options.cancelled?.()) return cancelledOutcome()
-        if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
-        step(
-          `${restoredRotated ? "rotated" : "previous"} profile failed step=${restored.step} error=${restored.error}`,
+    if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
+    // After a successful in-place key rotation the old account key is no
+    // longer valid server-side, so restore the latest rotated profile instead.
+    const restoreProfile = rekeyed && lastRotated ? lastRotated : previous
+    if (restoreProfile && (rekeyed || !oldAlive())) {
+      const restoredRotated = rekeyed && lastRotated !== undefined
+      step(restoredRotated ? "restore rotated profile" : "restore previous profile")
+      const candidates = restoredRotated ? rotationCandidates : restoreCandidates
+      const restored = await tryProfileEndpoints(deps, options, dir, candidates, restoreProfile, 3, log)
+      if (restored.ok) {
+        stoppedCurrent = true
+        const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
+        return restoredWarpRotation(
+          ipBefore,
+          restored.tunnel,
+          identityFailure ?? firstFailure,
+          retryAfterMs,
+          steps,
+          restoredRejection,
         )
       }
-    } finally {
-      cleanupTempIdentity(dir, "fresh")
+      if (restored.step === "cancelled" || options.cancelled?.()) return cancelledOutcome(keptPrevious())
+      if (restored.retryAfterMs !== undefined) retryAfterMs ??= restored.retryAfterMs
+      step(
+        `${restoredRotated ? "rotated" : "previous"} profile failed step=${restored.step} error=${restored.error}`,
+      )
     }
   } finally {
+    cleanupTempIdentity(dir, "fresh")
     cleanupTempIdentity(dir, "rotate")
   }
 
-  await stopSupervisedPid(pidFile)
   const failure = identityFailure ?? firstFailure
-  const retry = retryAfterMs ?? failure?.retryAfterMs ?? firstFailure?.retryAfterMs
+  const retry = retryAfterMs ?? failure?.retryAfterMs
+  const kept = hadLiveTunnel && oldAlive()
+  if (!kept) await stopSupervisedPid(pidFile)
   return {
     status: "failed",
     step: failure?.step ?? "setup",
@@ -1728,6 +1890,7 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     ip_before: ipBefore,
     steps,
     ...(retry !== undefined ? { retryAfterMs: retry } : {}),
+    ...(kept ? { keptPrevious: true } : {}),
   }
 }
 

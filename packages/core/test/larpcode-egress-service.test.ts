@@ -1275,6 +1275,162 @@ describe("egress watchdog", () => {
   })
 })
 
+describe("WARP recovery timer", () => {
+  const warpSnapshot = {
+    mode: "warp" as const,
+    phase: "ready" as const,
+    exitIp: "203.0.113.5",
+    warp: { httpUrl: "http://u:p@127.0.0.1:41001", socksUrl: "socks5://u:p@127.0.0.1:41002" },
+  }
+  const recoveredTunnel = {
+    dir: root,
+    configPath: path.join(root, "wireproxy.conf"),
+    pidFile: path.join(root, "wireproxy.pid"),
+    logPath: path.join(root, "wireproxy.log"),
+    httpPort: 41001,
+    socksPort: 41002,
+    healthPort: 41003,
+    username: "u",
+    password: "p",
+    httpUrl: "http://u:p@127.0.0.1:41001",
+    socksUrl: "socks5://u:p@127.0.0.1:41002",
+    exitIp: "203.0.113.9",
+  }
+  const waitMs = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  test("recovers WARP after a failed trace and stops once the tunnel is healthy again", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let setupCalls = 0
+    service._resetEgressServiceForTests({
+      recoveryBaseMs: 5,
+      recoveryMaxMs: 20,
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      waitForWarpTrace: async () => ({ ok: false, error: "trace down" }),
+      setupWarp: async () => {
+        setupCalls += 1
+        return { ok: true, tunnel: { ...recoveredTunnel } }
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    const tested = await service.testEgress()
+    expect(tested.ok).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "failed", step: "test" })
+
+    await waitForTest(() => setupCalls === 1 && state.getEgressSnapshot().phase === "ready")
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.9",
+      step: undefined,
+      error: undefined,
+    })
+    await waitMs(60)
+    expect(setupCalls).toBe(1)
+  })
+
+  test("bounds recovery attempts with exponential backoff after repeated failures", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    const callTimes: number[] = []
+    service._resetEgressServiceForTests({
+      recoveryBaseMs: 20,
+      recoveryMaxMs: 80,
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      waitForWarpTrace: async () => ({ ok: false, error: "trace down" }),
+      setupWarp: async () => {
+        callTimes.push(Date.now())
+        return { ok: false, step: "connect", error: "still down" }
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    const tested = await service.testEgress()
+    expect(tested.ok).toBe(false)
+    await waitForTest(() => callTimes.length === service.WARP_RECOVERY_MAX_ATTEMPTS, 4_000)
+    await waitMs(160)
+
+    expect(service.WARP_RECOVERY_MAX_ATTEMPTS).toBe(10)
+    expect(callTimes).toHaveLength(10)
+    expect(state.getEgressSnapshot()).toMatchObject({
+      mode: "warp",
+      phase: "failed",
+      step: "connect",
+      error: "still down",
+    })
+    const firstGap = callTimes[1]! - callTimes[0]!
+    const lastGap = callTimes[9]! - callTimes[8]!
+    expect(firstGap).toBeGreaterThanOrEqual(25)
+    expect(lastGap).toBeGreaterThanOrEqual(55)
+    expect(lastGap).toBeGreaterThanOrEqual(firstGap)
+  })
+
+  test("switching to Direct cancels a pending WARP recovery", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let setupCalls = 0
+    service._resetEgressServiceForTests({
+      recoveryBaseMs: 80,
+      recoveryMaxMs: 80,
+      stopWarp: async () => {},
+      stopMasque: async () => {},
+      stopTor: async () => {},
+      waitForWarpTrace: async () => ({ ok: false, error: "trace down" }),
+      setupWarp: async () => {
+        setupCalls += 1
+        return { ok: true, tunnel: { ...recoveredTunnel } }
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+
+    await service.testEgress()
+    await service.applyEgressMode("direct")
+    await waitMs(160)
+
+    expect(setupCalls).toBe(0)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "direct", phase: "off" })
+  })
+
+  test("a stopped tunnel and service shutdown cancel pending WARP recovery", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    let setupCalls = 0
+    const configure = () => {
+      service._resetEgressServiceForTests({
+        recoveryBaseMs: 80,
+        recoveryMaxMs: 80,
+        stopWarp: async () => {},
+        stopMasque: async () => {},
+        stopTor: async () => {},
+        waitForWarpTrace: async () => ({ ok: false, error: "trace down" }),
+        setupWarp: async () => {
+          setupCalls += 1
+          return { ok: true, tunnel: { ...recoveredTunnel } }
+        },
+      })
+    }
+
+    configure()
+    state.setEgressSnapshot(warpSnapshot)
+    await service.testEgress()
+    await service.stopEgress()
+    await waitMs(160)
+    expect(setupCalls).toBe(0)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "failed", step: "Stopped" })
+
+    configure()
+    state.setEgressSnapshot(warpSnapshot)
+    await service.testEgress()
+    await service.shutdownEgressService()
+    await waitMs(160)
+    expect(setupCalls).toBe(0)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "direct", phase: "off" })
+  })
+})
+
 describe("egress rotation not-running guard", () => {
   const warpEndpoint = { httpUrl: "http://u:p@127.0.0.1:41001", socksUrl: "socks5://u:p@127.0.0.1:41002" }
 

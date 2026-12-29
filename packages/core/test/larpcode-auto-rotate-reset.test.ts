@@ -43,10 +43,11 @@ const dbRuns: string[] = []
 let dbFail = false
 let rotateWarpCalls = 0
 let rotateWarpOverride: ((options: any) => Promise<any>) | undefined
-let probeReplies: Array<"ok" | "limit"> = []
+type ProbeReply = "ok" | "limit" | "unknown"
+let probeReplies: ProbeReply[] = []
 let probeSeq = 0
 let probeMessageSeq = 0
-const probeOutcomes = new Map<string, "ok" | "limit">()
+const probeOutcomes = new Map<string, ProbeReply>()
 const probeMessages = new Map<string, Array<Record<string, unknown>>>()
 const probeCreated: string[] = []
 const probeRemoved: string[] = []
@@ -115,13 +116,23 @@ const fakeContext = {
                   error: { type: "provider.free-limit", retryAfterMs: 60_000 },
                   time: { created: Date.now() },
                 }
-              : {
-                  id: `msg_probe_${++probeMessageSeq}`,
-                  type: "assistant",
-                  content: [{ type: "text", text: "pong" }],
-                  time: { created: Date.now() },
-                }
+              : outcome === "unknown"
+                ? {
+                    id: `msg_probe_${++probeMessageSeq}`,
+                    type: "assistant",
+                    error: { type: "provider.error", message: "boom" },
+                    time: { created: Date.now() },
+                  }
+                : {
+                    id: `msg_probe_${++probeMessageSeq}`,
+                    type: "assistant",
+                    content: [{ type: "text", text: "pong" }],
+                    time: { created: Date.now() },
+                  }
           probeMessages.get(sessionID)?.push(message)
+          // A reused probe chat advances to the next scripted reply; limit
+          // replies delete the chat and the next create pulls from the queue.
+          if (outcome === "unknown") probeOutcomes.set(sessionID, probeReplies.shift() ?? "ok")
         }
         return Effect.succeed({})
       }
@@ -342,7 +353,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotation.rotationTimestamps()).toHaveLength(0)
   })
 
-  test("rotation respects the shared hourly cap and still prompts continue", async () => {
+  test("rotation respects the shared hourly cap and withholds continue until the limit clears", async () => {
     warpReady()
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
     const rotationsFile = path.join(root, "opencode", "larpcode", "egress", "rotations.json")
@@ -351,9 +362,11 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     sessions.set("ses_chat", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "auto reset prompt")
+    await waitFor(() => dbRuns.length === 2, "counters reset before the capped rotation")
+    await sleep(80)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    // Recovery never completed, so the chat must not be told to continue.
+    expect(promptCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(2)
     expect(rotateWarpCalls).toBe(0)
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
@@ -402,7 +415,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotation.rotationTimestamps()).toHaveLength(2)
   })
 
-  test("stops after the max rotation attempts if the limit never clears and still prompts continue", async () => {
+  test("stops after the max rotation attempts if the limit never clears and withholds continue", async () => {
     warpReady()
     sessions.set("ses_chat", {})
     plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateMaxAttempts: 3 } })
@@ -421,13 +434,16 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after max rotation attempts")
-    await sleep(20)
+    await waitFor(
+      () => rotation.rotationTimestamps().length === 3 && probeRemoved.length === 2,
+      "three capped rotation attempts",
+    )
+    await sleep(80)
 
     expect(rotateWarpCalls).toBe(3)
     expect(probeCreated).toHaveLength(3)
     expect(probeRemoved).toEqual(["ses_probe_1", "ses_probe_2"])
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(promptCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.11")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
     expect(rotation.rotationTimestamps()).toHaveLength(3)
@@ -464,6 +480,106 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("a failed rotation attempt retries inside the same wave without an early prompt", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateRetryDelayMs: 60 } })
+    await registerPlugin()
+    rotateWarpOverride = async (options: any) => {
+      if (rotateWarpCalls === 1) {
+        return {
+          status: "failed",
+          mode: "warp",
+          ip_before: "203.0.113.5",
+          ip_after: null,
+          step: "connect",
+          error: "candidate failed",
+          steps: [],
+          keptPrevious: true,
+          tunnel: { ...rotatedTunnel, exitIp: "203.0.113.5" },
+        }
+      }
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? "203.0.113.5",
+        ip_after: "203.0.113.9",
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.9" },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotateWarpCalls === 1, "first rotation attempt")
+    await sleep(15)
+    expect(promptCalls).toHaveLength(0)
+    expect(rotateWarpCalls).toBe(1)
+    await waitFor(() => promptCalls.length === 1, "prompt after the retry succeeds")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+    // Both rotation reservations (the failed attempt and the successful retry)
+    // are recorded against the shared hourly cap.
+    expect(rotation.rotationTimestamps()).toHaveLength(2)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
+  test("an unknown probe answer is not recovery and triggers another rotation", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    probeReplies = ["unknown", "ok"]
+    const ips = ["203.0.113.9", "203.0.113.10"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after unknown probe then ok")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(history.isBurnedIp("203.0.113.9")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("never prompts when every probe answer is unknown", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    probeReplies = ["unknown", "unknown", "unknown"]
+    const ips = ["203.0.113.9", "203.0.113.10", "203.0.113.11"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotation.rotationTimestamps().length === 3, "three rotations against unknown probes")
+    await sleep(80)
+
+    expect(rotateWarpCalls).toBe(3)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toHaveLength(0)
+    expect(history.isBurnedIp("203.0.113.9")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
   })
 
   test("autoReset=false leaves the auto path off", async () => {
@@ -699,6 +815,62 @@ describe("autoReset participants", () => {
 })
 
 describe("autoReset loop guards", () => {
+  test("the same response event delivered twice is admitted once", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const event = responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+
+    await Effect.runPromise(handlers.get("http.response")!(event))
+    await Effect.runPromise(handlers.get("http.response")!(event))
+    await waitFor(() => promptCalls.length === 1, "single prompt for replayed event")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("two distinct events sharing one Response object are admitted once", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const shared = new Response(QUOTA, { status: 429 })
+    const first = {
+      sessionID: "ses_chat",
+      request: new Request("https://opencode.ai/v1/messages", { method: "POST" }),
+      response: shared,
+    }
+    const second = {
+      sessionID: "ses_chat",
+      request: new Request("https://opencode.ai/v1/messages", { method: "POST" }),
+      response: shared,
+    }
+
+    await Effect.runPromise(handlers.get("http.response")!(first))
+    await Effect.runPromise(handlers.get("http.response")!(second))
+    await waitFor(() => promptCalls.length === 1, "single prompt for shared response")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("an explicit event key dedupes distinct requests and responses", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const first = { ...responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat"), eventID: "evt-1" }
+    const second = { ...responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat"), eventID: "evt-1" }
+
+    await Effect.runPromise(handlers.get("http.response")!(first))
+    await Effect.runPromise(handlers.get("http.response")!(second))
+    await waitFor(() => promptCalls.length === 1, "single prompt for keyed replay")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
   test("sends another continue when a limit repeats after the previous prompt", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })
@@ -767,6 +939,83 @@ describe("autoReset loop guards", () => {
     } finally {
       fakeDb.run = originalRun
     }
+  })
+
+  test("a new event arriving during an active rotation is queued and processed after it finishes", async () => {
+    warpReady()
+    sessions.set("ses_chat_a", {})
+    sessions.set("ses_chat_b", {})
+    let releaseFirst!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const ips = ["203.0.113.9", "203.0.113.10"]
+    rotateWarpOverride = async (options: any) => {
+      const call = rotateWarpCalls
+      if (call === 1) await gate
+      const ip = ips[call - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat_a")
+    await waitFor(() => rotateWarpCalls === 1, "first rotation in flight")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat_b")
+    await sleep(40)
+    expect(rotateWarpCalls).toBe(1)
+    expect(promptCalls).toHaveLength(0)
+
+    releaseFirst()
+    await waitFor(() => promptCalls.length === 2, "both queued prompts")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([
+      { sessionID: "ses_chat_a", text: "continue" },
+      { sessionID: "ses_chat_b", text: "continue" },
+    ])
+    expect(rotateWarpCalls).toBe(2)
+    expect(dbRuns).toHaveLength(4)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("waits for a starting tunnel to settle, then rotates and prompts", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "starting", exitIp: "203.0.113.5" })
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoSettleWaitMs: 400, autoSettlePollMs: 10 } })
+    await registerPlugin()
+    sessions.set("ses_chat", {})
+    setTimeout(() => warpReady(), 40)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after tunnel settled")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(dbRuns).toHaveLength(2)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
+  test("a tunnel still starting past the settle wait neither rotates nor prompts", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "starting", exitIp: "203.0.113.5" })
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoSettleWaitMs: 80, autoSettlePollMs: 10 } })
+    await registerPlugin()
+    sessions.set("ses_chat", {})
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await sleep(160)
+
+    expect(rotateWarpCalls).toBe(0)
+    expect(promptCalls).toHaveLength(0)
+    expect(dbRuns).toHaveLength(0)
   })
 
   test("the rolling window cap stops further waves", async () => {

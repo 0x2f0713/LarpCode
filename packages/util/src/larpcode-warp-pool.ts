@@ -62,6 +62,8 @@ export const LEGACY_WARP_ENDPOINTS = [
 ] as const
 
 export const REGISTRATION_BACKOFF_MS = 15 * 60_000
+/** Cloudflare 1015 (and the plain-text parse error usque reports for it) clears faster than a 429 ban. */
+export const TRANSIENT_RATE_LIMIT_BACKOFF_MS = 60_000
 
 const ENDPOINT_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?):\d{1,5}$/
 
@@ -351,15 +353,28 @@ export async function acquireRegistrationLock(
   }
 }
 
-/** wgcf reports Cloudflare's 429 / rate limit as text on stderr or stdout. */
+/**
+ * Cloudflare 1015 is a soft rate limit. usque tries to JSON-decode the plain
+ * text "error code: 1015" response and reports a parse error instead, so both
+ * shapes must classify as rate-limit rather than a permanent failure.
+ */
+export function isTransientRegistrationRateLimit(text: string): boolean {
+  return /\b1015\b|error code:\s*1015|failed to parse error response|invalid character 'e' looking for beginning of value/i.test(
+    text,
+  )
+}
+
+/** wgcf/usque report Cloudflare 429 and 1015 rate limits as text on stderr or stdout. */
 export function isRegistrationRateLimit(text: string): boolean {
   return (
     /\b429\b|too many requests|rate[ -]?limit|try again later/i.test(text) ||
-    // Cloudflare answers with plain text `error code: 1015`; the usque
-    // error decoder then reports the leading 'e' as invalid JSON.
-    /error\s+code[:\s]+1015\b/i.test(text) ||
-    /failed to parse error response:\s*invalid character '[a-z]' looking for beginning of value/i.test(text)
+    isTransientRegistrationRateLimit(text)
   )
+}
+
+/** 1015/parse soft limits back off briefly; 429 bans keep the full 15 minute backoff. */
+export function registrationBackoffDuration(text: string): number {
+  return isTransientRegistrationRateLimit(text) ? TRANSIENT_RATE_LIMIT_BACKOFF_MS : REGISTRATION_BACKOFF_MS
 }
 
 export type RegistrationFailureKind = "rate-limit" | "https-interception" | "proxy" | "other"
