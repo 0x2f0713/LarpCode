@@ -28,6 +28,7 @@ export const MAX_WARP_ENDPOINTS = 16
 export type Stored = {
   autoRotate?: boolean
   autoReset?: boolean
+  autoContinue?: boolean
   autoRotateMaxPerHour?: number
   forceTor?: boolean
   egress?: Egress
@@ -47,6 +48,7 @@ export type Stored = {
 export type Resolved = {
   autoRotate: boolean
   autoReset: boolean
+  autoContinue: boolean
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: Egress
@@ -68,12 +70,13 @@ export type Patch = Partial<Resolved>
 export const Defaults: Resolved = {
   autoRotate: true,
   autoReset: true,
+  autoContinue: true,
   autoRotateMaxPerHour: 30,
   forceTor: false,
   egress: "direct",
   warpProtocol: "masque",
   resumeAfterRotation: true,
-  egressIdentity: false,
+  egressIdentity: true,
   autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
   autoJbCatalogTtlHours: 6,
   torBridges: [],
@@ -322,6 +325,8 @@ export function resolved(): Resolved {
   return {
     autoRotate: envBool("LARPCODE_AUTO_ROTATE") ?? storedBool(state.autoRotate) ?? Defaults.autoRotate,
     autoReset: envBool("LARPCODE_AUTO_RESET") ?? storedBool(state.autoReset) ?? Defaults.autoReset,
+    autoContinue:
+      envBool("LARPCODE_AUTO_CONTINUE") ?? storedBool(state.autoContinue) ?? Defaults.autoContinue,
     autoRotateMaxPerHour:
       envNumber("LARPCODE_AUTO_ROTATE_MAX_PER_HOUR") ??
       storedNumber(state.autoRotateMaxPerHour) ??
@@ -393,6 +398,7 @@ export function set(patch: Patch): Resolved {
   const next: Stored = {
     autoRotate: storedBool(current.autoRotate),
     autoReset: storedBool(current.autoReset),
+    autoContinue: storedBool(current.autoContinue),
     autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
     forceTor: storedBool(current.forceTor),
     egress: storedEgress(current.egress),
@@ -410,6 +416,7 @@ export function set(patch: Patch): Resolved {
   }
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
   if (patch.autoReset !== undefined) next.autoReset = Boolean(patch.autoReset)
+  if (patch.autoContinue !== undefined) next.autoContinue = Boolean(patch.autoContinue)
   if (patch.torBridges !== undefined) {
     if (!Array.isArray(patch.torBridges)) throw new Error("torBridges must be an array of bridge lines")
     const normalized = normalizeTorBridges(patch.torBridges)

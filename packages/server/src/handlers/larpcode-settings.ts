@@ -67,7 +67,14 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
 
         const input = body as Record<string, unknown>
         const patch: LarpcodeSettings.Patch = {}
-        for (const key of ["autoRotate", "autoReset", "forceTor", "resumeAfterRotation", "egressIdentity"] as const) {
+        for (const key of [
+          "autoRotate",
+          "autoReset",
+          "autoContinue",
+          "forceTor",
+          "resumeAfterRotation",
+          "egressIdentity",
+        ] as const) {
           if (!(key in input)) continue
           if (typeof input[key] !== "boolean")
             return HttpServerResponse.jsonUnsafe({ ok: false, error: `${key} must be a boolean` }, { status: 400 })

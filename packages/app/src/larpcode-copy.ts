@@ -299,6 +299,9 @@ export const LARPCODE_COPY = {
   "settings.network.rotation.autoReset": "Auto-reset on opencode.ai limits",
   "settings.network.rotation.autoReset.description":
     "When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send \"continue\" to the triggering and active root sessions. When off, legacy rotation and resume-after-rotation apply.",
+  "settings.network.rotation.autoContinue": "Send continue prompts after auto-reset",
+  "settings.network.rotation.autoContinue.description":
+    "When auto-reset or rotation recovers a limit, send a synthetic \"continue\" prompt to affected chats. Turn off to reset counters and rotate without automatic prompts.",
   "settings.network.rotation.auto": "Rotate on opencode.ai limits",
   "settings.network.rotation.auto.description":
     "When opencode.ai refuses a request because you reached its limit, rotate to a new IP so you can keep coding. Kilo Free requests are never rotated.",
@@ -312,7 +315,7 @@ export const LARPCODE_COPY = {
     "When a request is refused at the limit, retry it automatically after a successful rotation.",
   "settings.network.rotation.identity": "Rotate request identity",
   "settings.network.rotation.identity.description":
-    "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. Experimental: verify against the gateway before relying on it.",
+    "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. On by default; disable if the gateway rejects rotated identifiers.",
   "settings.network.rotation.loop":
     "At the limit: rotate to a new IP, then keep coding on the new address. Each new limit rotates again.",
   "settings.network.rotation.saveError": "Couldn't save rotation settings: {{error}}",

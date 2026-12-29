@@ -2177,9 +2177,11 @@ async function runAutoResetPass(
   if (gen !== autoState.generation) return {}
   const participants = await collectAutoResetParticipants(ctx, gen, triggers, active)
   if (gen !== autoState.generation) return {}
+  const autoContinue = LarpcodeSettings.resolved().autoContinue
   writeDiag(
-    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"}`,
+    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"} continues=${autoContinue ? "on" : "off"}`,
   )
+  if (!autoContinue) return {}
 
   for (const sessionID of participants) {
     if (gen !== autoState.generation) return {}

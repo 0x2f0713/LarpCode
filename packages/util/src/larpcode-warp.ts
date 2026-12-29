@@ -1579,7 +1579,6 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
   let rekeyed = false
   let lastRotated: ProfileCandidate | undefined
-  let stoppedCurrent = false
   const rotatePaths = tempIdentityPaths(dir, "rotate")
   const oldAlive = (): boolean => {
     const record = readPidRecord(pidFile)
@@ -1652,7 +1651,6 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     step("stop current tunnel")
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
-    stoppedCurrent = true
     const activeProfilePath = join(dir, ACTIVE_PROFILE_FILE)
     try {
       writeFileSync(activeProfilePath, result.tunedProfile, { encoding: "utf8", mode: 0o600 })
@@ -1857,7 +1855,6 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
       const candidates = restoredRotated ? rotationCandidates : restoreCandidates
       const restored = await tryProfileEndpoints(deps, options, dir, candidates, restoreProfile, 3, log)
       if (restored.ok) {
-        stoppedCurrent = true
         const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
         return restoredWarpRotation(
           ipBefore,

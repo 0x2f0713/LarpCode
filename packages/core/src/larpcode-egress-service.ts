@@ -44,6 +44,7 @@ import { inspect } from "@opencode/util/larpcode-dependencies"
 import { reserveRotation } from "@opencode/util/larpcode-rotation-limit"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import {
+  ROTATION_ENDPOINT_ATTEMPTS,
   probeWarpTrace,
   rotateWarp,
   setupWarp,
@@ -1711,7 +1712,7 @@ export async function rotateEgress(
           }))
         },
         cancelled: () => isCancelled(token),
-        maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
+        maxEndpointAttempts: ROTATION_ENDPOINT_ATTEMPTS,
       })
       if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
         if (!supersededTunnelCleanup(token)) {

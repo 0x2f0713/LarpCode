@@ -4,9 +4,11 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  MASQUE_ENDPOINTS,
   _masqueConfigForTests,
   isUsqueConfigKeyRotatable,
   masqueConfigPath,
+  masqueEndpointCandidates,
   parseMasqueEndpoint,
   regenerateUsqueDeviceKey,
   rewriteMasqueConfig,
@@ -39,6 +41,7 @@ const envKeys = [
   "LARPCODE_USQUE_BIN",
   "LARPCODE_EGRESS_OWNER",
   "LARPCODE_WARP_UPSTREAM_PROXY",
+  "LARPCODE_WARP_ENDPOINTS",
   "FAKE_USQUE_PLAN",
   "FAKE_USQUE_STATE",
   "FAKE_USQUE_TAG",
@@ -62,6 +65,7 @@ beforeEach(() => {
   delete process.env.LARPCODE_USQUE_BIN
   delete process.env.LARPCODE_EGRESS_OWNER
   delete process.env.LARPCODE_WARP_UPSTREAM_PROXY
+  delete process.env.LARPCODE_WARP_ENDPOINTS
   delete process.env.FAKE_USQUE_PLAN
   delete process.env.FAKE_USQUE_STATE
   delete process.env.FAKE_USQUE_TAG
@@ -156,6 +160,22 @@ describe("usque sidecar arguments and readiness marker", () => {
     })
     expect(rewriteMasqueConfig(JSON.stringify(original), "engage.cloudflareclient.com:2408")).toBeUndefined()
     expect(rewriteMasqueConfig("not json", "162.159.192.1:2408")).toBeUndefined()
+  })
+
+  test("orders MASQUE endpoint candidates from explicit override to user settings to defaults", () => {
+    process.env.LARPCODE_WARP_ENDPOINTS =
+      "162.159.192.1:2408, engage.cloudflareclient.com:2408, [2606:4700:103::3]:8443"
+    const list = masqueEndpointCandidates({ endpoint: "162.159.198.2:443" })
+    expect(list.slice(0, 3)).toEqual([
+      "162.159.198.2:443",
+      "162.159.192.1:2408",
+      "[2606:4700:103::3]:8443",
+    ])
+    expect(list).toContain("162.159.199.2:443")
+    expect(list).toContain("[2606:4700:103::2]:443")
+    expect(list).not.toContain("engage.cloudflareclient.com:2408")
+    expect(new Set(list).size).toBe(list.length)
+    expect(list.length).toBeGreaterThanOrEqual(MASQUE_ENDPOINTS.length)
   })
 
   test("only treats the usque listener log line as proxy readiness", () => {
@@ -892,6 +912,93 @@ async function startOldMasque(
 }
 
 describe("MASQUE blue/green rotation with a supervised fake usque", () => {
+  test("tries successive default MASQUE endpoints until a rejected exit gets a genuinely new IP", async () => {
+    const owner = "rotate-endpoint-budget"
+    await configureFakeUsque(owner)
+    const config = JSON.stringify({
+      id: "old-device",
+      access_token: "old-token",
+      private_key: "",
+      endpoint_v4: "162.159.198.2",
+      endpoint_v6: "2606:4700:103::2",
+    })
+    const old = await startOldMasque(owner, { config, ip: "203.0.113.5" })
+    let candidateCalls = 0
+    try {
+      const logs: string[] = []
+      const probe = makeMasqueProbe({
+        owner,
+        ip: () => {
+          candidateCalls += 1
+          return candidateCalls < 4 ? "203.0.113.5" : "198.51.100.42"
+        },
+      })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        probeFetch: probe.fetchImpl,
+        readyTimeoutMs: 5_000,
+        traceTimeoutMs: 1_000,
+        maxEndpointAttempts: 4,
+        log: (line) => logs.push(line),
+      })
+      expect(outcome.status).toBe("rotated")
+      if (outcome.status !== "rotated") throw new Error("expected rotated outcome")
+      expect(outcome.ip_after).toBe("198.51.100.42")
+      expect(candidateCalls).toBe(4)
+      expect(logs.some((line) => line.includes("[masque] endpoint=162.159.199.1:443 attempt=4/4 identity=fresh"))).toBe(
+        true,
+      )
+      expect(logs.some((line) => line.includes("[masque] rejected ip=203.0.113.5 step=same-ip"))).toBe(true)
+      expect(fs.readFileSync(old.savedPath, "utf8")).not.toBe(config)
+    } finally {
+      await stopMasque(owner)
+    }
+  }, 30_000)
+
+  test("exhausting the rotation endpoint budget reports same-ip and keeps the live tunnel", async () => {
+    const owner = "rotate-endpoint-same-ip"
+    const { statePath } = await configureFakeUsque(owner)
+    const config = JSON.stringify({
+      id: "old-device",
+      access_token: "old-token",
+      private_key: "",
+      endpoint_v4: "162.159.198.2",
+    })
+    const old = await startOldMasque(owner, { config, ip: "203.0.113.5" })
+    const oldRecord = readPidRecord(old.pidFile)
+    if (!oldRecord) throw new Error("missing old pid record")
+    const startedConfig = fs.readFileSync(old.savedPath, "utf8")
+    try {
+      const probe = makeMasqueProbe({ owner, ip: () => "203.0.113.5" })
+      const outcome = await rotateMasque({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        probeFetch: probe.fetchImpl,
+        readyTimeoutMs: 5_000,
+        traceTimeoutMs: 1_000,
+        maxEndpointAttempts: 1,
+      })
+      expect(outcome).toMatchObject({
+        status: "failed",
+        step: "same-ip",
+        ip_before: "203.0.113.5",
+        keptPrevious: true,
+      })
+      expect(outcome.steps).toContain("register fresh usque identity")
+      expect(outcome.steps).toContain("register backup usque identity")
+      expect(pidAlive(oldRecord.childPid)).toBe(true)
+      expect(readPidRecord(old.pidFile)).toMatchObject({ childPid: oldRecord.childPid })
+      expect(fs.readFileSync(old.savedPath, "utf8")).toBe(startedConfig)
+      expect(fs.readFileSync(old.cachedPath, "utf8")).toBe(startedConfig)
+      expect(registerCalls(statePath)).toBe(2)
+    } finally {
+      await stopMasque(owner)
+    }
+  }, 30_000)
+
   test("verifies a candidate on its own port before stopping the live tunnel and promotes it", async () => {
     const owner = "rotate-blue-green-success"
     const { dir, statePath } = await configureFakeUsque(owner)

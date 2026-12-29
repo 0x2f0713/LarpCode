@@ -60,6 +60,17 @@ const PID_FILE = "usque.pid"
 const LOG_FILE = "usque.log"
 const LISTENER_MARKER = "L4 HTTP proxy listening on"
 const READY_TIMEOUT_MS = 10_000
+/** Cloudflare MASQUE Anycast entry points tried after explicit/user endpoints. */
+export const MASQUE_ENDPOINTS = [
+  "162.159.198.2:443",
+  "162.159.198.1:443",
+  "162.159.199.2:443",
+  "162.159.199.1:443",
+  "162.159.192.1:443",
+  "162.159.193.1:443",
+  "162.159.195.1:443",
+  "[2606:4700:103::2]:443",
+] as const
 const MAX_IN_PLACE_KEY_ROTATIONS = 2
 const MASQUE_RECONNECT_ATTEMPTS = 2
 const REGISTER_SOFT_RETRIES = 2
@@ -576,11 +587,11 @@ type ListenerWait =
   | { readonly kind: "exited" | "timeout"; readonly tail: string[] }
 
 /**
- * Ordered custom MASQUE endpoint candidates from explicit override + user
- * settings. Hostname entries cannot be written into usque's IP config and are
- * skipped here (they remain valid for WireGuard).
+ * Ordered MASQUE endpoint candidates: explicit override, then user settings,
+ * then the default Cloudflare Anycast pool. Hostname entries cannot be written
+ * into usque's IP config and are skipped here (they remain valid for WireGuard).
  */
-function masqueEndpointCandidates(options: WarpSetupOptions): string[] {
+export function masqueEndpointCandidates(options: WarpSetupOptions = {}): string[] {
   const seen = new Set<string>()
   const candidates: string[] = []
   const push = (value: string | undefined) => {
@@ -593,6 +604,7 @@ function masqueEndpointCandidates(options: WarpSetupOptions): string[] {
   }
   push(options.endpoint)
   for (const endpoint of LarpcodeSettings.resolved().warpEndpoints) push(endpoint)
+  for (const endpoint of MASQUE_ENDPOINTS) push(endpoint)
   return candidates
 }
 
@@ -812,46 +824,72 @@ async function startProxyAcrossEndpoints(
   if (!baseText) {
     return startProxy(usque, options, dir, configPath, label, log, reject, paths)
   }
-  const endpoints = candidates.slice(0, attemptLimit(options, candidates.length))
+  const prepared = candidates.flatMap((endpoint) => {
+    const parsed = parseMasqueEndpoint(endpoint)
+    const rewritten = parsed && parsed.family !== "host" ? rewriteMasqueConfig(baseText, endpoint) : undefined
+    if (!parsed || parsed.family === "host" || rewritten === undefined) {
+      log(`[masque] skip unsupported endpoint=${endpoint}`)
+      return []
+    }
+    return [{ endpoint, parsed, rewritten }]
+  })
+  // Configs that cannot be rewritten (for example non-JSON test/config shapes)
+  // still get one direct start attempt with the original file.
+  if (prepared.length === 0) {
+    return startProxy(usque, options, dir, configPath, label, log, reject, paths)
+  }
+  const endpoints = prepared.slice(0, attemptLimit(options, prepared.length))
+  const restoreBase = () => {
+    try {
+      writeFileSync(configPath, baseText, { encoding: "utf8", mode: 0o600 })
+    } catch {
+      /* best effort: keep the last attempt config if restore cannot write */
+    }
+  }
   let lastFailure: Failure = { ok: false, step: "setup", error: "WARP MASQUE setup failed", retryable: true }
   for (let attempt = 0; attempt < endpoints.length; attempt++) {
     if (options.cancelled?.()) {
+      restoreBase()
       return { ok: false, step: "cancelled", error: "WARP setup was cancelled", retryable: true }
     }
-    const endpoint = endpoints[attempt]!
-    const parsed = parseMasqueEndpoint(endpoint)
-    const rewritten = parsed ? rewriteMasqueConfig(baseText, endpoint) : undefined
-    if (!parsed || parsed.family === "host" || rewritten === undefined) {
-      log(`[masque] skip unsupported endpoint=${endpoint}`)
-      continue
-    }
+    const { endpoint, parsed, rewritten } = endpoints[attempt]!
     log(`[masque] endpoint=${endpoint} attempt=${attempt + 1}/${endpoints.length} identity=${label}`)
-    const attemptPath = paths?.pidFile
-      ? join(dir, `usque-config.rotate.${label}.attempt.json`)
-      : tempConfigPath(dir, "attempt")
     try {
-      writeFileSync(attemptPath, rewritten, { encoding: "utf8", mode: 0o600 })
-      const result = await startProxy(
-        usque,
-        options,
-        dir,
-        attemptPath,
-        label,
-        log,
-        reject,
-        paths,
-        parsed.port,
-      )
-      if (result.ok) return result
-      if (result.step === "cancelled") return result
-      // A route problem is machine-wide, not endpoint-specific; trying another
-      // endpoint would only repeat the same wrong-route failure.
-      if (result.step === "route") return result
-      lastFailure = result
-    } finally {
-      rmSync(attemptPath, { force: true })
+      writeFileSync(configPath, rewritten, { encoding: "utf8", mode: 0o600 })
+    } catch (error) {
+      restoreBase()
+      return {
+        ok: false,
+        step: "config",
+        error: `could not prepare MASQUE endpoint config: ${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      }
     }
+    const result = await startProxy(
+      usque,
+      options,
+      dir,
+      configPath,
+      label,
+      log,
+      reject,
+      paths,
+      parsed.port,
+    )
+    if (result.ok) return result
+    if (result.step === "cancelled") {
+      restoreBase()
+      return result
+    }
+    // A route problem is machine-wide, not endpoint-specific; trying another
+    // endpoint would only repeat the same wrong-route failure.
+    if (result.step === "route") {
+      restoreBase()
+      return result
+    }
+    lastFailure = result
   }
+  restoreBase()
   return lastFailure
 }
 
@@ -918,9 +956,10 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
     if (savedText) {
       const result = await startProxyAcrossEndpoints(deps.usque, options, dir, savedPath, "saved", log)
       if (result.ok) {
-        if (cachedText !== savedText) {
+        const startedText = readConfigText(savedPath) ?? savedText
+        if (cachedText !== startedText) {
           try {
-            writeConfigAtomic(cachedPath, savedText)
+            writeConfigAtomic(cachedPath, startedText)
           } catch {
             /* cache refresh is best effort */
           }
@@ -936,7 +975,7 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
     if (cachedText && cachedText !== savedText) {
       const result = await startProxyAcrossEndpoints(deps.usque, options, dir, cachedPath, "cached", log)
       if (result.ok) {
-        promoteConfig(dir, cachedText)
+        promoteConfig(dir, readConfigText(cachedPath) ?? cachedText)
         return { ok: true, tunnel: result.tunnel }
       }
       if (cancelled() || result.step === "cancelled") {
@@ -982,7 +1021,7 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
       } else {
         const result = await startProxyAcrossEndpoints(deps.usque, options, dir, trial.configPath, "fresh", log)
         if (result.ok) {
-          promoteConfig(dir, candidateText)
+          promoteConfig(dir, readConfigText(trial.configPath) ?? candidateText)
           return { ok: true, tunnel: result.tunnel }
         }
         rollbackConfig(cachedPath, cachedText)
@@ -1157,7 +1196,7 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
     step("stop current tunnel")
     await stopSupervisedPid(pidFile)
     removePidFile(pidFile)
-    promoteConfig(dir, candidateText)
+    promoteConfig(dir, readConfigText(paths.configPath) ?? candidateText)
     try {
       if (existsSync(paths.pidFile)) {
         rmSync(pidFile, { force: true })
@@ -1328,7 +1367,7 @@ export async function rotateMasque(options: WarpRotationOptions = {}): Promise<W
         log,
       )
       if (restored.ok) {
-        promoteConfig(dir, previousText)
+        promoteConfig(dir, readConfigText(restorePath) ?? previousText)
         const restoredRejection = rejectIdentity(restored.tunnel.exitIp)
         return restoredWarpRotation(
           ipBefore,

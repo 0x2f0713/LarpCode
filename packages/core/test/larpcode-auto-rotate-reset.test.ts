@@ -12,6 +12,7 @@ const envKeys = [
   "LARPCODE_EGRESS",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_RESET",
+  "LARPCODE_AUTO_CONTINUE",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
@@ -309,6 +310,22 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotation.rotationTimestamps()).toHaveLength(1)
     // Reset and rotation both finished before the prompt was sent.
     expect(order).toEqual([{ dbRuns: 2, exitIp: "203.0.113.9", phase: "ready" }])
+  })
+
+  test("autoContinue=false still resets counters and rotates but sends no continue prompts", async () => {
+    warpReady()
+    process.env.LARPCODE_AUTO_CONTINUE = "0"
+    sessions.set("ses_chat", {})
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotation.rotationTimestamps().length === 1, "rotation without auto continue")
+    await sleep(80)
+
+    expect(promptCalls).toHaveLength(0)
+    expect(dbRuns).toHaveLength(2)
+    expect(dbRuns[0]).toContain("UPDATE session_v2")
+    expect(rotateWarpCalls).toBe(1)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
   })
 
   test.each([

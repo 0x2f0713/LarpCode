@@ -348,6 +348,16 @@ export function DialogLarpcodeSettings() {
         choice: true,
       },
       {
+        title: "Auto-continue after reset",
+        category: "Network",
+        value: "autoContinue",
+        description:
+          "When auto-reset recovers a usage limit, send a synthetic \"continue\" prompt to the affected chats. Turn off to reset counters and rotate without automatic prompts.",
+        keywords: "continue auto reset prompt resume rotation limit",
+        footer: onOff(data.settings.autoContinue !== false),
+        choice: true,
+      },
+      {
         title: "Auto-rotate",
         category: "Network",
         value: "autoRotate",
@@ -384,9 +394,9 @@ export function DialogLarpcodeSettings() {
         category: "Network",
         value: "egressIdentity",
         description:
-          "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. Experimental; verify against the gateway before relying on it.",
-        keywords: "identity session cache fingerprint rotate exit ip experimental",
-        footer: onOff(data.settings.egressIdentity === true),
+          "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. On by default; disable if the gateway rejects rotated identifiers.",
+        keywords: "identity session cache fingerprint rotate exit ip",
+        footer: onOff(data.settings.egressIdentity !== false),
         choice: true,
       },
     )
@@ -466,10 +476,12 @@ export function DialogLarpcodeSettings() {
       if (value === "profile") return void cycleProfile(direction)
       if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
       if (value === "autoReset") return void (await larpcode.update({ autoReset: current.settings.autoReset === false }))
+      if (value === "autoContinue")
+        return void (await larpcode.update({ autoContinue: current.settings.autoContinue === false }))
       if (value === "resumeAfterRotation")
         return void (await larpcode.update({ resumeAfterRotation: current.settings.resumeAfterRotation === false }))
       if (value === "egressIdentity")
-        return void (await larpcode.update({ egressIdentity: current.settings.egressIdentity !== true }))
+        return void (await larpcode.update({ egressIdentity: current.settings.egressIdentity === false }))
       if (value === "egress") {
         const next =
           current.settings.egress === "direct" ? "warp" : current.settings.egress === "warp" ? "tor" : "direct"

@@ -215,13 +215,18 @@ normal connection. Choose the route in **Settings → Network** or with
   When `opencode.ai`
   refuses a request for hitting its limit, auto-rotate can burn that exit IP,
   rotate the tunnel, and optionally retry the request after a successful
-  rotation (`resumeAfterRotation`, on by default). Rotations share a persisted
-  cap of 30 per hour across restarts. **Settings → Network** shows rotation
+  rotation (`resumeAfterRotation`, on by default). Auto-reset can send
+  synthetic `"continue"` prompts after resetting counters/rotating
+  (`autoContinue`, on by default; turn it off to reset and rotate without
+  automatic prompts). Rotations share a persisted cap of 30 per hour across
+  restarts, and **Rotate now** tries the larger rotation endpoint budget
+  (including default MASQUE Anycast endpoints) to seek a genuinely new exit
+  IP. **Settings → Network** shows rotation
   history, burned IPs, per-IP usage, and a per-request log; the server runs a
   15-second tunnel health watchdog and fails closed if the tunnel stops
-  answering. **Rotate request identity** is an experimental opt-in that rewrites
-  session/cache identifiers per exit IP; verify it against the live gateway
-  before relying on it. Direct mode keeps the rotation controls visible with a
+  answering. **Rotate request identity** is on by default and rewrites
+  session/cache identifiers per exit IP; disable it if the gateway rejects
+  rotated identifiers. Direct mode keeps the rotation controls visible with a
   note that there is no tunnel to rotate.
 - **Resilience and diagnostics:** WARP registration rotates through an endpoint
   pool with rate-limit backoff, a last-good profile cache, and a cross-process

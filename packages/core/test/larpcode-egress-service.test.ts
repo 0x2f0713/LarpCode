@@ -441,7 +441,7 @@ describe("Direct preemption of WARP startup and rotation", () => {
       const rotating = service.rotateEgress(undefined, { manual: true })
       await started
       expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "rotating" })
-      expect(captured).toMatchObject({ maxEndpointAttempts: 2, ipBefore: "203.0.113.5" })
+      expect(captured).toMatchObject({ maxEndpointAttempts: 8, ipBefore: "203.0.113.5" })
       expect(captured?.cancelled?.()).toBe(false)
 
       const began = Date.now()

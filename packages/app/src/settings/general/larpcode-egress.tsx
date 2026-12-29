@@ -102,6 +102,7 @@ type WarpProtocol = "masque" | "wireguard"
 type RotationSettings = {
   autoRotate: boolean
   autoReset: boolean
+  autoContinue: boolean
   autoRotateMaxPerHour: number
   resumeAfterRotation: boolean
   egressIdentity: boolean
@@ -155,6 +156,8 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
   return {
     autoRotate: typeof value?.autoRotate === "boolean" ? value.autoRotate : (fallback?.autoRotate ?? true),
     autoReset: typeof value?.autoReset === "boolean" ? value.autoReset : (fallback?.autoReset ?? true),
+    autoContinue:
+      typeof value?.autoContinue === "boolean" ? value.autoContinue : (fallback?.autoContinue ?? true),
     autoRotateMaxPerHour:
       typeof value?.autoRotateMaxPerHour === "number" ? value.autoRotateMaxPerHour : (fallback?.autoRotateMaxPerHour ?? 30),
     resumeAfterRotation:
@@ -162,7 +165,7 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
         ? value.resumeAfterRotation
         : (fallback?.resumeAfterRotation ?? true),
     egressIdentity:
-      typeof value?.egressIdentity === "boolean" ? value.egressIdentity : (fallback?.egressIdentity ?? false),
+      typeof value?.egressIdentity === "boolean" ? value.egressIdentity : (fallback?.egressIdentity ?? true),
     warpProtocol: protocol,
     warpUpstreamProxy:
       typeof value?.warpUpstreamProxy === "string"
@@ -1528,6 +1531,18 @@ export function SettingsNetwork() {
                             checked={rotation().autoReset}
                             disabled={page.rotationBusy}
                             onChange={(checked) => void updateRotation({ autoReset: checked })}
+                          />
+                        </SettingsRow>
+                        <SettingsRow
+                          title={t("settings.network.rotation.autoContinue")}
+                          description={t("settings.network.rotation.autoContinue.description")}
+                        >
+                          <Switch
+                            data-action="settings-network-auto-continue"
+                            aria-label={t("settings.network.rotation.autoContinue")}
+                            checked={rotation().autoContinue}
+                            disabled={page.rotationBusy}
+                            onChange={(checked) => void updateRotation({ autoContinue: checked })}
                           />
                         </SettingsRow>
                         <SettingsRow

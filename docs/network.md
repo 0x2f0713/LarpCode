@@ -160,7 +160,10 @@ supports bridge lines with pluggable transports: `obfs4`, `snowflake`,
   proxy. Leave empty to use no upstream proxy.
 - **Custom endpoints** (`warpEndpoints` in `larpcode-settings.json`, or
   `LARPCODE_WARP_ENDPOINTS`): up to 16 `host:port` entries replacing the
-  default anycast pool (WireGuard) and tried in order for MASQUE setup/rotation.
+  default anycast pool (WireGuard and a MASQUE HTTPS default list) and tried
+  in order for setup/rotation. Rotation uses a larger endpoint budget than
+  setup (`8` attempts where candidates exist) so **Rotate now** can move past
+  rejected/same-IP exits instead of stopping after the first two endpoints.
   Hostname entries are skipped for MASQUE because usque's config takes IP
   endpoints; IPv4 and bracketed IPv6 entries are supported. MASQUE rewrites a
   per-attempt copy of the usque config (`endpoint_v4`, `endpoint_v6`,
@@ -270,6 +273,16 @@ only in WARP or Tor mode), and **Copy debug report** (copies the redacted
 diagnostics report). There is no `fallbackModel`/`askOnPoolLimit` setting and
 no automatic retry or model switch. The **LarpCode** provider's **Kilo
 Free** model is a separate built-in provider and is only used when selected.
+
+**Compaction and project instructions.** Automatic compaction intentionally
+omits instruction files from its summary and treats earlier checkpoints as
+historical context. `larpcode-auto-agents` therefore reloads the active
+instructions on every context, compaction, and generate hook: with Auto JB
+enabled/skipped it re-injects the active Auto JB profile, and with Auto JB off
+it re-reads the workspace `AGENTS.md` and appends it as a tagged
+`<project-agents-md>` system part. When Auto JB replaces project instructions
+the project blocks are stripped from the discovery metadata so they do not
+duplicate or conflict. Failures are logged and never block a request.
 
 **Auto JB on free models.** Because injected instructions add tokens to every
 request on a pool whose quota is shared, Auto JB skips free models by default
@@ -469,9 +482,12 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
      again; `same_ip` counts as still limited; `unknown`, `failed`, `retry`,
      `stopped`, or a rotation failure stops the loop. The wave still sends
      `"continue"` even when the limit remains after the last attempt;
-  3. prompts `"continue"` into the triggering session and each active root
-     session (walking `parentID` to the root, never prompting probe sessions)
-     after waiting up to 5 seconds for the triggering sessions to settle.
+  3. when `autoContinue` is enabled (the default), prompts `"continue"` into
+     the triggering session and each active root session (walking `parentID`
+     to the root, never prompting probe sessions) after waiting up to 5
+     seconds for the triggering sessions to settle. With `autoContinue`
+     disabled the counters reset and rotation still run, but no synthetic
+     `"continue"` prompts are sent and the log records `continues=off`.
   Wave guards: one in-flight wave at a time, wave cooldown 5 seconds, at most
   120 waves per 10-minute rolling window, at most 32 participants per wave,
   and parent-walk depth capped at 16. There is no per-session time cooldown:
@@ -490,6 +506,11 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   selected mode is WARP or Tor — LarpCode burns the current exit IP, rotates in
   the background, and records the outcome. Hitting the hourly cap lets the
   refusal pass through and records a rate-limited rotation entry.
+- **Auto-continue** (`autoContinue: true` by default;
+  `LARPCODE_AUTO_CONTINUE`) controls only the synthetic `"continue"` prompts
+  sent after an auto-reset wave. Disable it to reset local counters and rotate
+  the tunnel without automatically prompting chats; `autoReset`, manual rotate,
+  and the legacy `resumeAfterRotation` retry below remain independent.
 - **Resume after rotation** (`resumeAfterRotation: true` by default;
   `LARPCODE_RESUME_AFTER_ROTATION`) is the legacy retry: it retries the refused
   model request once after a successful rotation that produced a new IP. It
@@ -498,12 +519,12 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   where the refused request shows its error and the next request uses the new
   exit. It is inactive while `autoReset` is on (the `"continue"` prompt drives
   recovery instead).
-- **Rotate request identity** (`egressIdentity: false` by default;
+- **Rotate request identity** (`egressIdentity: true` by default;
   `LARPCODE_EGRESS_IDENTITY`) rewrites session headers and cache keys into
   shape-valid identifiers derived from the current exit-IP epoch, so a rotated
-  exit looks like a fresh client to the gateway. This is experimental and must
-  be verified against the live gateway before relying on it; it stays off
-  unless explicitly enabled.
+  exit looks like a fresh client to the gateway. Disable it in settings or via
+  the environment if the gateway rejects rotated identifiers; when off, the
+  request shape stays stock.
 - Direct mode has no tunnel to rotate, but its rotation controls stay visible
   with a note explaining that. A rotation request in Direct fails with `mode`
   ("Direct mode has no tunnel to rotate.").
@@ -699,8 +720,9 @@ renderer.
 Settings are read from `larpcode-settings.json` in the LarpCode data directory
 with environment overrides: `LARPCODE_EGRESS`, legacy `LARPCODE_FORCE_TOR`
 (`true` → Tor, `false` → WARP), `LARPCODE_WARP_PROTOCOL` (`masque` by
-default, or `wireguard`), `LARPCODE_AUTO_ROTATE`,
-`LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`, `LARPCODE_RESUME_AFTER_ROTATION`,
+default, or `wireguard`), `LARPCODE_AUTO_ROTATE`, `LARPCODE_AUTO_RESET`,
+`LARPCODE_AUTO_CONTINUE`, `LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`,
+`LARPCODE_RESUME_AFTER_ROTATION`,
 `LARPCODE_EGRESS_IDENTITY`, `LARPCODE_TOR_BRIDGES`,
 `LARPCODE_TOR_BRIDGES_FILE`, `LARPCODE_WARP_UPSTREAM_PROXY`, and
 `LARPCODE_WARP_ENDPOINTS`. The UI uses the exact copy:
