@@ -145,6 +145,7 @@ let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
 let watchdogMode: EgressMode | undefined
 let watchdogKey: string | undefined
+let watchdogKeySince = 0
 let watchdogRunning = false
 let watchdogRouteCheckedAt = 0
 const WATCHDOG_ROUTE_INTERVAL_MS = 60_000
@@ -201,11 +202,16 @@ function errorMessage(error: unknown): string {
 
 export const WATCHDOG_INTERVAL_MS = 15_000
 export const WATCHDOG_FAILURE_THRESHOLD = 3
+// A freshly observed tunnel does not count watchdog misses for this long.
+export const WATCHDOG_GRACE_MS = 60_000
+// Mirrors TRACE_ATTEMPT_TIMEOUT_MS in @opencode/util/larpcode-warp (not exported there).
+const WATCHDOG_WARP_PROBE_TIMEOUT_MS = 8_000
 
 function resetWatchdogProgress(): void {
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
+  watchdogKeySince = 0
   watchdogRouteCheckedAt = 0
 }
 
@@ -1024,13 +1030,18 @@ export async function watchdogTick(): Promise<void> {
     if (watchdogMode !== snapshot.mode || watchdogKey !== key) {
       watchdogMode = snapshot.mode
       watchdogKey = key
+      watchdogKeySince = Date.now()
       watchdogFailures = 0
     }
     if (captured.mode === "warp") {
-      const trace = await probeWarpTrace(captured.httpUrl!, 5_000)
+      const trace = await probeWarpTrace(captured.httpUrl!, WATCHDOG_WARP_PROBE_TIMEOUT_MS)
       const current = getEgressSnapshot()
       if (!matchesWatchdogTunnel(captured, current)) return
       if (!trace.ok) {
+        if (Date.now() - watchdogKeySince < WATCHDOG_GRACE_MS) {
+          writeDiag(`[egress] watchdog warp probe failed during grace window (not counted): ${trace.error}`)
+          return
+        }
         watchdogFailures += 1
         writeDiag(
           `[egress] watchdog warp probe failed (${watchdogFailures}/${WATCHDOG_FAILURE_THRESHOLD}): ${trace.error}`,
@@ -1870,6 +1881,11 @@ export async function shutdownEgressService(): Promise<void> {
 }
 
 /** Test seam: reset internal lifecycle state without touching processes. */
+/** Test-only: pretend the watched tunnel has been up longer than the grace window. */
+export function _ageWatchdogTunnelForTests(): void {
+  watchdogKeySince -= WATCHDOG_GRACE_MS + 1
+}
+
 export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {}): void {
   stopEgressWatchdog()
   ownerValue = undefined
@@ -1887,6 +1903,7 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
+  watchdogKeySince = 0
   watchdogRunning = false
   watchdogRouteCheckedAt = 0
   operations = { ...defaultOperations, ...overrides }

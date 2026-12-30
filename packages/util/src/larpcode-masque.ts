@@ -20,6 +20,7 @@ import * as LarpcodeSettings from "./larpcode-settings.js"
 import { missingAssetMessage, resolveAsset, USQUE_VERSION } from "./larpcode-egress-manifest.js"
 import {
   cleanupStalePid,
+  foreignLiveOwnerPid,
   readPidRecord,
   removePidFile,
   spawnSupervisor,
@@ -922,6 +923,11 @@ export async function setupMasque(options: WarpSetupOptions = {}): Promise<WarpS
 export async function stopMasque(owner = "default"): Promise<void> {
   const dir = warpStateDir(owner)
   const pidFile = join(dir, PID_FILE)
+  const live = foreignLiveOwnerPid(pidFile)
+  if (live) {
+    writeDiag(`[masque] keep tunnel owner=${live} requested-by=${process.pid} dir-owner=${owner}`)
+    return
+  }
   await stopSupervisedPid(pidFile)
   removePidFile(pidFile)
   writeDiag(`[masque] stopped owner=${owner}`)

@@ -1217,6 +1217,7 @@ describe("egress watchdog", () => {
     }) as unknown as typeof fetch)
 
     await service.watchdogTick()
+    service._ageWatchdogTunnelForTests()
     await service.watchdogTick()
     expect(state.getEgressSnapshot().phase).toBe("ready")
 
@@ -1788,6 +1789,26 @@ describe("egress watchdog generation guards", () => {
     expect(stops).toEqual({ warp: 1, masque: 1, tor: 1 })
   })
 
+  test("a freshly ready WARP tunnel is not torn down by probe failures inside the grace window", async () => {
+    state.setRawFetch((async () => new Response("error", { status: 502 })) as unknown as typeof fetch)
+    const stops = { warp: 0, masque: 0, tor: 0 }
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stops.warp += 1
+      },
+      stopMasque: async () => {
+        stops.masque += 1
+      },
+      stopTor: async () => {
+        stops.tor += 1
+      },
+    })
+    state.setEgressSnapshot(warpSnapshot)
+    for (let i = 0; i < 5; i += 1) await service.watchdogTick()
+    expect(state.getEgressSnapshot().phase).toBe("ready")
+    expect(stops).toEqual({ warp: 0, masque: 0, tor: 0 })
+  })
+
   test("resets consecutive watchdog failures when the tunnel URL changes", async () => {
     state.setRawFetch((async () => new Response("error", { status: 502 })) as unknown as typeof fetch)
     const stops = { warp: 0, masque: 0, tor: 0 }
@@ -1804,6 +1825,7 @@ describe("egress watchdog generation guards", () => {
     })
     state.setEgressSnapshot(warpSnapshot)
     await service.watchdogTick()
+    service._ageWatchdogTunnelForTests()
     await service.watchdogTick()
     expect(state.getEgressSnapshot().phase).toBe("ready")
     expect(stops).toEqual({ warp: 0, masque: 0, tor: 0 })
@@ -1815,10 +1837,12 @@ describe("egress watchdog generation guards", () => {
       warp: { httpUrl: "http://u:p@127.0.0.1:42001", socksUrl: "socks5://u:p@127.0.0.1:42002" },
     })
     await service.watchdogTick()
+    service._ageWatchdogTunnelForTests()
     await service.watchdogTick()
     expect(state.getEgressSnapshot().phase).toBe("ready")
     expect(stops).toEqual({ warp: 0, masque: 0, tor: 0 })
 
+    await service.watchdogTick()
     await service.watchdogTick()
     expect(state.getEgressSnapshot()).toMatchObject({
       mode: "warp",
@@ -1851,6 +1875,8 @@ describe("egress watchdog generation guards", () => {
     })
     state.setEgressSnapshot(warpSnapshot)
 
+    await service.watchdogTick()
+    service._ageWatchdogTunnelForTests()
     await service.watchdogTick()
     await service.watchdogTick()
     const thresholdTick = service.watchdogTick()
