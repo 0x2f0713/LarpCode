@@ -18,16 +18,10 @@
     "path": "/v1/chat/completions",
     "query": "",
     "headers": {
-      "content-type": "application/json",
-      "x-opencode-project": "global",
-      "x-opencode-session": "ses_parity_fixed_session_id",
-      "x-opencode-session-id": "ses_parity_fixed_session_id",
-      "x-session-affinity": "ses_parity_fixed_session_id",
-      "x-session-id": "ses_parity_fixed_session_id"
+      "content-type": "application/json"
     },
     "identityHeaders": {
-      "user-agent": "opencode/stable/2.3.0/cli",
-      "x-opencode-client": "cli"
+      "user-agent": "Bun/1.4.4"
     },
     "body": {
       "max_completion_tokens": 32000,
