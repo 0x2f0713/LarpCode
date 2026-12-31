@@ -105,8 +105,14 @@ function render(report: Report, cliPath: string) {
   lines.push(
     "",
     "LARPCODE",
-    row("autoRotate", `${onOff(larpcode.settings.autoRotate)} (${larpcode.sources.autoRotate})`),
-    row("autoReset", `${onOff(larpcode.settings.autoReset)} (${larpcode.sources.autoReset})`),
+    row(
+      "autoRecover",
+      `${onOff(LarpcodeSettings.autoRecoveryEnabled(larpcode.settings))} (autoReset: ${onOff(
+        larpcode.settings.autoReset,
+      )}/${larpcode.sources.autoReset}, autoRotate: ${onOff(larpcode.settings.autoRotate)}/${
+        larpcode.sources.autoRotate
+      })`,
+    ),
     row("autoContinue", onOff(larpcode.settings.autoContinue)),
     row("egressIdentity", onOff(larpcode.settings.egressIdentity)),
     row("fingerprintRotation", onOff(larpcode.settings.fingerprintRotation)),

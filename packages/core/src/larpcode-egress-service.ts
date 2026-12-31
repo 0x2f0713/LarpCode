@@ -37,6 +37,7 @@ import {
   rotationHistory,
 } from "@opencode/util/larpcode-egress-history"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
+import { bumpEgressIdentityGeneration } from "@opencode/util/larpcode-identity-epoch"
 import { rotateFingerprint } from "@opencode/util/larpcode-fingerprint"
 import {
   decideRoute,
@@ -709,10 +710,11 @@ export function readinessEgress(): EgressReadiness {
       {
         id: "autoRotate",
         ok: true,
-        label: "Auto-rotate",
-        detail: settings.autoRotate
-          ? `On · ${settings.autoRotateMaxPerHour}/hour cap${settings.autoContinue ? " · continues after recovery" : ""}`
-          : "Off",
+        label: "Automatic recovery",
+        detail:
+          settings.autoReset || settings.autoRotate
+            ? `On · rotates up to ${settings.autoRotateMaxPerHour}/hour${settings.autoContinue ? " · continues chats" : ""}`
+            : "Off",
       },
     )
   }
@@ -1716,6 +1718,39 @@ export type RotateEgressOptions = {
    * and endpoint candidates without registering a fresh identity.
    */
   readonly recovery?: boolean
+}
+
+/**
+ * Advance everything a confirmed free-limit refusal should make fresh before
+ * the next attempt. WARP can rotate and return the same exit IP, so identity
+ * must not depend only on the IP changing. The persisted per-exit generation
+ * changes the session/cache hash epoch; fingerprint rotation (when enabled)
+ * selects a new curl-impersonate TLS profile even on the same address.
+ */
+export function refreshIdentityForLimit(now = Date.now()): {
+  readonly ip: string | undefined
+  readonly generation: number
+  readonly fingerprintRotated: boolean
+} {
+  const snapshot = getEgressSnapshot()
+  const ip = snapshot.exitIp
+  const generation = bumpEgressIdentityGeneration(ip, now)
+  let fingerprintRotated = false
+  if (LarpcodeSettings.resolved().fingerprintRotation) {
+    const result = rotateFingerprint()
+    if ("error" in result) {
+      writeDiag(`[egress] limit fingerprint rotate failed: ${result.error}`)
+    } else {
+      fingerprintRotated = true
+      writeDiag(
+        `[egress] limit fingerprint rotated nonce=${result.nonce.slice(0, 12)} client=${result.clientLabel} exit=${ip ?? "unknown"}`,
+      )
+    }
+  }
+  writeDiag(
+    `[egress] limit identity refresh ip=${ip ?? "none"} generation=${generation} fingerprint=${fingerprintRotated ? "rotated" : "kept"}`,
+  )
+  return { ip, generation, fingerprintRotated }
 }
 
 /**

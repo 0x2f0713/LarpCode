@@ -5,14 +5,7 @@ import {
   EGRESS_PROXY_STATUS_CHANNEL,
   type EgressProxyPublic,
 } from "../../shared/egress-proxy"
-
-type LoginListener = (
-  event: { preventDefault(): void },
-  webContents: unknown,
-  details: unknown,
-  authInfo: { isProxy: boolean; host: string; port: number },
-  callback: (username?: string, password?: string) => void,
-) => void
+import { electronMock, electronMockState } from "../../../test/electron-mock"
 
 type FakeWindow = {
   destroyed: boolean
@@ -21,41 +14,7 @@ type FakeWindow = {
   webContents: { send(channel: string, value: EgressProxyPublic): void }
 }
 
-const windows: FakeWindow[] = []
-const appListeners = new Map<string, Set<LoginListener>>()
-const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>()
-const proxyCalls: Array<Record<string, unknown>> = []
-type FakeNotification = {
-  readonly title: string
-  readonly body: string
-  shown: boolean
-  readonly listeners: Map<string, () => void>
-}
-const notifications: FakeNotification[] = []
-class FakeNotification {
-  static isSupported() {
-    return true
-  }
-  readonly title: string
-  readonly body: string
-  shown = false
-  readonly listeners = new Map<string, () => void>()
-  constructor(options: { title?: string; body?: string }) {
-    this.title = options.title ?? ""
-    this.body = options.body ?? ""
-    notifications.push(this)
-  }
-  on(event: string, listener: () => void) {
-    this.listeners.set(event, listener)
-  }
-  show() {
-    this.shown = true
-  }
-}
-let setProxyImpl: (config: Record<string, unknown>) => Promise<void> = async (config) => {
-  proxyCalls.push(config)
-}
-let resolveProxyResult = "DIRECT"
+const { windows, appListeners, ipcHandlers, proxyCalls, notifications } = electronMockState
 
 function emitLogin(authInfo: { isProxy: boolean; host: string; port: number }) {
   let prevented = false
@@ -73,36 +32,7 @@ function emitLogin(authInfo: { isProxy: boolean; host: string; port: number }) {
   return { prevented, credentials }
 }
 
-mock.module("electron", () => ({
-  app: {
-    on: (event: string, listener: LoginListener) => {
-      const set = appListeners.get(event) ?? new Set()
-      set.add(listener)
-      appListeners.set(event, set)
-    },
-    off: (event: string, listener: LoginListener) => {
-      appListeners.get(event)?.delete(listener)
-    },
-  },
-  BrowserWindow: {
-    getAllWindows: () => windows,
-  },
-  ipcMain: {
-    handle: (channel: string, handler: (...args: unknown[]) => unknown) => {
-      ipcHandlers.set(channel, handler)
-    },
-    removeHandler: (channel: string) => {
-      ipcHandlers.delete(channel)
-    },
-  },
-  Notification: FakeNotification,
-  session: {
-    defaultSession: {
-      setProxy: (config: Record<string, unknown>) => setProxyImpl(config),
-      resolveProxy: async () => resolveProxyResult,
-    },
-  },
-}))
+mock.module("electron", () => electronMock)
 
 const SidecarCredentials = await import("./sidecar-credentials")
 const { startEgressProxy } = await import("./egress-proxy")
@@ -148,10 +78,10 @@ beforeEach(() => {
   proxyCalls.length = 0
   notifications.length = 0
   fetchCalls.length = 0
-  setProxyImpl = async (config) => {
+  electronMockState.setProxyImpl = async (config) => {
     proxyCalls.push(config)
   }
-  resolveProxyResult = "DIRECT"
+  electronMockState.resolveProxyResult = "DIRECT"
   fetchHandler = () => Response.json({ ok: true, state: { mode: "direct", phase: "off" } })
   SidecarCredentials.set({ ...SIDECAR })
 })
@@ -322,7 +252,7 @@ describe("desktop egress proxy driver", () => {
   })
 
   test("fails closed while WARP starts or fails, reads client credentials only when ready, and restores a system proxy", async () => {
-    resolveProxyResult = "PROXY 10.0.0.1:8080"
+    electronMockState.resolveProxyResult = "PROXY 10.0.0.1:8080"
     let state: Record<string, unknown> = warpState("starting", { step: "Starting WARP" })
     await startWithRoutes({ state: () => state })
 
@@ -496,7 +426,7 @@ describe("desktop egress proxy driver", () => {
 
   test("reports setProxy failures with localized copy and retries only after an explicit retry", async () => {
     let fail = true
-    setProxyImpl = async (config) => {
+    electronMockState.setProxyImpl = async (config) => {
       proxyCalls.push(config)
       if (fail && config.mode === "fixed_servers" && String(config.proxyRules).includes("43123")) {
         throw new Error("boom")

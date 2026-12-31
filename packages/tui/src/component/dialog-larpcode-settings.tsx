@@ -337,14 +337,18 @@ export function DialogLarpcodeSettings() {
 
     result.push(
       {
-        title: "Auto reset",
+        title: "Automatic-recovery",
         category: "Network",
         value: "autoReset",
-        description: `When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send "continue" to the triggering session and active root sessions. Master switch for automatic recovery.${
-          data.sources.autoReset ? sourceNote(data.sources.autoReset) : ""
-        }`,
-        keywords: "auto reset free usage limit continue counters rotate recovery",
-        footer: onOff(data.settings.autoReset !== false),
+        description: `${
+          mode === "direct" ? "Direct mode has no tunnel to rotate; counters and chats are still recovered. " : ""
+        }One switch for auto-reset and auto-rotate. When opencode.ai returns a free-usage limit error, reset local usage counters, rotate the exit IP when a tunnel is active, and continue affected chats if enabled below.${sourceNote(
+          data.sources.autoReset && data.sources.autoReset !== "default"
+            ? data.sources.autoReset
+            : data.sources.autoRotate,
+        )}`,
+        keywords: "automatic recovery auto reset rotate free usage limit continue counters rotate recovery rotation",
+        footer: onOff(data.settings.autoReset !== false || data.settings.autoRotate !== false),
         choice: true,
       },
       {
@@ -352,24 +356,11 @@ export function DialogLarpcodeSettings() {
         category: "Network",
         value: "autoContinue",
         description:
-          "When auto-reset or legacy rotation recovers a usage limit, send a synthetic \"continue\" prompt or retry the refused request after a successful rotation. Turn off to reset counters and rotate without continuing chats.",
+          "When automatic recovery resets counters or rotates the exit IP, send a synthetic \"continue\" prompt to affected chats. Turn off to reset counters and rotate without continuing chats.",
         keywords: "continue auto reset prompt resume rotation limit",
         footer: onOff(
           data.settings.autoContinue !== false && data.settings.resumeAfterRotation !== false,
         ),
-        choice: true,
-      },
-      {
-        title: "Auto-rotate",
-        category: "Network",
-        value: "autoRotate",
-        description: `${
-          mode === "direct" ? "Direct mode has no tunnel to rotate; this applies after switching to WARP or Tor. " : ""
-        }Rotate the wire identity when an opencode.ai limit refusal lands. Kilo Free requests are never rotated.${sourceNote(
-          data.sources.autoRotate,
-        )}`,
-        keywords: "auto rotate rotation fingerprint warp tor quota limit",
-        footer: onOff(data.settings.autoRotate),
         choice: true,
       },
       {
@@ -476,8 +467,14 @@ export function DialogLarpcodeSettings() {
       if (value === "autoJb") return void toggleAutoJb()
       if (value === "autoJbFreeModels") return void toggleAutoJbFreeModels()
       if (value === "profile") return void cycleProfile(direction)
-      if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
-      if (value === "autoReset") return void (await larpcode.update({ autoReset: current.settings.autoReset === false }))
+      if (value === "autoReset") {
+        const enabled = current.settings.autoReset !== false || current.settings.autoRotate !== false
+        return void (await larpcode.update({ autoReset: !enabled, autoRotate: !enabled }))
+      }
+      if (value === "autoRotate") {
+        const enabled = current.settings.autoReset !== false || current.settings.autoRotate !== false
+        return void (await larpcode.update({ autoReset: !enabled, autoRotate: !enabled }))
+      }
       if (value === "autoContinue") {
         const enabled =
           current.settings.autoContinue !== false && current.settings.resumeAfterRotation !== false

@@ -92,6 +92,13 @@ describe("LarpCode settings", () => {
     })
   })
 
+  test("single automatic-recovery switch reports on when either legacy flag is on", () => {
+    expect(settings.autoRecoveryEnabled({ autoReset: true, autoRotate: true })).toBe(true)
+    expect(settings.autoRecoveryEnabled({ autoReset: true, autoRotate: false })).toBe(true)
+    expect(settings.autoRecoveryEnabled({ autoReset: false, autoRotate: true })).toBe(true)
+    expect(settings.autoRecoveryEnabled({ autoReset: false, autoRotate: false })).toBe(false)
+  })
+
   test("autoReset defaults on, persists, and is overridden by the environment", () => {
     expect(settings.resolved().autoReset).toBe(true)
     expect(settings.sources().autoReset).toBe("default")

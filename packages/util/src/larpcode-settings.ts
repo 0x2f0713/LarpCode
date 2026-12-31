@@ -71,6 +71,16 @@ export type Resolved = {
 
 export type Patch = Partial<Resolved>
 
+/**
+ * One user-facing switch for automatic limit handling. The settings file keeps
+ * `autoReset` (counters/resume recovery) and `autoRotate` (rotation permission
+ * and legacy recovery) separately for backwards compatibility, but the UI and
+ * CLI present them together: either flag on means automatic recovery is on.
+ */
+export function autoRecoveryEnabled(settings: Pick<Resolved, "autoReset" | "autoRotate">): boolean {
+  return settings.autoReset || settings.autoRotate
+}
+
 export const Defaults: Resolved = {
   autoRotate: true,
   autoReset: true,

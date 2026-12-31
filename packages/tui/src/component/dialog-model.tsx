@@ -13,7 +13,7 @@ import { modelPreferenceKey } from "../model-preference"
 import { useLocation } from "../context/location"
 import { useNewDesigns } from "../config"
 import { DialogFreeModels } from "./dialog-model-free"
-import { FavoriteMarker, isFreeModel, prioritizeFavorites, sortModelOptions } from "./model-options"
+import { FavoriteMarker, isFreeModel, LARPCODE_GROUP_LABEL, prioritizeFavorites, sortModelOptions } from "./model-options"
 import { Spinner } from "./spinner"
 
 const signInDefaults = new Map([["google-ai-plan", { modelID: "gemini-4-hydrogen", variant: "high" }]])
@@ -96,7 +96,10 @@ function DialogConnectedModels(props: {
   }
   // OpenCode's own free models get their own group at the end of the list instead of joining "OpenCode".
   const freeGroup = (model: ModelInfo) =>
-    newDesigns() && !props.integrationID && model.providerID === "opencode" && isFreeModel(model)
+    newDesigns() &&
+    !props.integrationID &&
+    (model.providerID === "opencode" || model.providerID === "larpcode") &&
+    isFreeModel(model)
 
   const connected = useConnected()
   const providers = createMemo(
@@ -137,8 +140,21 @@ function DialogConnectedModels(props: {
             providerName: provider?.name ?? model.providerID,
             title: model.name,
             releaseDate: model.time.released,
-            description: newDesigns() ? undefined : favorite ? "(Favorite)" : undefined,
-            category: connected() ? (freeGroup(model) ? "Free" : (provider?.name ?? model.providerID)) : undefined,
+            description:
+              model.providerID === "larpcode"
+                ? LARPCODE_GROUP_LABEL
+                : newDesigns()
+                  ? undefined
+                  : favorite
+                    ? "(Favorite)"
+                    : undefined,
+            category: connected()
+              ? model.providerID === "larpcode"
+                ? LARPCODE_GROUP_LABEL
+                : freeGroup(model)
+                  ? "Free"
+                  : (provider?.name ?? model.providerID)
+              : undefined,
             footer: trailing(model, favorite),
             // Search results name the provider inline. The trailing slot keeps the favorite marker instead of
             // falling back to the provider name.
@@ -216,7 +232,8 @@ function DialogConnectedModels(props: {
     return [
       ...favoriteOptions,
       ...recentOptions,
-      ...listed.filter((option) => option.category !== "Free"),
+      ...listed.filter((option) => option.category !== "Free" && option.category !== LARPCODE_GROUP_LABEL),
+      ...listed.filter((option) => option.category === LARPCODE_GROUP_LABEL),
       ...listed.filter((option) => option.category === "Free"),
     ]
   })

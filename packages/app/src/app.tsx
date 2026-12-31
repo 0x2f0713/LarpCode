@@ -1,4 +1,7 @@
 import "@/index.css"
+import "@/larpcode-brand.css"
+import "@/larpcode-studio.css"
+import { LarpcodeThemeProvider } from "@/larpcode-theme-provider"
 import { VoiceProvider } from "@/voice/context"
 import { VoiceOverlay } from "@/voice/composer"
 import { DialogProvider } from "@opencode/ui/context/dialog"
@@ -75,9 +78,10 @@ export function AppBaseProviders(
 
   return (
     <MetaProvider>
-      <Title>OpenCode</Title>
+      <Title>LarpCode</Title>
       <Font />
       <ThemeProvider onThemeApplied={(mode, scheme) => props.onThemeApplied?.(mode, scheme)}>
+        <LarpcodeThemeProvider />
         <LanguageProvider locale={props.locale} onNativeTranslations={props.onNativeTranslations}>
           <UiI18nBridge>
             <ErrorBoundary

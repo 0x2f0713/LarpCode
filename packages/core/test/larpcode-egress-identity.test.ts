@@ -1,7 +1,18 @@
-import { afterEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { LarpcodeEgressIdentityPlugin } from "@opencode/core/plugin/larpcode-egress-identity"
-import { resetEgressSnapshot, setEgressSnapshot } from "@opencode/util/larpcode-egress-state"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "larpcode-egress-identity-test-"))
+const savedXdg = process.env.XDG_DATA_HOME
+process.env.XDG_DATA_HOME = root
+
+const { LarpcodeEgressIdentityPlugin } = await import("@opencode/core/plugin/larpcode-egress-identity")
+const { resetEgressSnapshot, setEgressSnapshot } = await import("@opencode/util/larpcode-egress-state")
+const { bumpEgressIdentityGeneration, resetEgressIdentityGenerationsForTests } = await import(
+  "@opencode/util/larpcode-identity-epoch"
+)
 
 const savedEnv = {
   egressIdentity: process.env.LARPCODE_EGRESS_IDENTITY,
@@ -14,6 +25,13 @@ afterEach(() => {
   if (savedEnv.providers === undefined) delete process.env.LARPCODE_EGRESS_PROVIDERS
   else process.env.LARPCODE_EGRESS_PROVIDERS = savedEnv.providers
   resetEgressSnapshot()
+  resetEgressIdentityGenerationsForTests()
+})
+
+afterAll(() => {
+  if (savedXdg === undefined) delete process.env.XDG_DATA_HOME
+  else process.env.XDG_DATA_HOME = savedXdg
+  fs.rmSync(root, { recursive: true, force: true })
 })
 
 type Handler = (event: unknown) => Effect.Effect<void, never, never>
@@ -174,7 +192,24 @@ describe("egress identity plugin", () => {
     expect(secondEvent.request).toBe(second)
   })
 
-  test("keeps ids stable on the same exit IP across limit responses and same-IP rotations, and rotates them on a new exit IP", async () => {
+  test("rotates same-IP ids when a confirmed limit advances the persisted generation", async () => {
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
+    const plugin = await install()
+    const first = modelEvent({ "x-opencode-session-id": raw })
+    await plugin.run("model.request", first)
+    const firstHashed = first.headers["x-opencode-session-id"]
+
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5")
+    expect(bumpEgressIdentityGeneration("203.0.113.5", 200)).toBe(1)
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5\u0000g1")
+
+    const afterLimit = modelEvent({ "x-opencode-session-id": raw })
+    await plugin.run("model.request", afterLimit)
+    expect(afterLimit.headers["x-opencode-session-id"]).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    expect(afterLimit.headers["x-opencode-session-id"]).not.toBe(firstHashed)
+  })
+
+  test("keeps ids stable on the same exit IP across same-IP rotations, and rotates them on a new exit IP", async () => {
     setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
     const plugin = await install()
     const first = modelEvent({ "x-opencode-session-id": raw })

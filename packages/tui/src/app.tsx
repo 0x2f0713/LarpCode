@@ -56,6 +56,9 @@ import { PluginRouteMissing } from "./component/plugin-route-missing"
 import { EditorContextProvider } from "./context/editor"
 import { useEvent } from "./context/event"
 import { ClientProvider, useClient } from "./context/client"
+import { LarpcodeProvider } from "./context/larpcode"
+import { LarpcodeButton, LARPCODE_BUTTON_WIDTH } from "./component/larpcode-button"
+import { DialogLarpcodeSettings } from "./component/dialog-larpcode-settings"
 import { StartupLoading } from "./component/startup-loading"
 import { DevToolsBar } from "./component/devtools-bar"
 import { Reconnecting } from "./component/reconnecting"
@@ -418,8 +421,9 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                               service={service}
                                               reconnectDelay={input.reconnectDelay}
                                             >
-                                              <PermissionProvider>
-                                                <DataProvider directory={directory}>
+                                              <LarpcodeProvider>
+                                                <PermissionProvider>
+                                                  <DataProvider directory={directory}>
                                                   <LocationProvider>
                                                     <SessionTabsProvider>
                                                       <SessionTerminalsProvider>
@@ -464,7 +468,8 @@ export const run = Effect.fn("Tui.run")(function* (input: TuiInput) {
                                                     </SessionTabsProvider>
                                                   </LocationProvider>
                                                 </DataProvider>
-                                              </PermissionProvider>
+                                                </PermissionProvider>
+                                              </LarpcodeProvider>
                                             </ClientProvider>
                                           </RouteProvider>
                                         </ToastProvider>
@@ -669,23 +674,23 @@ function App() {
     if (!terminalTitleEnabled()) return
 
     if (route.data.type === "home") {
-      setTerminalTitle(renderer, "OpenCode")
+      setTerminalTitle(renderer, "LarpCode")
       return
     }
 
     if (route.data.type === "session") {
       const title = session?.title
       if (!title || isFallbackTitle(title)) {
-        setTerminalTitle(renderer, "OpenCode")
+        setTerminalTitle(renderer, "LarpCode")
         return
       }
 
-      setTerminalTitle(renderer, `OC | ${title.length > 40 ? title.slice(0, 37) + "…" : title}`)
+      setTerminalTitle(renderer, `LC | ${title.length > 40 ? title.slice(0, 37) + "…" : title}`)
       return
     }
 
     if (route.data.type === "plugin") {
-      setTerminalTitle(renderer, `OC | ${route.data.name}`)
+      setTerminalTitle(renderer, `LC | ${route.data.name}`)
     }
   })
 
@@ -1069,6 +1074,16 @@ function App() {
           ]
         : []),
       {
+        name: "larpcode.settings",
+        title: "LarpCode settings",
+        suggested: true,
+        slash: { name: "larpcode:settings" },
+        run: () => {
+          dialog.replace(() => <DialogLarpcodeSettings />)
+        },
+        category: "System",
+      },
+      {
         name: "opencode.settings",
         title: "Open settings",
         suggested: true,
@@ -1091,7 +1106,7 @@ function App() {
         ? [
             {
               name: "opencode.update",
-              title: "Update OpenCode",
+              title: "Update LarpCode",
               slash: { name: "update" },
               run: () => updater.open?.("manual"),
               category: "System",
@@ -1480,7 +1495,7 @@ function App() {
           <Show when={plugins.ready()}>
             <box flexGrow={1} minHeight={0} flexDirection="column">
               <Show when={tabsVisible() && !tabsVertical()}>
-                <SessionTabs />
+                <SessionTabs right={<LarpcodeButton />} rightWidth={LARPCODE_BUTTON_WIDTH} />
               </Show>
               <Switch>
                 <Match when={route.data.type === "home"}>

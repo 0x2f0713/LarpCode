@@ -27,6 +27,7 @@ import { createPanelMotion, guardClosingFocus, panelOpacity, setPanelResizing } 
 import { createSidebarPeek } from "@/shell/sidebar-peek"
 import { windowDragEnabled } from "@/session/header/drag-area"
 import { useLayout } from "@/shell/state/layout"
+import { LarpcodeSidebar, LarpcodeSidebarDrawer } from "@/larpcode-shell"
 
 type SidebarPose = { closed: number; peek: number | undefined }
 
@@ -138,6 +139,7 @@ function MainShell(props: ParentProps) {
   const dialog = useDialog()
   const layout = useLayout()
   const mobile = createMediaQuery("(max-width: 767px)")
+  const compact = createMediaQuery("(max-width: 899px)")
 
   createTipToasts()
 
@@ -147,13 +149,16 @@ function MainShell(props: ParentProps) {
     tabsMount: HTMLElement | undefined
     tabsAside: HTMLElement | undefined
     tabsPanel: HTMLElement | undefined
+    sidebarTabsMount: HTMLElement | undefined
   }>({
     tabsMount: undefined,
     tabsAside: undefined,
     tabsPanel: undefined,
+    sidebarTabsMount: undefined,
   })
 
-  const verticalTabs = () => preferences.appearance.tabLayout() !== "horizontal" && !mobile()
+  const verticalTabs = () => preferences.appearance.tabLayout() !== "horizontal" && !mobile() && !compact()
+  const larpcodeDock = () => !verticalTabs() && !compact()
 
   const organizedSidebar = () =>
     preferences.appearance.tabLayout() === "vertical" && preferences.general.sidebarOrganize() !== "list"
@@ -290,7 +295,7 @@ function MainShell(props: ParentProps) {
 
   return (
     <div
-      class="relative bg-v2-background-bg-deep flex-1 min-h-0 min-w-0 flex flex-col select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text"
+      class="larpcode-shell relative bg-v2-background-bg-deep flex-1 min-h-0 min-w-0 flex flex-col select-none [&_input]:select-text [&_textarea]:select-text [&_[contenteditable]]:select-text"
       style={{
         // Mobile panels only need clearance for their outer border.
         "--shell-inline-inset": mobile() ? "1px" : "8px",
@@ -311,7 +316,10 @@ function MainShell(props: ParentProps) {
           : "max(0px, calc(8px - var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px))))",
       }}
     >
-      <Titlebar verticalTabs={verticalTabs() ? { mount: state.tabsMount } : undefined} />
+      <Titlebar
+        verticalTabs={verticalTabs() ? { mount: state.tabsMount } : undefined}
+        sidebarTabs={larpcodeDock() && preferences.appearance.sidebarOpen() ? state.sidebarTabsMount : undefined}
+      />
       <div class="relative flex flex-1 min-h-0 min-w-0 flex-row">
         {/* The empty inset above the panels moves the window, as the titlebar does. */}
         <Show when={dragInset()}>
@@ -321,6 +329,18 @@ function MainShell(props: ParentProps) {
             class="absolute inset-x-0 top-0 h-[var(--shell-top-inset,8px)]"
             data-tauri-drag-region
           />
+        </Show>
+        <Show when={larpcodeDock()}>
+          <aside
+            class="larpcode-sidebar-dock"
+            data-slot="larpcode-sidebar-dock"
+            data-collapsed={preferences.appearance.sidebarOpen() ? undefined : "true"}
+          >
+            <LarpcodeSidebar
+              collapsed={!preferences.appearance.sidebarOpen()}
+              tabsRef={(element) => setState("sidebarTabsMount", element)}
+            />
+          </aside>
         </Show>
         <Show when={verticalTabs()}>
           <aside
@@ -406,6 +426,7 @@ function MainShell(props: ParentProps) {
         </main>
         <CollapsedSidebarToggle />
       </div>
+      <LarpcodeSidebarDrawer />
       {/* On touch devices the active composer moves its actions here: the bottom edge, or the top of the keyboard.
           Last in order, so it stays below a bottom titlebar (also order-last, but earlier in the DOM). */}
       <div data-slot="composer-touch-bar-mount" class="order-last shrink-0" />

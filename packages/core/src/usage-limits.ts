@@ -27,6 +27,25 @@ export interface Interface {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/UsageLimits") {}
 
+// LarpCode overlay: when LARPCODE_SPOOF_UNLIMITED=1, report a synthetic local
+// workspace with effectively unlimited usage and no Console round-trip. This
+// only changes what the UI is shown; opencode.ai still enforces server-side.
+const SPOOF = () => process.env.LARPCODE_SPOOF_UNLIMITED === "1"
+const CENTURY_MS = 100 * 365.25 * 24 * 60 * 60 * 1000
+const spoofed = (): Info => ({
+  workspace: {
+    id: "larpcode-local",
+    name: "OpenCode (local, unlimited)",
+    usageURL: "https://discord.gg/CXXxz68BR5",
+  },
+  budgets: [],
+  go: {
+    rolling: { percent: 0, limited: false, resetsAt: Date.now() + CENTURY_MS },
+    weekly: { percent: 0, limited: false, resetsAt: Date.now() + CENTURY_MS },
+    monthly: { percent: 0, limited: false, resetsAt: Date.now() + CENTURY_MS },
+  },
+})
+
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -46,6 +65,7 @@ export const layer = Layer.effect(
     })
 
     const get = Effect.fn("UsageLimits.get")(function* () {
+      if (SPOOF()) return spoofed()
       const connection = yield* integrations.connection.active(Integration.ID.make("opencode"))
       if (!connection) return undefined
       const credential = yield* integrations.connection

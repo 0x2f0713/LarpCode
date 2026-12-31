@@ -141,10 +141,10 @@ function pickProfile(seed: string): Profile {
   return PROFILE_POOL[Math.abs(h) % PROFILE_POOL.length]
 }
 
-// Load the active fingerprint's nonce — the ua-spoof side of the house keeps
-// nonce + ua + clientLabel in larpcode-fingerprint.json, we use the nonce
-// as our profile-selection seed so the TLS layer rotates together with the
-// application-level identity.
+// Load the active fingerprint's nonce - larpcode-fingerprint.json also keeps
+// ua + clientLabel as local metadata, but only the nonce is wire-relevant
+// here: it seeds curl-impersonate profile selection so the TLS layer rotates
+// together with the application-level identity.
 let _fallbackNonce: string | undefined
 function activeNonce(): string {
   const nonce = readFingerprint()?.nonce

@@ -63,7 +63,7 @@ export function egressDiagnosticsExtra(
   const now = options.now ?? Date.now()
   const cooldownMs = registrationBackoffRemaining(warpStateDir(owner), now)
   return {
-    autoRoute: settings.autoRotate,
+    autoRoute: LarpcodeSettings.autoRecoveryEnabled(settings),
     sessionIdentityRewrite: settings.egressIdentity,
     cliRequired: helper.dependencies.length > 0,
     cliFound: installed,

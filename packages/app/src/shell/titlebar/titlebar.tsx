@@ -13,6 +13,15 @@ import { usePlatform } from "@/runtime/platform/platform"
 import { useCommand } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { useSettings } from "@/settings/model"
+import { displayName } from "@opencode/ui/project-avatar"
+import {
+  LarpcodeActionMenu,
+  LarpcodeSidebarFooter,
+  LarpcodeSidebarNav,
+  LarpcodeTitlebarBrand,
+  larpcodeSidebarOpen,
+  setLarpcodeSidebarOpen,
+} from "@/larpcode-shell"
 import { useProjectNavigation } from "@/shell/project-navigation"
 import { useProjectBrowser } from "@/home/projects/browse"
 import { useProjectStart } from "@/home/projects/start"
@@ -90,7 +99,7 @@ const macTrafficLightsBaseWidth = 74
 // titlebar row stays 16px clear of it, as ChatGPT's phone header does. Without one, 8px matches the content gap below.
 const mobileTopClearance = "max(8px, min(16px, env(safe-area-inset-top, 0px) * 1000))"
 
-export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
+export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement }; sidebarTabs?: HTMLElement }) {
   const platform = usePlatform()
   const command = useCommand()
   const language = useLanguage()
@@ -101,6 +110,8 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
   const dialog = useDialog()
   const location = useLocation()
   const mobile = createMediaQuery("(max-width: 767px)")
+  const compact = createMediaQuery("(max-width: 899px)")
+  const sidebarOpen = () => larpcodeSidebarOpen(settings, compact())
   const bottom = createMemo(() => mobile() && settings.general.mobileTitlebarPosition() === "bottom")
   const mobileTop = createMemo(() => platform.platform === "web" && mobile() && !bottom())
 
@@ -118,6 +129,22 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
     if (windows()) return `env(titlebar-area-height, ${windowsTitlebarHeight / Math.min(titlebarZoom(), 1)}px)`
 
     return undefined
+  }
+
+  const height = () => {
+    if (platform.platform !== "web") return "44px"
+    if (bottom()) {
+      return "calc(28px + max(8px, var(--shell-safe-area-bottom, var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)))))"
+    }
+    if (mobileTop()) return `calc(28px + ${mobileTopClearance} + env(safe-area-inset-top, 0px))`
+    if (mobile()) return "calc(28px + max(8px, env(safe-area-inset-top, 0px)))"
+    return "44px"
+  }
+
+  // The hairline is pinned to the viewport so it spans the whole window, including the Windows caption buttons.
+  const renderedHeight = () => {
+    const minimum = minHeight()
+    return minimum ? `max(${height()}, ${minimum})` : height()
   }
 
   const windowsControlsWidth = () => `${windowsControlsBaseWidth / Math.max(titlebarZoom(), 1)}px`
@@ -198,18 +225,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
       data-focus-scope
       hidden={hideVerticalTitlebar()}
       classList={{
-        "shrink-0 relative flex flex-row h-9 bg-v2-background-bg-deep overflow-visible": true,
+        "larpcode-titlebar shrink-0 relative flex flex-row bg-v2-background-bg-deep overflow-visible": true,
         "order-last": bottom(),
       }}
       style={{
-        height:
-          platform.platform === "web"
-            ? bottom()
-              ? "calc(28px + max(8px, var(--shell-safe-area-bottom, var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)))))"
-              : mobileTop()
-                ? `calc(28px + ${mobileTopClearance} + env(safe-area-inset-top, 0px))`
-                : "calc(28px + max(8px, env(safe-area-inset-top, 0px)))"
-            : undefined,
+        "--larpcode-titlebar-height": renderedHeight(),
+        height: height(),
         "padding-top": bottom()
           ? "0px"
           : mobileTop()
@@ -788,7 +809,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                     return (
                       <div
                         ref={titlebarRow}
-                        class="h-full flex-1 overflow-hidden flex flex-row items-center gap-1.5 px-2 md:pe-3"
+                        class="h-full flex-1 overflow-visible flex flex-row items-center gap-1.5 px-2 md:pe-3"
                         classList={{
                           "pt-[max(0px,calc(8px-env(safe-area-inset-top,0px)))]":
                             !bottom() && !windows() && !mobileTop(),
@@ -803,6 +824,34 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                         <Show when={navigationWindow()}>
                           {(navigation) => <NavigationAnnouncer navigation={navigation()} />}
                         </Show>
+                        <Show when={!props.verticalTabs}>
+                          <button
+                            type="button"
+                            class="larpcode-titlebar-sidebar-toggle"
+                            aria-label={language.t(sidebarOpen() ? "shell.sidebar.collapse" : "shell.sidebar.expand")}
+                            aria-expanded={sidebarOpen()}
+                            aria-controls="larpcode-sidebar"
+                            onClick={() => setLarpcodeSidebarOpen(settings, compact(), !sidebarOpen())}
+                          >
+                            <Icon name={sidebarOpen() ? "layout-left-full" : "layout-left"} />
+                          </button>
+                        </Show>
+                        <LarpcodeTitlebarBrand />
+                        <div class="larpcode-titlebar-center" data-slot="larpcode-titlebar-center" aria-hidden="true">
+                          <Show when={currentTab()}>
+                            <Show when={currentProject()}>
+                              {(project) => (
+                                <span class="larpcode-titlebar-breadcrumb">
+                                  <bdi dir="auto">{displayName(project())}</bdi>
+                                  <span class="larpcode-titlebar-breadcrumb-sep">/</span>
+                                </span>
+                              )}
+                            </Show>
+                            <span class="larpcode-titlebar-title" dir="auto">
+                              {currentTitle()}
+                            </span>
+                          </Show>
+                        </div>
                         <Show when={(windows() || linux()) && !hideVerticalTitlebar()}>
                           <WindowsAppMenu command={command} platform={platform} />
                         </Show>
@@ -939,7 +988,7 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                         class="flex h-7 shrink-0 items-center gap-2 rounded-[6px] px-2 text-[13px] leading-4 text-v2-text-text-faint hover:bg-v2-background-bg-layer-02 focus-visible:-outline-offset-2"
                                         onClick={() => {
                                           closeMobileTabs()
-                                          platform.openExternal("https://opencode.ai/desktop-feedback")
+                                          platform.openExternal("https://github.com/Tazmyan/LarpCode/issues")
                                         }}
                                       >
                                         <Icon name="help" />
@@ -969,25 +1018,57 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                   <Show when={prototype() && pins.visibleItems().length > 0}>
                                     <PinnedArea orientation="horizontal" />
                                   </Show>
-                                  <TitlebarTabStrip
-                                    leading={prototype() ? pinnedTop() : undefined}
-                                    sections={prototype() ? grouped.horizontal() : undefined}
-                                    hidden={prototype() ? pins.holds : undefined}
-                                    tabContextMenu={prototype() ? pinMenu : undefined}
-                                    tabs={tabs.visible}
-                                    currentTab={currentTab()}
-                                    onNavigate={(tab, el) => {
-                                      tabs.select(tab)
-                                      el?.scrollIntoView({ behavior: "instant" })
-                                    }}
-                                    onClose={(tab) => {
-                                      const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
+                                  <Show
+                                    when={props.sidebarTabs}
+                                    fallback={
+                                      <TitlebarTabStrip
+                                        leading={prototype() ? pinnedTop() : undefined}
+                                        sections={prototype() ? grouped.horizontal() : undefined}
+                                        hidden={prototype() ? pins.holds : undefined}
+                                        tabContextMenu={prototype() ? pinMenu : undefined}
+                                        tabs={tabs.visible}
+                                        currentTab={currentTab()}
+                                        onNavigate={(tab, el) => {
+                                          tabs.select(tab)
+                                          el?.scrollIntoView({ behavior: "instant" })
+                                        }}
+                                        onClose={(tab) => {
+                                          const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
 
-                                      if (index !== -1) tabsStoreActions.closeTab(index)
-                                    }}
-                                    onCloseTabs={(items, keep) => tabsStoreActions.closeTabs(items.map(tabKey), keep)}
-                                    onReorder={(keys) => tabsStoreActions.reorder(keys)}
-                                  />
+                                          if (index !== -1) tabsStoreActions.closeTab(index)
+                                        }}
+                                        onCloseTabs={(items, keep) => tabsStoreActions.closeTabs(items.map(tabKey), keep)}
+                                        onReorder={(keys) => tabsStoreActions.reorder(keys)}
+                                      />
+                                    }
+                                  >
+                                    {(mount) => (
+                                      <Portal
+                                        mount={mount()}
+                                        ref={(element) => (element.className = "flex size-full min-h-0 flex-col")}
+                                      >
+                                        <TitlebarTabStrip
+                                          leading={prototype() ? pinnedTop() : undefined}
+                                          sections={prototype() ? grouped.horizontal() : undefined}
+                                          hidden={prototype() ? pins.holds : undefined}
+                                          tabContextMenu={prototype() ? pinMenu : undefined}
+                                          tabs={tabs.visible}
+                                          currentTab={currentTab()}
+                                          onNavigate={(tab, el) => {
+                                            tabs.select(tab)
+                                            el?.scrollIntoView({ behavior: "instant" })
+                                          }}
+                                          onClose={(tab) => {
+                                            const index = tabsStore.findIndex((item) => tabKey(item) === tabKey(tab))
+
+                                            if (index !== -1) tabsStoreActions.closeTab(index)
+                                          }}
+                                          onCloseTabs={(items, keep) => tabsStoreActions.closeTabs(items.map(tabKey), keep)}
+                                          onReorder={(keys) => tabsStoreActions.reorder(keys)}
+                                        />
+                                      </Portal>
+                                    )}
+                                  </Show>
                                 </Show>
                                 <RecentlyClosedTabsMenu
                                   onNewTab={openNewTab}
@@ -1076,6 +1157,13 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                         <VerticalTabGroupsControls />
                                       </Show>
                                     </Show>
+                                    <div class="larpcode-vertical-secondary flex w-full shrink-0 flex-col gap-[3px]">
+                                      <LarpcodeSidebarNav
+                                        items={["providers", "settings"]}
+                                        collapsed={!settings.appearance.sidebarOpen()}
+                                      />
+                                    </div>
+                                    <div class="h-4 w-full shrink-0" aria-hidden="true" />
                                     <SidebarSelectionProvider
                                       enabled={sidebarMultiSelect()}
                                       mode={`${settings.appearance.tabLayout()}:${settings.general.sidebarOrganize()}:${settings.general.newNavigation()}:${settings.appearance.navigation()}`}
@@ -1134,6 +1222,9 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                                         <TitlebarItems items={titlebarItems} vertical />
                                       </div>
                                     </Show>
+                                    <div class="mt-2 flex w-full shrink-0 flex-col">
+                                      <LarpcodeSidebarFooter collapsed={!settings.appearance.sidebarOpen()} />
+                                    </div>
                                   </Portal>
                                 )}
                               </Show>
@@ -1141,13 +1232,12 @@ export function Titlebar(props: { verticalTabs?: { mount?: HTMLElement } }) {
                           </Show>
                         </Show>
                         <Show when={!mobile()}>
-                          <div class="flex-1" />
+                          <div class="larpcode-titlebar-spacer flex-1" />
                         </Show>
-                        <Show when={!props.verticalTabs}>
-                          <div class="relative z-20 flex shrink-0 items-center justify-end gap-0 overflow-visible">
-                            <TitlebarItems items={titlebarItems} />
-                          </div>
-                        </Show>
+                        <div class="relative z-20 flex shrink-0 items-center justify-end gap-0 overflow-visible">
+                          <LarpcodeActionMenu />
+                          <TitlebarItems items={titlebarItems} />
+                        </div>
                       </div>
                     )
                   })()}

@@ -12,6 +12,7 @@ const envKeys = [
   "LARPCODE_EGRESS",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE",
+  "LARPCODE_AUTO_RESET",
   "LARPCODE_EGRESS_IDENTITY",
   "LARPCODE_USQUE_BIN",
   "LARPCODE_WGCF_BIN",
@@ -52,6 +53,7 @@ describe("egress diagnostics extra", () => {
     process.env.LARPCODE_WARP_PROTOCOL = "masque"
     process.env.LARPCODE_USQUE_BIN = usque
     process.env.LARPCODE_AUTO_ROTATE = "0"
+    process.env.LARPCODE_AUTO_RESET = "0"
     process.env.LARPCODE_EGRESS_IDENTITY = "0"
     const now = 1_800_000_000_000
     const dir = path.join(larpcodeDataDir(), "egress", "ses-owner", "warp")

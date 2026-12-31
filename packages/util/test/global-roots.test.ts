@@ -44,14 +44,20 @@ describe("global roots", () => {
     })
   })
 
-  test.skipIf(process.platform !== "win32")("standalone Windows CLI uses LarpCode's own roots", () => {
-    const appData = path.join(os.tmpdir(), "larpcode-xdg-appdata")
+  test("standalone CLI uses LarpCode's own roots", () => {
+    const home = path.join(os.tmpdir(), "larpcode-xdg-home")
+    const appData =
+      process.platform === "win32"
+        ? path.join(os.tmpdir(), "larpcode-xdg-appdata")
+        : process.platform === "darwin"
+          ? path.join(home, "Library", "Application Support")
+          : path.join(home, ".config")
     const root = path.join(appData, "ai.larpcode.desktop", "xdg")
 
     expect(
       run(
         {
-          APPDATA: appData,
+          ...(process.platform === "win32" ? { APPDATA: appData } : { HOME: home }),
           XDG_DATA_HOME: "",
           XDG_CACHE_HOME: "",
           XDG_CONFIG_HOME: "",

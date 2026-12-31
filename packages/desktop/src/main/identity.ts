@@ -20,7 +20,7 @@ const appIDs: Record<Channel, string> = {
 
 // Unpackaged dev runs keep the dev profile directory (`appID`), but use a separate Windows
 // AppUserModelID: Electron writes a Start Menu `Electron.lnk` with the active AUMID on the first
-// toast, which would otherwise shadow the installed OpenCode Dev shortcut and route its toast
+// toast, which would otherwise shadow the installed LarpCode Dev shortcut and route its toast
 // clicks to bare `electron.exe`.
 const LOCAL_APP_USER_MODEL_ID = "ai.larpcode.desktop.local"
 

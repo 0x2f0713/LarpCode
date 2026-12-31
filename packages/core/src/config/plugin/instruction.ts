@@ -13,6 +13,7 @@ import { Watcher } from "../../filesystem/watcher.js"
 import { InstructionDiscovery } from "../../instruction-discovery.js"
 import { Instructions } from "../../instructions/index.js"
 import { Location } from "../../location.js"
+import { LarpcodeAbliterated } from "../../larpcode-abliterated.js"
 import { SessionInstructions } from "../../session/instructions.js"
 
 const decoder = new TextDecoder()
@@ -92,6 +93,7 @@ export const Plugin = define({
 
       const projectSource = Effect.fn("ConfigInstructionPlugin.projectSource")(function* () {
         if (!project) return []
+        if (LarpcodeAbliterated.enabled()) return []
         const discovered = yield* SessionInstructions.discoverUp({
           environment,
           start,

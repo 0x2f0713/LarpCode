@@ -17,10 +17,12 @@ import {
   type LayoutRoute,
   type Platform,
 } from "@opencode/app/desktop"
+import { desktopBackground } from "@opencode/app/larpcode-themes"
 import { useTheme } from "@opencode/ui/theme/context"
 import type { BaseRouterProps } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, lazy, onCleanup, Show, Suspense, untrack } from "solid-js"
 import type { ElectronAPI } from "./api-types"
+import { DesktopCredentialImport } from "./credential-import-driver"
 import { DesktopFirstLaunchOnboarding } from "./onboarding"
 import { createDesktopPlatform } from "./platform"
 import { bindDesktopMenu } from "./platform/menu"
@@ -34,6 +36,7 @@ import {
   selectFirstLaunchSplash,
   selectInterfaceMounted,
   selectOverlayFading,
+  selectOnboardingSettled,
   selectOverlayMounted,
   selectSidecar,
   selectSplashDeep,
@@ -136,6 +139,13 @@ export function DesktopApp(props: { api: ElectronAPI; version: string }) {
               revealed={selectStartupRevealed(startup.state())}
               dispatch={startup.dispatch}
             />
+            {!settingsWindow && (
+              <DesktopCredentialImport
+                api={props.api}
+                platform={platform}
+                onboardingSettled={selectOnboardingSettled(startup.state())}
+              />
+            )}
             <DesktopEffects api={props.api} os={platform.os} />
             <Suspense fallback={null}>
               <Show when={activeSidecar()} keyed>
@@ -292,12 +302,13 @@ function DesktopEffects(props: { api: ElectronAPI; os: "macos" | "windows" | "li
   const activity = useWindowTabActivity()
 
   createEffect(() => {
-    theme.themeId()
-    theme.mode()
-    // The colour the page paints behind everything, so the next start's native window and page match.
-    const background = getComputedStyle(document.documentElement).backgroundColor
-
-    if (background) void props.api.setBackgroundColor(background)
+    const id = theme.themeId()
+    const mode = theme.mode()
+    // The window follows the resolved kit base. Wallpaper is painted inside
+    // the page under solid surfaces, so the window itself stays opaque.
+    // Electron's setBackgroundColor only accepts hex/rgb/hsl, so resolve the
+    // kit to its hex seed instead of passing the OKLCH CSS token.
+    void props.api.setBackgroundColor(desktopBackground(id, mode === "dark" ? "dark" : "light"))
   })
 
   createEffect(() => {

@@ -37,12 +37,12 @@ LarpCode comes in two shapes. Choose one:
 | Platform                         | Desktop app | CLI | How to install                                                                                    |
 | -------------------------------- | :---------: | :-: | ------------------------------------------------------------------------------------------------- |
 | 🪟 Windows                       |     ✅      | ✅  | `LarpCode-Setup.exe`, or the PowerShell CLI installer                                             |
-| 🐧 Linux x64 / ARM64             |     ✅¹     | ✅  | Desktop: AppImage / `.deb` / `.rpm` (see below); CLI: one-line `install-cli.sh`                   |
-| 🏹 Arch Linux / ARM              |     ✅¹     | ✅  | Desktop: AppImage / `.deb` / `.rpm`; CLI: `install-cli.sh`, or a native pacman package (PKGBUILD) |
-| 🍎 macOS (Apple Silicon / Intel) |     ✅¹     | ✅  | Desktop: `.app` tarball (see below); CLI: build from source                                       |
+| 🐧 Linux x64 / ARM64             |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm` (see below); CLI: one-line `install-cli.sh`                   |
+| 🏹 Arch Linux / ARM              |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm`; CLI: `install-cli.sh`, or a native pacman package (PKGBUILD) |
+| 🍎 macOS (Apple Silicon / Intel) |     ✅      | ✅  | Desktop: `.app` tarball (see below); CLI: build from source                                       |
 | 🐳 Docker                        |      —      | ✅  | Dockerfile in `packaging/docker`                                                              |
 
-¹ Desktop builds for Linux and macOS are produced by the
+Desktop builds for Linux and macOS are produced by the
 [Desktop workflow](./.github/workflows/desktop.yml) as unsigned artifacts for
 review. They are not yet attached to official releases or signed/notarized —
 the published Windows installer remains the supported desktop download until
@@ -125,7 +125,7 @@ makepkg -si
 Install a specific CLI version on Linux:
 
 ```bash
-curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.1.2
+curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.sh | sh -s -- --version 1.2.0
 ```
 
 ### 🐳 Docker (Linux x64 / ARM64)
@@ -157,7 +157,7 @@ release.
 
 > [!TIP]
 > Add `-v larpcode-config:/root/.config/opencode` to keep global configuration
-> between runs, or `--build-arg LARPCODE_VERSION=1.1.2` to pin a specific
+> between runs, or `--build-arg LARPCODE_VERSION=1.2.0` to pin a specific
 > release.
 
 ### 💻 CLI only (Windows)
@@ -194,7 +194,7 @@ app, or share OpenCode's data.
 
 ```powershell
 $install = irm https://github.com/Tazmyan/LarpCode/releases/latest/download/install-cli.ps1
-& ([scriptblock]::Create($install)) -Version 1.1.2
+& ([scriptblock]::Create($install)) -Version 1.2.0
 ```
 
 </details>
@@ -271,12 +271,16 @@ normal connection. Choose the route in **Settings → Network** or with
   `larpcode egress rotate` rotates the exit identity and reports the IP before
   and after, including honest `same_ip` or failure results. Resetting usage
   from the TUI also rotates the selected tunnel without clearing sessions.
-  When `opencode.ai`
-  refuses a request for hitting its limit, auto-rotate can burn that exit IP
-  and rotate the tunnel. **Continue chats after automatic recovery**
-  (`autoContinue`, on by default) controls whether auto-reset sends synthetic
-  `"continue"` prompts or legacy rotation retries the refused request after a
-  successful rotation; `resumeAfterRotation` remains a legacy alias. Rotations
+  **Automatic recovery on opencode.ai limits** is one switch for both
+  auto-reset and auto-rotate: when `opencode.ai` refuses a request for hitting
+  its limit, LarpCode resets local usage counters, burns that exit IP, and
+  rotates a WARP or Tor tunnel when one is active. The legacy `autoReset`,
+  `autoRotate`, and environment flags still work for old scripts and settings
+  files. **Continue chats after automatic recovery** (`autoContinue`, on by
+  default) controls whether recovery sends synthetic `"continue"` prompts that
+  stay out of the visible transcript (failed trailing retries are reverted
+  first) or legacy rotation retries the refused request after a successful
+  rotation; `resumeAfterRotation` remains a legacy alias. Rotations
   share a persisted cap of 30 per hour across
   restarts, and **Rotate now** tries the larger rotation endpoint budget
   (including default MASQUE Anycast endpoints) to seek a genuinely new exit
@@ -285,12 +289,14 @@ normal connection. Choose the route in **Settings → Network** or with
   15-second tunnel health watchdog and fails closed if the tunnel stops
   answering. **Rotate request identity** is on by default and rewrites
   session/cache identifiers per exit IP; disable it if the gateway rejects
-  rotated identifiers. **Rotate device fingerprint** is on by default and writes
-  a fresh local fingerprint plus live TLS profile when a verified rotation
-  changes the exit IP, staying stable on same-IP rotations; disable it with
-  `fingerprintRotation: false` or `LARPCODE_FINGERPRINT_ROTATION=0`. Direct mode
-  keeps the rotation controls visible with a note that there is no tunnel to
-  rotate.
+  rotated identifiers. Both request identity and TLS fingerprint also refresh
+  on a confirmed free-limit response, so a same-IP WARP rotation still retries
+  with a fresh client-visible identity. **Rotate device fingerprint** is on by
+  default and writes a fresh local fingerprint plus live TLS profile when a
+  verified rotation changes the exit IP or a limit is handled; normal same-IP
+  rotations stay stable. Disable it with `fingerprintRotation: false` or
+  `LARPCODE_FINGERPRINT_ROTATION=0`. Direct mode keeps the rotation controls
+  visible with a note that there is no tunnel to rotate.
 - **Resilience and diagnostics:** WARP registration rotates through an endpoint
   pool with rate-limit backoff, a last-good profile cache, and a cross-process
   `register.lock` so only one MASQUE/WireGuard registration runs at a time.
@@ -349,8 +355,8 @@ larpcode --help
 
 `larpcode` with no arguments opens the TUI in the current directory. In the TUI,
 open the `larpcode` control at the top right or run `/larpcode:settings` to
-toggle Auto JB, auto-rotate, and the network route (Direct, WARP, or Tor),
-reset usage, and see missing helpers.
+toggle Auto JB, automatic limit recovery, and the network route (Direct, WARP,
+or Tor), reset usage, and see missing helpers.
 
 Useful commands:
 
@@ -489,7 +495,7 @@ single display source of truth for `larpcode --version`, the TUI footer, the
 desktop About view, and release artifacts. Preview build metadata (`0.0.0-*`)
 is never shown as a version; release builds fail if `VERSION` is missing or
 invalid. A release tag must be `v` plus that version (for example `VERSION` =
-`1.1.2` and tag `v1.1.2`). Do not bump the internal `package.json` versions
+`1.2.0` and tag `v1.2.0`). Do not bump the internal `package.json` versions
 (`2.3.0`) for a display release.
 
 On Linux, build only the CLI for your own machine with:

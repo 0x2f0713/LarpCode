@@ -1,7 +1,7 @@
 export * as DesktopFiles from "./index"
 
 import { execFile, spawn } from "node:child_process"
-import { app, clipboard, dialog, nativeImage, shell, webContents } from "electron"
+import { app, BrowserWindow, clipboard, dialog, nativeImage, shell, webContents } from "electron"
 import { Context, Effect, FileSystem, Layer, Path } from "effect"
 import type { DirectoryPickerOptions, FilePickerOptions, SaveFilePickerOptions } from "../../shared/ipc-contract"
 import { scoped } from "../native/logging"
@@ -55,6 +55,27 @@ function watchRenderer(sender: number, clear: () => void) {
   }
 }
 
+// LarpCode: dialogs are parented to the focused window. Without a parent Windows can open the
+// picker behind the app, which looks like the button did nothing.
+function parentWindow() {
+  const focused = BrowserWindow.getFocusedWindow()
+  if (focused && !focused.isDestroyed()) return focused
+
+  return BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w.isVisible())
+}
+
+function showOpenDialog(options: Electron.OpenDialogOptions) {
+  const parent = parentWindow()
+
+  return parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options)
+}
+
+function showSaveDialog(options: Electron.SaveDialogOptions) {
+  const parent = parentWindow()
+
+  return parent ? dialog.showSaveDialog(parent, options) : dialog.showSaveDialog(options)
+}
+
 function make(
   fs: FileSystem.FileSystem,
   path: Path.Path,
@@ -74,7 +95,7 @@ function make(
       const defaultPath = yield* start(options?.defaultPath)
 
       const result = yield* Effect.promise(() =>
-        dialog.showOpenDialog({
+        showOpenDialog({
           properties: ["openDirectory", ...(options?.multiple ? ["multiSelections" as const] : []), "createDirectory"],
           title: options?.title ?? nativeT("desktop.dialog.chooseFolder"),
           defaultPath,
@@ -94,7 +115,7 @@ function make(
         const defaultPath = yield* start(options?.defaultPath)
 
         const result = yield* Effect.promise(() =>
-          dialog.showOpenDialog({
+          showOpenDialog({
             properties: ["openFile", ...(options?.multiple ? ["multiSelections" as const] : [])],
             title: options?.title ?? nativeT("desktop.dialog.chooseFile"),
             defaultPath,
@@ -126,7 +147,7 @@ function make(
       const defaultPath = yield* start(options?.defaultPath, true)
 
       const result = yield* Effect.promise(() =>
-        dialog.showSaveDialog({
+        showSaveDialog({
           title: options?.title ?? nativeT("desktop.dialog.saveFile"),
           defaultPath,
         }),

@@ -2,11 +2,11 @@ import { beforeEach, describe, expect, mock, test } from "bun:test"
 import path from "node:path"
 import type { DesktopPaths } from "../paths"
 import { BACKGROUND_COLOR_KEY } from "../storage/keys"
+import { electronMock, electronMockState } from "../../../test/electron-mock"
 
 const stored = new Map<string, unknown>()
 const writes: Array<[string, unknown]> = []
-const theme = { dark: true }
-const windows: Array<{ calls: string[]; setBackgroundColor(color: string): void; invalidateShadow(): void }> = []
+const { theme, windows } = electronMockState
 
 mock.module("../storage/store", () => ({
   getStore: () => ({
@@ -18,26 +18,7 @@ mock.module("../storage/store", () => ({
   }),
 }))
 
-mock.module("electron", () => ({
-  app: {
-    isPackaged: false,
-    getAppPath: () => "/app",
-    getPath: () => "/tmp/larpcode-test",
-    dock: undefined,
-  },
-  BrowserWindow: {
-    getAllWindows: () => windows,
-  },
-  nativeImage: {
-    createFromPath: () => ({ isEmpty: () => true }),
-  },
-  nativeTheme: {
-    get shouldUseDarkColors() {
-      return theme.dark
-    },
-    themeSource: "system",
-  },
-}))
+mock.module("electron", () => electronMock)
 
 const { savedBackgroundColor, storedBackgroundColor } = await import("./defaults")
 const { getBackgroundColor, setBackgroundColor, windowAppearance } = await import("./appearance")

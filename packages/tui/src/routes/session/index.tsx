@@ -71,7 +71,13 @@ import { DialogMessage } from "./dialog-message"
 import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
 import { DialogGoUpsell } from "../../component/dialog-go-upsell"
-import { UsageLimitNotice, useLimitNotice, useUsageAlerts } from "../../component/usage"
+import {
+  isUsageLimitError,
+  UsageLimitNotice,
+  useLimitNotice,
+  useUsageAlerts,
+  useUsageNoticeFresh,
+} from "../../component/usage"
 import { useStorage } from "../../context/storage"
 import { Composer } from "./composer"
 import { busyCounts, busyTab } from "./composer/tabs"
@@ -2280,11 +2286,16 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
   const duration = createMemo(() => SessionTurn.duration(messages(), props.message, turn()))
   const tokensPerSecond = createMemo(() => SessionTurn.tokensPerSecond(messages(), props.message, turn()))
   const interrupted = createMemo(() => props.message.error?.message === "Step interrupted")
-  const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit")
+  const noticeFresh = useUsageNoticeFresh(() => props.message)
+  const freeLimit = createMemo(() => props.message.error?.type === "provider.free-limit" && noticeFresh())
   const limitNotice = useLimitNotice(() => props.message)
+  const staleLimit = createMemo(() => {
+    const error = props.message.error
+    return Boolean(error && isUsageLimitError(error.type) && !noticeFresh())
+  })
   return (
     <>
-      <Show when={props.message.error && !interrupted() && !props.message.retry}>
+      <Show when={props.message.error && !interrupted() && !props.message.retry && !staleLimit()}>
         <Switch
           fallback={
             <box paddingLeft={3}>
@@ -2299,7 +2310,7 @@ function AssistantFooter(props: { message: SessionMessageAssistant }) {
         </Switch>
       </Show>
       <AssistantRetry retry={props.message.retry} />
-      <box paddingLeft={3} marginTop={props.message.retry || (props.message.error && !interrupted()) ? 1 : 0}>
+      <box paddingLeft={3} marginTop={props.message.retry || (props.message.error && !interrupted() && !staleLimit()) ? 1 : 0}>
         <text>
           <span style={{ fg: props.message.error ? theme.text.muted : local.agent.color(props.message.agent) }}>
             {Locale.titlecase(props.message.agent)}

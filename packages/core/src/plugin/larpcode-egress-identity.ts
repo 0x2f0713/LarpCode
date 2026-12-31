@@ -4,6 +4,7 @@ import { define, type Context } from "@opencode/plugin/effect/plugin"
 import { Provider } from "@opencode/schema/provider"
 import { Hash } from "@opencode/util/hash"
 import { getEgressSnapshot } from "@opencode/util/larpcode-egress-state"
+import { egressIdentityEpoch } from "@opencode/util/larpcode-identity-epoch"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { randomBytes } from "node:crypto"
 import { Effect } from "effect"
@@ -16,9 +17,11 @@ import { Effect } from "effect"
 // session to one allowance. When `egressIdentity` is enabled, the metered
 // provider's grouping ids are replaced with format-valid `ses_` ids derived
 // from a per-install nonce and the current egress exit-IP epoch. Ids stay
-// stable on the same exit IP (including after a same-IP rotation or a limit
-// response) so prompt caches remain coherent; moving to a different exit IP
-// starts a new identity epoch.
+// stable on the same exit IP across normal turns and same-IP rotations so
+// prompt caches remain coherent; moving to a different exit IP starts a new
+// identity epoch, and a confirmed free-limit response advances a persisted
+// per-exit generation so the retry gets fresh IDs even when WARP returns the
+// same address.
 //
 // The gateway checks the id shape (a 12-hex time prefix plus 14 base62 chars),
 // so the hash keeps a real time prefix and hashes only the random tail. This
@@ -84,13 +87,14 @@ export function hashSessionId(value: string, nonce: string, ipEpoch = ""): strin
   return `ses_${mintTimePrefix()}${tail}`
 }
 
-/** The current egress epoch: the verified exit IP. A same-IP rotation or a
- * limit response does not change it, so prompt caches and session ids stay
- * coherent; only moving to a different exit starts a new identity epoch. */
+/** The current egress epoch: the verified exit IP plus any persisted
+ * generation advanced by confirmed free-limit responses. A normal same-IP
+ * rotation leaves it unchanged; a limit response and moving to a different
+ * exit both start a new identity epoch. */
 export function currentEgressEpoch(): string {
   const snapshot = getEgressSnapshot()
   if (snapshot.mode === "direct") return ""
-  return snapshot.exitIp ?? ""
+  return egressIdentityEpoch(snapshot.exitIp)
 }
 
 /** Rewrites the metered provider's grouping headers in place. */

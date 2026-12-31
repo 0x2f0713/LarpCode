@@ -488,13 +488,17 @@ IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
   rotations per rolling hour**, shared across manual and automatic rotations.
   The cap can be lowered or raised with `autoRotateMaxPerHour` in
   `larpcode-settings.json` or `LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`.
-- **Auto reset** (`autoReset: true` by default; disable with
-  `LARPCODE_AUTO_RESET=0`, the settings API/UI boolean, or
-  `larpcode-settings.json`) is the default recovery path for the
-  `opencode.ai` free pool. It triggers only on `opencode.ai` /
-  `*.opencode.ai` responses with HTTP 429 or 403 whose body matches
-  `FreeUsageLimitError`; probe sessions and other quota errors such as
-  `BudgetLimit` are ignored. One wave:
+- **Automatic recovery** is the single user-facing switch in Settings (the App
+  and TUI toggle writes both `autoReset` and `autoRotate` together). The
+  settings file keeps the two legacy booleans for compatibility:
+  `autoReset: true` (or `LARPCODE_AUTO_RESET`) drives the default recovery path
+  for the `opencode.ai` free pool, while `autoRotate: true` (or
+  `LARPCODE_AUTO_ROTATE`) grants permission to rotate the tunnel. Turning the
+  single switch off sets both to false; an older file with either flag on still
+  shows as enabled and is normalized to both on when toggled. Auto reset
+  triggers only on `opencode.ai` / `*.opencode.ai` responses with HTTP 429 or
+  403 whose body matches `FreeUsageLimitError`; probe sessions and other quota
+  errors such as `BudgetLimit` are ignored. One wave:
   1. zeroes the local usage counters on `session_v2` and deletes the usage
      event rows those counters rebuild from (`session.step.ended@1|2`,
      `session.step.failed@1|2`, `session.usage.recorded@1`), clears the
@@ -512,15 +516,21 @@ IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
      again; `same_ip` counts as still limited; `unknown`, `failed`, `retry`,
      `stopped`, or a rotation failure stops the loop. The wave still sends
      `"continue"` even when the limit remains after the last attempt;
-  3. when `autoContinue` is enabled (the default), prompts `"continue"` into
-     each active root session (walking `parentID` to the root, never prompting
-     probe sessions or a child session in place of its root) after waiting up
-     to 5 seconds for the triggering sessions to settle. A peer/subagent limit
-     whose root is already recovering is suppressed instead of starting another
-     rotation or prompt wave, so one wave prompts each affected root at most
-     once; the log records `suppressed_peers=<count>`. With `autoContinue`
-     disabled the counters reset and rotation still run, but no synthetic
-     `"continue"` prompts are sent and the log records `continues=off`.
+  3. when `autoContinue` is enabled (the default), resumes each active root
+     session (walking `parentID` to the root, never prompting probe sessions or
+     a child session in place of its root) after waiting up to 5 seconds for
+     the triggering sessions to settle. Resumption uses a synthetic message
+     (`text: "continue"`, `metadata.autoResume: true`) so it wakes the chat
+     without adding a visible user "continue" bubble. Before resuming, trailing
+     barren retry turns and free-limit error rows followed by old visible or
+     synthetic "continue" markers are staged and committed through session
+     revert, and an already-pending synthetic resume or in-flight resume is not
+     queued twice. A peer/subagent limit whose root is already recovering is
+     suppressed instead of starting another rotation or prompt wave, so one
+     wave prompts each affected root at most once; the log records
+     `suppressed_peers=<count>`. With `autoContinue` disabled the counters
+     reset and rotation still run, but no synthetic `"continue"` prompts are
+     sent and the log records `continues=off`.
   Wave guards: one in-flight wave at a time, wave cooldown 5 seconds, at most
   120 waves per 10-minute rolling window, at most 32 participants per wave,
   and parent-walk depth capped at 16. There is no per-session time cooldown:
@@ -531,18 +541,19 @@ IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
   request can settle before `"continue"` is sent. While `autoReset` is active
   the `retry` hook abandons legacy waiters and never mutates the provider retry
   decision; `autoReset: false` restores the legacy probe/waiter flow below.
-- Auto-rotate (`autoRotate: true`; disable with `LARPCODE_AUTO_ROTATE=0` or in
-  settings) is the legacy path when auto reset is off, and remains the
-  rotation permission switch inside auto reset. On a legacy trigger — when
+- The legacy auto-rotate-only path (`autoRotate: true` with `autoReset: false`,
+  kept for scripts and existing settings files; normal UI toggles both
+  together) rotates without the counter-reset wave. On a legacy trigger - when
   `opencode.ai` returns 429 or 403 with a known quota body (`FreeUsageLimit`,
   `BudgetLimit`, `GoUsageLimit`, `usage limit`, `limit reached`) and the
   selected mode is WARP or Tor — LarpCode burns the current exit IP, rotates in
   the background, and records the outcome. Hitting the hourly cap lets the
   refusal pass through and records a rate-limited rotation entry.
 - **Continue chats after automatic recovery** (`autoContinue: true` by default;
-  `LARPCODE_AUTO_CONTINUE`) is the single recovery switch. With auto-reset on it
-  gates the synthetic `"continue"` prompts sent after a wave; with auto-reset
-  off it gates the legacy retry that re-sends the refused model request once
+  `LARPCODE_AUTO_CONTINUE`) gates chat resumption independently from the
+  automatic-recovery switch. With auto-reset on it gates the synthetic
+  `"continue"` resume sent after a wave; with auto-reset off it gates the legacy
+  retry that re-sends the refused model request once
   after a successful rotation that produced a new IP. It never retries when the
   rotation failed, returned `same_ip`, was rate limited, or when Direct is
   selected. Disable it to reset counters and rotate without continuing chats.
@@ -551,16 +562,21 @@ IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
 - **Rotate request identity** (`egressIdentity: true` by default;
   `LARPCODE_EGRESS_IDENTITY`) rewrites session headers and cache keys into
   shape-valid identifiers derived from the current exit-IP epoch, so a rotated
-  exit looks like a fresh client to the gateway. Disable it in settings or via
-  the environment if the gateway rejects rotated identifiers; when off, the
-  request shape stays stock.
+  exit looks like a fresh client to the gateway. A confirmed free-limit
+  response advances a persisted per-exit identity generation, so the retry
+  gets fresh identifiers even when WARP rotates back to the same IP. Disable it
+  in settings or via the environment if the gateway rejects rotated
+  identifiers; when off, the request shape stays stock.
 - **Rotate device fingerprint** (`fingerprintRotation: true` by default;
   `LARPCODE_FINGERPRINT_ROTATION`) writes a fresh local fingerprint
   (`larpcode-fingerprint.json`: nonce, UA, client label) and selects a new live
   curl-impersonate TLS profile when a verified rotation lands on a new exit-IP
-  epoch. Same-IP rotations keep the fingerprint and TLS profile stable, and
-  disabling it leaves the existing fingerprint untouched even on a new exit;
-  both the regular rotation path and deep reset share the same atomic helper.
+  epoch or a confirmed free-limit response is handled. The nonce is what seeds
+  TLS profile selection; UA and client label are stored as local metadata and
+  are not injected into official wire headers. Normal same-IP rotations keep
+  the fingerprint and TLS profile stable, and disabling it leaves the existing
+  fingerprint untouched; both the regular rotation path, limit recovery, and
+  deep reset share the same atomic helper.
 - Direct mode has no tunnel to rotate, but its rotation controls stay visible
   with a note explaining that. A rotation request in Direct fails with `mode`
   ("Direct mode has no tunnel to rotate.").

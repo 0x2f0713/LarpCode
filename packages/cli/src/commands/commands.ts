@@ -70,8 +70,8 @@ const LoginParams = {
   ),
 }
 
-const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "opencode", {
-  description: "OpenCode command line interface",  params: {
+const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME : "larpcode", {
+  description: "LarpCode command line interface",  params: {
     ...ServerParams,
     ...PermissionParams,
     directory: Argument.String("directory").pipe(

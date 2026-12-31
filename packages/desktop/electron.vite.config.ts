@@ -10,7 +10,9 @@ function resolveChannel() {
 
   if (raw === "latest") return "prod"
 
-  return "dev"
+  // LarpCode: default to "local" so the desktop User-Agent matches the
+  // standalone CLI (which also defaults to "local" via packages/cli/src/version.ts).
+  return "local"
 }
 
 const appPlugin = (await import("@opencode/app/vite")).default
@@ -43,8 +45,9 @@ export default defineConfig(({ command }) => {
         dedupe: ["effect"],
       },
       define: {
-        // Local renderer/server mode still uses the dev application identity and updater policy.
-        "import.meta.env.OPENCODE_CHANNEL": JSON.stringify(channel === "local" ? "dev" : channel),
+        // LarpCode: keep the raw channel so the desktop User-Agent matches the
+        // standalone CLI (`local`, not the more aggressively rate-limited `dev`).
+        "import.meta.env.OPENCODE_CHANNEL": JSON.stringify(channel),
       },
       build: {
         minify: command === "build",

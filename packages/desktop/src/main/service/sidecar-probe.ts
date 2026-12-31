@@ -20,8 +20,8 @@ export function startSidecarProbe() {
   if (bundled === "") return
   // The bundled CLI may register under a channel-specific name. Scan the state directory instead
   // of assuming `service.json`, so a healthy service is adopted at once rather than started twice.
-  // In shared XDG mode the probe adopts the standalone CLI's background service instead of
-  // only matching the bundled stage, so desktop and CLI share one server.
+  // The desktop and standalone LarpCode CLI share the same LarpCode-owned state root, so the probe
+  // adopts a healthy service from either instead of starting a second one.
   if (!stagedBinary(bundled)) return
   const state = process.env.XDG_STATE_HOME ?? path.join(app.getPath("userData"), "xdg", "state")
   probe = import("@opencode/client/service")

@@ -7,16 +7,18 @@ const CLI_VERSION = "dev"
 
 const Manifest = Schema.fromJsonString(Schema.Struct({ version: Schema.NonEmptyString }))
 
-export type Channel = "dev" | "beta" | "prod"
+export type Channel = "local" | "dev" | "beta" | "prod"
 
+// LarpCode: accept "local" and make it the default so the User-Agent matches
+// the standalone CLI build.
 export function resolveChannel(): Channel {
   const raw = process.env.OPENCODE_CHANNEL
 
-  if (raw === "dev" || raw === "beta" || raw === "prod") return raw
+  if (raw === "local" || raw === "dev" || raw === "beta" || raw === "prod") return raw
 
   if (raw === "latest") return "prod"
 
-  return "dev"
+  return "local"
 }
 
 export const CLI_BINARIES: Array<{ target: string; package: string; os: string; cpu: string }> = [

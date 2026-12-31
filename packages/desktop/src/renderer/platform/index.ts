@@ -33,6 +33,19 @@ export function createDesktopPlatform(api: ElectronAPI, windowState: DesktopWind
     recordFatalRendererError: (error) => api.recordFatalRendererError(error),
     restart: async () => api.relaunch(),
     ...createDesktopNotify(api, os),
+    egressProxy: {
+      get: () => window.electron.larpcode.egressProxyStatus(),
+      onChange: (callback) => window.electron.larpcode.onEgressProxy(callback),
+      retry: () => window.electron.larpcode.egressProxyRetry(),
+    },
+    larpcode: {
+      updateStatus: () => window.electron.larpcode.updateStatus(),
+      installUpdate: () => window.electron.larpcode.installUpdate(),
+      confirmUpdate: (info) => window.electron.larpcode.confirmUpdate(info),
+      onUpdateReady: (callback) => window.electron.larpcode.onUpdateReady(callback),
+      openWebsite: () => window.electron.larpcode.openWebsite(),
+      appVersion: () => window.electron.larpcode.appVersion(),
+    },
     onSystemResume: (callback) => api.onSystemResumed(callback),
     requestAttention: () => api.requestAttention(),
     fetch: Object.assign(

@@ -46,6 +46,9 @@ function payload(autoJb: boolean, selection: string, overrides: SettingsOverride
       active,
       length: active.length,
       max: 750000,
+      autoJbFreeModels: false,
+      freeModel: false,
+      estimatedTokens: 0,
       catalog: {
         url: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
         ttlHours: 6,
@@ -354,7 +357,7 @@ test("TUI usage reset hides stale limit notices", async () => {
   })
   await using setup = rendered.setup
 
-  await setup.waitForFrame((frame) => frame.includes("shared free pool is refusing"))
+  await setup.waitForFrame((frame) => frame.includes("You've used today's free messages"))
   await openMenu(setup)
   await setup.mockInput.typeText("Reset usage")
   await setup.waitForFrame((frame) => frame.includes("Reset usage limits"))
@@ -364,7 +367,7 @@ test("TUI usage reset hides stale limit notices", async () => {
   await setup.waitFor(() => rendered.resets.length === 1)
   await setup.waitForFrame((frame) => frame.includes("Usage limits reset"))
   setup.mockInput.pressEscape()
-  await setup.waitForFrame((frame) => !frame.includes("shared free pool is refusing"))
+  await setup.waitForFrame((frame) => !frame.includes("You've used today's free messages"))
 }, 30_000)
 
 test("TUI usage reset warns when Tor rotation fails", async () => {
@@ -479,7 +482,7 @@ test("local drop-in Auto JB profiles are labeled and can be selected", async () 
   )
 }, 30_000)
 
-test("auto reset toggles through the settings route", async () => {
+test("automatic recovery toggles both auto-reset and auto-rotate through one switch", async () => {
   await using state = await tmpdir()
   const rendered = await render(state.path)
   await using setup = rendered.setup
@@ -487,19 +490,19 @@ test("auto reset toggles through the settings route", async () => {
   await openMenu(setup)
   await setup.mockInput.typeText("free usage limit")
   await setup.waitForFrame((frame) =>
-    frame.split("\n").some((line) => /Auto reset\s+on$/.test(line.trimEnd())),
+    frame.split("\n").some((line) => /Automatic-recovery\s+on$/.test(line.trimEnd())),
   )
   setup.mockInput.pressEnter()
   await setup.waitFor(() => rendered.settingsSaved.length === 1)
-  expect(rendered.settingsSaved[0]).toEqual({ autoReset: false })
+  expect(rendered.settingsSaved[0]).toEqual({ autoReset: false, autoRotate: false })
   await setup.waitForFrame((frame) =>
-    frame.split("\n").some((line) => /Auto reset\s+off$/.test(line.trimEnd())),
+    frame.split("\n").some((line) => /Automatic-recovery\s+off$/.test(line.trimEnd())),
   )
   setup.mockInput.pressEnter()
   await setup.waitFor(() => rendered.settingsSaved.length === 2)
-  expect(rendered.settingsSaved[1]).toEqual({ autoReset: true })
+  expect(rendered.settingsSaved[1]).toEqual({ autoReset: true, autoRotate: true })
   await setup.waitForFrame((frame) =>
-    frame.split("\n").some((line) => /Auto reset\s+on$/.test(line.trimEnd())),
+    frame.split("\n").some((line) => /Automatic-recovery\s+on$/.test(line.trimEnd())),
   )
 }, 30_000)
 

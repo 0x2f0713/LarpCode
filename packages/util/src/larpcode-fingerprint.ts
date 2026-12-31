@@ -1,6 +1,9 @@
 // Shared local device fingerprint state. Kept in one util module so the
-// deep-reset handler, egress rotation, and curl-impersonate profile selection
-// all read/write the same file with the same validation.
+// deep-reset handler, egress rotation, limit recovery, and curl-impersonate
+// profile selection all read/write the same file with the same validation.
+// Only the nonce currently drives a wire-visible effect (TLS profile choice);
+// UA and clientLabel are retained as local metadata for diagnostics and are
+// not injected into official request headers.
 
 import { appendFileSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { randomBytes } from "node:crypto"

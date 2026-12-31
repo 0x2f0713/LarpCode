@@ -143,6 +143,29 @@ for (const channel of channels) {
   await emitIco(path.join(dir, "icon.ico"), roundedPng)
   await emitIcns(path.join(dir, "icon.icns"), roundedPng)
 
+  if (channel === "prod") {
+    const iconDir = path.join(dir, "icon.icon")
+    await emit(path.join(iconDir, "Assets", "icon.png"), roundedPng)
+    await emit(
+      path.join(iconDir, "icon.json"),
+      `${JSON.stringify(
+        {
+          groups: [
+            {
+              name: "LarpCode",
+              layers: [{ name: "LarpCode", "image-name": "icon.png", glass: false }],
+              shadow: { kind: "none", opacity: 0 },
+              translucency: { enabled: false, value: 0.5 },
+            },
+          ],
+          "supported-platforms": { squares: ["macOS"] },
+        },
+        null,
+        2,
+      )}\n`,
+    )
+  }
+
   for (const [name, size] of iosIcons) {
     await emitPng(path.join(dir, "ios", name), fullBleedPng, size)
   }

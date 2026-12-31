@@ -20,7 +20,13 @@ import { TRACE_VERIFY_TIMEOUT_MS, waitForWarpTrace } from "@opencode/util/larpco
 import { Cause, Effect, Exit } from "effect"
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { burnCurrentEgressIp, burnEgressIp, rotateEgress, type RotationOutcome } from "../larpcode-egress-service.js"
+import {
+  burnCurrentEgressIp,
+  burnEgressIp,
+  refreshIdentityForLimit,
+  rotateEgress,
+  type RotationOutcome,
+} from "../larpcode-egress-service.js"
 import { resetUsageAndRotate } from "../larpcode-usage-reset.js"
 import { Database } from "../database/database.js"
 import { SessionExecution } from "../session/execution.js"
@@ -58,12 +64,18 @@ import { clearLocalLimitState } from "../larpcode-limit-state.js"
 // the session retry hook waits for that rotation and asks the runner to retry
 // only when the probe answered (or could not tell). Rotation failures
 // (including the shared hourly cap) leave the original free-limit error in
-// place.
+// place. Automatic recovery resumes chats with a synthetic message
+// (`metadata.autoResume = true`) so no visible "continue" user bubble is added;
+// trailing barren/free-limit retry turns are reverted before resuming, and an
+// already-pending resume is not queued twice.
 //
-// It deliberately does not touch session ids, project ids, client labels, or
-// User-Agent values: opencode.ai's free gateway rejects non-official request
-// shapes with a synthetic `FreeUsageLimitError`. Shape-valid identity rotation
-// is a separate opt-in plugin (`egressIdentity`).
+// It deliberately does not touch project ids, client labels, or User-Agent
+// values: opencode.ai's free gateway rejects non-official request shapes with
+// a synthetic `FreeUsageLimitError`. Shape-valid session/cache identity
+// rotation is handled by the separate `egressIdentity` plugin (on by default).
+// A confirmed free-limit response refreshes that identity and the TLS
+// fingerprint before retrying, so a same-IP WARP rotation still gets a fresh
+// client-visible identity.
 //
 // Toggles (persisted in larpcode-settings.json, environment wins):
 //   autoRotate=false  disable (default ON).
@@ -2196,6 +2208,313 @@ function messageRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined
 }
 
+function messageInfo(raw: unknown): Record<string, unknown> | undefined {
+  const record = messageRecord(raw)
+  return record ? messageRecord(record.info) ?? record : undefined
+}
+
+function messageType(message: Record<string, unknown>): string {
+  return typeof message.type === "string" ? message.type : typeof message.role === "string" ? message.role : ""
+}
+
+function isAutoResumeMarker(message: Record<string, unknown>, text: string): boolean {
+  if (messageRecord(message.metadata)?.autoResume === true) return true
+  return text.trim().toLowerCase() === AUTO_PROMPT_TEXT
+}
+
+function assistantHasOutput(raw: Record<string, unknown>, message: Record<string, unknown>): boolean {
+  const parts = Array.isArray(message.content)
+    ? message.content
+    : Array.isArray(raw.parts)
+      ? raw.parts
+      : null
+  const tokens = messageRecord(message.tokens)
+  const output =
+    (typeof tokens?.output === "number" ? tokens.output : 0) +
+    (typeof tokens?.reasoning === "number" ? tokens.reasoning : 0)
+  const hasContent =
+    parts !== null &&
+    parts.some((item) => {
+      const part = messageRecord(item)
+      if (!part) return false
+      const type = typeof part.type === "string" ? part.type : ""
+      return (
+        type === "tool" ||
+        ((type === "text" || type === "reasoning") && typeof part.text === "string" && part.text.trim().length > 0)
+      )
+    })
+  const hasText = typeof message.text === "string" && message.text.trim().length > 0
+  return output > 0 || hasContent || hasText
+}
+
+/**
+ * Find the oldest trailing auto-resume/free-limit row to revert. Mirrors
+ * opencode-infinite's `find_trailing_free_limit_error_id`: a failed assistant or
+ * idle row carrying a free-limit error is reverted together with any trailing
+ * visible "continue" messages that followed it.
+ */
+export function findTrailingFreeLimitErrorId(messages: ReadonlyArray<unknown>): string | null {
+  let earliest: string | null = null
+  let sawFreeLimit = false
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const raw = messageRecord(messages[index])
+    if (!raw) break
+    const message = messageInfo(raw)
+    if (!message) break
+    const type = messageType(message)
+    const rawText = typeof message.text === "string" ? message.text.trim() : ""
+    const text = rawText.toLowerCase()
+
+    if (type === "user") {
+      const hasExtras =
+        (Array.isArray(message.files) && message.files.length > 0) ||
+        (Array.isArray(message.agents) && message.agents.length > 0) ||
+        (Array.isArray(message.skills) && message.skills.length > 0)
+      if (text === AUTO_PROMPT_TEXT && !hasExtras && sawFreeLimit) {
+        if (typeof message.id === "string" && message.id.length > 0) earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "synthetic") {
+      if (isAutoResumeMarker(message, rawText) && sawFreeLimit) {
+        if (typeof message.id === "string" && message.id.length > 0) earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "assistant") {
+      if (assistantHasOutput(raw, message)) break
+      if (isFreeLimitCompactionError(message.error)) {
+        sawFreeLimit = true
+        if (typeof message.id === "string" && message.id.length > 0) earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "idle") {
+      if (isFreeLimitCompactionError(message.error)) {
+        sawFreeLimit = true
+        if (typeof message.id === "string" && message.id.length > 0) earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "system") continue
+    break
+  }
+  return sawFreeLimit ? earliest : null
+}
+
+/**
+ * Exact port of opencode-infinite's `find_trailing_barren_resume_id`: find the
+ * oldest trailing auto-resume row followed only by failed/barren turns and no
+ * assistant output. Reverting from that marker removes the synthetic/legacy
+ * "continue" rows that made a chat look full of retries.
+ */
+export function findTrailingBarrenResumeId(messages: ReadonlyArray<unknown>): string | null {
+  let earliest: string | null = null
+  let sawFailure = false
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const raw = messageRecord(messages[index])
+    if (!raw) break
+    const message = messageInfo(raw)
+    if (!message) break
+    const type = messageType(message)
+    const rawText = typeof message.text === "string" ? message.text.trim() : ""
+    const text = rawText.toLowerCase()
+
+    if (type === "user") {
+      const hasExtras =
+        (Array.isArray(message.files) && message.files.length > 0) ||
+        (Array.isArray(message.agents) && message.agents.length > 0) ||
+        (Array.isArray(message.skills) && message.skills.length > 0)
+      if (text === AUTO_PROMPT_TEXT && !hasExtras) {
+        if (!sawFailure) break
+        if (typeof message.id === "string" && message.id.length > 0) earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "synthetic") {
+      if (isAutoResumeMarker(message, rawText) && typeof message.id === "string" && message.id.length > 0) {
+        earliest = message.id
+        continue
+      }
+      break
+    }
+
+    if (type === "assistant") {
+      if (assistantHasOutput(raw, message)) break
+      const error = message.error
+      const retry = message.retry
+      const failed =
+        (error !== undefined && error !== null && error !== false) ||
+        (retry !== undefined && retry !== null && retry !== false) ||
+        message.finish === "error"
+      if (failed) {
+        sawFailure = true
+        continue
+      }
+      break
+    }
+
+    if (type === "idle") {
+      const error = message.error
+      if (message.outcome === "failed" || (error !== undefined && error !== null && error !== false)) {
+        sawFailure = true
+        continue
+      }
+      break
+    }
+
+    if (type === "system") continue
+    break
+  }
+  return earliest
+}
+
+function hasTrailingPendingAutoResume(messages: ReadonlyArray<unknown>): boolean {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const raw = messageRecord(messages[index])
+    if (!raw) return false
+    const message = messageInfo(raw)
+    if (!message) return false
+    const type = messageType(message)
+    if (type === "system") continue
+    if (type === "synthetic") {
+      const text = typeof message.text === "string" ? message.text.trim() : ""
+      return isAutoResumeMarker(message, text)
+    }
+    return false
+  }
+  return false
+}
+
+function barrenResumeHitLimit(messages: ReadonlyArray<unknown>, targetID: string): boolean {
+  const index = messages.findIndex((raw) => messageInfo(raw)?.id === targetID)
+  if (index < 0) return false
+  for (let cursor = index + 1; cursor < messages.length; cursor++) {
+    const message = messageInfo(messages[cursor])
+    if (!message) continue
+    const type = messageType(message)
+    if ((type === "assistant" || type === "idle") && isFreeLimitCompactionError(message.error)) return true
+  }
+  return false
+}
+
+function trailingFailedCompactionHitLimit(messages: ReadonlyArray<unknown>): boolean {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messageInfo(messages[index])
+    if (!message) return false
+    const type = messageType(message)
+    if (type === "idle" || type === "system") continue
+    if (type === "compaction") {
+      const failed = message.status === "failed" || (message.error !== undefined && message.error !== null)
+      return failed && isFreeLimitCompactionError(message.error)
+    }
+    return false
+  }
+  return false
+}
+
+type CleanTrailingRetriesResult = {
+  readonly outcome: "ok" | "failed" | "cancelled"
+  readonly reverted: boolean
+  readonly pendingResume: boolean
+  readonly burnedAfterResume: boolean
+  readonly failedCompaction: boolean
+}
+
+const CLEAN_FAILED: CleanTrailingRetriesResult = {
+  outcome: "failed",
+  reverted: false,
+  pendingResume: false,
+  burnedAfterResume: false,
+  failedCompaction: false,
+}
+
+/**
+ * Clean trailing barren retry/free-limit rows before resuming a chat. Mirrors
+ * opencode-infinite's `clean_trailing_retries`: when the tail is a chain of
+ * failed turns and old "continue" rows (visible legacy prompts or synthetic
+ * auto-resumes), revert from the oldest such marker so the chat stays clean.
+ */
+async function cleanTrailingRetries(
+  ctx: ProbeContext,
+  sessionID: string,
+  gen: number,
+): Promise<CleanTrailingRetriesResult> {
+  if (gen !== autoState.generation) {
+    return { outcome: "cancelled", reverted: false, pendingResume: false, burnedAfterResume: false, failedCompaction: false }
+  }
+  const contextResult = await runSessionEffect(() =>
+    ctx.session.context({ sessionID: Session.ID.make(sessionID) }),
+  )
+  if (gen !== autoState.generation) {
+    return { outcome: "cancelled", reverted: false, pendingResume: false, burnedAfterResume: false, failedCompaction: false }
+  }
+  if (!contextResult.ok) return CLEAN_FAILED
+  const ordered = Array.isArray(contextResult.value) ? contextResult.value : []
+  if (ordered.length === 0) {
+    return { outcome: "ok", reverted: false, pendingResume: false, burnedAfterResume: false, failedCompaction: false }
+  }
+
+  const failedCompaction = trailingFailedCompactionHitLimit(ordered)
+  const pendingResume = hasTrailingPendingAutoResume(ordered)
+  const barrenTarget = findTrailingBarrenResumeId(ordered)
+  const burnedAfterResume = barrenTarget ? barrenResumeHitLimit(ordered, barrenTarget) : false
+  const limitTarget = findTrailingFreeLimitErrorId(ordered)
+  const targets: string[] = []
+  if (limitTarget) targets.push(limitTarget)
+  if (barrenTarget && !targets.includes(barrenTarget)) targets.push(barrenTarget)
+  if (targets.length === 0) {
+    return { outcome: "ok", reverted: false, pendingResume, burnedAfterResume: false, failedCompaction }
+  }
+
+  let stagedID: string | undefined
+  for (const candidate of targets) {
+    if (gen !== autoState.generation) {
+      return { outcome: "cancelled", reverted: false, pendingResume, burnedAfterResume: false, failedCompaction }
+    }
+    const staged = await runSessionEffect(() =>
+      ctx.session.revert.stage({
+        sessionID: Session.ID.make(sessionID),
+        messageID: SessionMessage.ID.make(candidate),
+        files: false,
+      }),
+    )
+    if (gen !== autoState.generation) {
+      if (staged.ok) {
+        await runSessionEffect(() => ctx.session.revert.clear({ sessionID: Session.ID.make(sessionID) }))
+      }
+      return { outcome: "cancelled", reverted: false, pendingResume, burnedAfterResume: false, failedCompaction }
+    }
+    if (staged.ok) {
+      stagedID = candidate
+      break
+    }
+  }
+  if (!stagedID) {
+    return { outcome: "failed", reverted: false, pendingResume, burnedAfterResume: false, failedCompaction }
+  }
+  const committed = await runSessionEffect(() =>
+    ctx.session.revert.commit({ sessionID: Session.ID.make(sessionID) }),
+  )
+  if (!committed.ok || gen !== autoState.generation) {
+    if (gen === autoState.generation) {
+      await runSessionEffect(() => ctx.session.revert.clear({ sessionID: Session.ID.make(sessionID) }))
+    }
+    return { outcome: "failed", reverted: false, pendingResume, burnedAfterResume: false, failedCompaction }
+  }
+  return { outcome: "ok", reverted: true, pendingResume: false, burnedAfterResume, failedCompaction }
+}
+
 function messageTokensTotal(message: Record<string, unknown>): number {
   const tokens = messageRecord(message.tokens)
   if (!tokens) return 0
@@ -2682,10 +3001,53 @@ async function runAutoResetPass(
     }
     resumeState.inFlight.add(sessionID)
     try {
-      await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
-      // Record only after the prompt was accepted; a refused prompt is not a
-      // delivered continuation.
+      // Revert trailing barren/free-limit retry rows before resuming so old
+      // visible "continue" prompts or failed re-runs do not pile up in the chat.
+      const cleaned = await cleanTrailingRetries(ctx, sessionID, gen)
+      if (gen !== autoState.generation) return {}
+      if (cleaned.outcome === "cancelled") return {}
+      if (cleaned.outcome === "failed") {
+        writeDiag(`[auto-reset] prompt skipped session=${sessionID} reason=cleanup-failed`)
+        continue
+      }
+      if (cleaned.pendingResume && !cleaned.reverted) {
+        writeDiag(`[auto-reset] prompt skipped session=${sessionID} reason=resume-pending`)
+        continue
+      }
+      if (cleaned.reverted) {
+        writeDiag(`[auto-reset] trailing retries reverted session=${sessionID}`)
+      }
+      if ((cleaned.reverted && cleaned.burnedAfterResume) || cleaned.failedCompaction) {
+        if (plan.kind === "rotate") {
+          const compacted = await maybeAutoCompactRoot(ctx, services, { root: sessionID, url, mode: plan.mode }, gen)
+          if (gen !== autoState.generation) return {}
+          if (compacted === "failed-limit" || compacted === "failed-other") {
+            writeDiag(`[auto-reset] prompt skipped session=${sessionID} reason=compact-${compacted}`)
+            continue
+          }
+        }
+      }
+      // Resume through a synthetic message: it wakes the session without
+      // adding a visible user "continue" bubble to the transcript.
+      const resumed = await runSessionEffect(() =>
+        ctx.session.synthetic({
+          sessionID: Session.ID.make(sessionID),
+          text: AUTO_PROMPT_TEXT,
+          metadata: { autoResume: true },
+        }),
+      )
+      if (gen !== autoState.generation) return {}
+      if (!resumed.ok) {
+        // One chat refusing the resume must not stop the rest of the wave.
+        console.warn(
+          `[larpcode-auto-rotate] auto reset synthetic resume failed for ${sessionID}: ${errorText(resumed.error)}`,
+        )
+        continue
+      }
+      // Record only after the synthetic resume was accepted; a refused resume
+      // is not a delivered continuation.
       autoState.lastPromptAt.set(sessionID, Date.now())
+      writeDiag(`[auto-reset] resumed session=${sessionID} synthetic=true`)
     } catch (caught) {
       // One chat refusing the prompt must not stop the rest of the wave.
       console.warn(`[larpcode-auto-rotate] auto reset prompt failed for ${sessionID}: ${String(caught)}`)
@@ -2908,8 +3270,11 @@ export const Plugin = define({
         if (settings.autoReset) {
           // Default path: reset usage counters (+ rotate egress when the live
           // gate allows it), then send "continue" to the triggering chat and
-          // active roots. The hook returns immediately so the failed request
-          // can settle before the wave prompts those sessions.
+          // active roots. Refresh identity/tls first so the retry is fresh even
+          // when rotation returns the same exit IP. The hook returns
+          // immediately so the failed request can settle before the wave
+          // prompts those sessions.
+          refreshIdentityForLimit()
           scheduleAutoReset(ctx, autoServices, sessionID, event.request.url, event)
           return
         }
@@ -2967,6 +3332,7 @@ export const Plugin = define({
         state.roundSessions.add(sessionID)
         diag(`trigger session=${sessionID} mode=${mode} ip=${triggerIdentity ?? "unknown"} model=${modelName ?? "unknown"}`)
 
+        refreshIdentityForLimit()
         burnCurrentEgressIp("quota limit")
         requestRotation(ctx, sessionID, eventModel, settings.resumeAfterRotation, mode)
       }).pipe(Effect.catch(() => Effect.void))

@@ -152,7 +152,7 @@ export function limitScope(budget: UsageLimitsBudget, workspace: string | undefi
         ? `Everyone in ${workspace ?? "the workspace"}`
         : "You and others"
   if (budget.per === "model") return who
-  return `${who} · ${limitModels(budget)}`
+  return `${who} ┬╖ ${limitModels(budget)}`
 }
 
 function limitModels(budget: UsageLimitsBudget) {

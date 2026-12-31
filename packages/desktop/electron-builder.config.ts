@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import { copyFile, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -13,7 +14,8 @@ const packageDir = path.dirname(fileURLToPath(import.meta.url))
 
 // The Electron 42 packaging update briefly installed Linux launchers/icons under
 // "opencode-desktop". Keep that hidden desktop entry around so existing GNOME/KDE
-// pins still resolve after the canonical app id changes back to ai.opencode.desktop.
+// pins still resolve. LarpCode now uses its own app id, so this legacy entry only
+// keeps an old upstream launcher hidden instead of breaking desktop integration.
 const legacyDesktopEntry = path.join(packageDir, "resources", "linux", "opencode-desktop.desktop")
 
 const legacyDesktopEntryFpm = `${legacyDesktopEntry}=/usr/share/applications/opencode-desktop.desktop`
@@ -42,27 +44,42 @@ function resolveChannel() {
   return "dev"
 }
 
+// The build/pack scripts set OPENCODE_VERSION from Script.version. Read the
+// repo-root VERSION when electron-builder is invoked directly so packaged
+// metadata never falls back to the workspace package version. Preview build
+// numbers are artifact metadata only and never become the packaged version.
+function resolveVersion(): string | undefined {
+  const env = process.env.OPENCODE_VERSION?.trim()
+  if (env && !env.startsWith("0.0.0-")) return env
+
+  try {
+    const value = readFileSync(path.join(packageDir, "../../VERSION"), "utf8").trim()
+
+    return /^\d+\.\d+\.\d+$/.test(value) ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
 const APP_IDS = {
   dev: "ai.larpcode.desktop.dev",
   beta: "ai.larpcode.desktop.beta",
   prod: "ai.larpcode.desktop",
 } as const
 
-// The update service answers a multi-range request that carries electron-updater's `Cache-Control: no-cache` with the
-// whole file instead of `multipart/byteranges`, so every differential download failed and fell back to the full
-// installer. One range per request keeps it differential.
-function updateFeed(feed: "dev" | "beta" | "latest") {
-  return {
-    provider: "generic",
-    url: `https://opencode.ai/update/api/${feed}/desktop/opencode/`,
-    channel: "latest",
-    useMultipleRangeRequest: false,
-  }
-}
+// LarpCode publishes installers and update metadata to GitHub Releases. The
+// generic provider reads `app-update.yml` from the bundled resources and
+// resolves relative artifact names against this latest-release directory.
+const LARPCODE_UPDATE_FEED = {
+  provider: "generic",
+  url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",
+  channel: "latest",
+  useMultipleRangeRequest: false,
+} as const
 
 // libappimage (used by AppImageLauncher) resolves the .desktop entry inside an
 // AppImage by globbing `*.desktop` at the squashfs root. If the main
-// executable itself ends in `.desktop` (prod appId `ai.opencode.desktop`), the
+// executable itself ends in `.desktop` (prod appId `ai.larpcode.desktop`), the
 // ELF binary matches the glob and is parsed as a desktop entry, so
 // integration fails with `Malformed desktop entry: Unexpected char '\x7f' at 0`
 // (0x7F is the first byte of the ELF magic).
@@ -79,20 +96,22 @@ const getBase = (appId: string): Configuration => {
   const desktopName = `${appId}.desktop`
 
   return {
-    artifactName: "opencode-desktop-${os}-${arch}.${ext}",
+    artifactName: "larpcode-desktop-${os}-${arch}.${ext}",
     directories: {
       output: "dist",
       buildResources: "resources",
     },
     // Linux launchers are .desktop files, so this is the desktop file name,
     // not just the app id. For prod, app id "ai.larpcode.desktop" becomes
-    // "ai.opencode.desktop.desktop".
+    // "ai.larpcode.desktop.desktop".
     // https://developer.gnome.org/documentation/guidelines/maintainer/integrating.html
     // https://www.electron.build/docs/linux/
-    // Release builds take their version from OPENCODE_VERSION instead of rewriting package.json.
-    extraMetadata: process.env.OPENCODE_VERSION
-      ? { desktopName, version: process.env.OPENCODE_VERSION }
-      : { desktopName },
+    // Release builds take their version from OPENCODE_VERSION / VERSION instead of rewriting package.json.
+    extraMetadata: (() => {
+      const version = resolveVersion()
+
+      return version ? { desktopName, version } : { desktopName }
+    })(),
     files: [
       "out/**/*",
       "resources/**/*",
@@ -220,7 +239,7 @@ const getBase = (appId: string): Configuration => {
       target: ["dmg", "zip"],
     },
     protocols: {
-      name: "OpenCode",
+      name: "LarpCode",
       schemes: ["opencode"],
     },
     win: {
@@ -240,7 +259,7 @@ const getBase = (appId: string): Configuration => {
       category: "Development",
       executableName: linuxExecutableName(appId),
       // Derive the installed `.desktop` filename from `desktopName`
-      // (`ai.opencode.desktop.desktop` for prod) instead of `executableName`,
+      // (`ai.larpcode.desktop.desktop` for prod) instead of `executableName`,
       // so window association is unaffected by the executable rename above.
       syncDesktopName: true,
       desktop: {
@@ -265,8 +284,8 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "OpenCode Dev",
-        publish: updateFeed("dev"),
+        productName: "LarpCode Dev",
+        publish: { ...LARPCODE_UPDATE_FEED },
         deb: { fpm: [...previewCompressionFpm("deb"), metainfoFpm(appId)] },
         rpm: {
           packageName: "opencode-dev",
@@ -279,9 +298,9 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "OpenCode Beta",
-        protocols: { name: "OpenCode Beta", schemes: ["opencode"] },
-        publish: updateFeed("beta"),
+        productName: "LarpCode Beta",
+        protocols: { name: "LarpCode Beta", schemes: ["opencode"] },
+        publish: { ...LARPCODE_UPDATE_FEED },
         deb: { fpm: [...previewCompressionFpm("deb"), metainfoFpm(appId)] },
         rpm: {
           packageName: "opencode-beta",
@@ -294,14 +313,14 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "OpenCode",
-        protocols: { name: "OpenCode", schemes: ["opencode"] },
+        productName: "LarpCode",
+        protocols: { name: "LarpCode", schemes: ["opencode"] },
         // An Icon Composer package compiles to Assets.car, which macOS 26 and later draw the app icon from
         // (Dock, Finder, system dialogs and the system icon styles). Older macOS keeps using the ICNS.
         mac: { ...base.mac, icon: "resources/icons/icon.icon" },
         // The DMG volume icon would otherwise use the same actool-generated ICNS.
         dmg: { icon: "resources/icons/icon.icns" },
-        publish: updateFeed("latest"),
+        publish: { ...LARPCODE_UPDATE_FEED },
         deb: { fpm: [metainfoFpm(appId), legacyDesktopEntryFpm] },
         rpm: { packageName: "opencode", fpm: [rpmNoBuildIdLinksFpm, metainfoFpm(appId), legacyDesktopEntryFpm] },
       }

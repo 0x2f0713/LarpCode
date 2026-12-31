@@ -296,12 +296,12 @@ export const LARPCODE_COPY = {
     "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
   "settings.network.rotation.cap": "Up to {{max}} rotations per hour, shared across LarpCode.",
   "settings.network.rotation.title": "Automatic rotation",
-  "settings.network.rotation.autoReset": "Auto-reset on opencode.ai limits",
+  "settings.network.rotation.autoReset": "Automatic recovery on opencode.ai limits",
   "settings.network.rotation.autoReset.description":
-    "When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send \"continue\" to the triggering and active root sessions. When off, legacy rotation and resume-after-rotation apply.",
+    "One switch for auto-reset and auto-rotate. When opencode.ai returns a free-usage limit error, reset local usage counters, rotate the exit IP when WARP or Tor is active, and continue chats if enabled below. Turn off to disable all automatic limit handling.",
   "settings.network.rotation.autoContinue": "Continue chats after automatic recovery",
   "settings.network.rotation.autoContinue.description":
-    "When auto-reset or legacy rotation recovers a limit, send a synthetic \"continue\" prompt or retry the refused request after a successful rotation. Turn off to reset counters and rotate without continuing chats.",
+    "When automatic recovery resets counters or rotates the exit IP, send a synthetic \"continue\" prompt to the affected chats. Turn off to reset counters and rotate without resuming chats.",
   "settings.network.rotation.auto": "Rotate on opencode.ai limits",
   "settings.network.rotation.auto.description":
     "When opencode.ai refuses a request because you reached its limit, rotate to a new IP so you can keep coding. Kilo Free requests are never rotated.",

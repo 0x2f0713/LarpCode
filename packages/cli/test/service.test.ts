@@ -4,7 +4,7 @@ import { Service, type Info } from "@opencode/client/effect/service"
 import { Global } from "@opencode/util/global"
 import { OPENCODE_VERSION } from "../src/version"
 import { expect, test } from "bun:test"
-import { Clock, Deferred, Duration, Effect, FileSystem, Queue, Schedule, Schema } from "effect"
+import { Clock, Deferred, Duration, Effect, FileSystem, Queue, Ref, Schedule, Schema } from "effect"
 import { NetAddress } from "effect/net"
 import { TestClock } from "effect/testing"
 import fs from "node:fs/promises"
@@ -364,6 +364,14 @@ test("preview registration migration never moves stable discovery", async () => 
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+
+it.effect("an intact managed service registration keeps its owner running", () =>
+  Effect.gen(function* () {
+    const service = yield* registered()
+    expect(yield* Ref.get(service.stopped)).toBe(false)
+    yield* service.cleanup
+  }),
+)
 
 it.effect("deleting a managed service registration stops its owner", () =>
   Effect.gen(function* () {
@@ -841,6 +849,7 @@ const registered = Effect.fnUntraced(function* () {
   const fileSystem = yield* FileSystem.FileSystem
   const file = path.join(yield* fileSystem.makeTempDirectoryScoped(), "service-local.json")
   const stopped = yield* Deferred.make<void>()
+  const stopObserved = yield* Ref.make(false)
   const clock = yield* Clock.Clock
   const sleeps = yield* Queue.unbounded<Duration.Duration>()
   const watched: Clock.Clock = {
@@ -852,7 +861,10 @@ const registered = Effect.fnUntraced(function* () {
     password: "secret",
     id: "owner",
     file,
-    shutdown: Deferred.succeed(stopped, undefined).pipe(Effect.asVoid),
+    shutdown: Ref.set(stopObserved, true).pipe(
+      Effect.andThen(Deferred.succeed(stopped, undefined)),
+      Effect.asVoid,
+    ),
   }).pipe(Effect.provideService(Clock.Clock, watched))
   // The watch's immediate first check reads the intact file, so the damage is found by a scheduled check.
   yield* Queue.take(sleeps)
@@ -860,7 +872,7 @@ const registered = Effect.fnUntraced(function* () {
     Deferred.await(stopped),
     TestClock.adjust("5 seconds").pipe(Effect.andThen(Queue.take(sleeps)), Effect.forever),
   )
-  return { fileSystem, file, stops, cleanup }
+  return { fileSystem, file, stopped: stopObserved, stops, cleanup }
 })
 
 function serviceEnv(root: string, content = "{}") {

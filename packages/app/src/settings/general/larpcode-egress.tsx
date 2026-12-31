@@ -1532,9 +1532,11 @@ export function SettingsNetwork() {
                           <Switch
                             data-action="settings-network-auto-reset"
                             aria-label={t("settings.network.rotation.autoReset")}
-                            checked={rotation().autoReset}
+                            checked={rotation().autoReset || rotation().autoRotate}
                             disabled={page.rotationBusy}
-                            onChange={(checked) => void updateRotation({ autoReset: checked })}
+                            onChange={(checked) =>
+                              void updateRotation({ autoReset: checked, autoRotate: checked })
+                            }
                           />
                         </SettingsRow>
                         <SettingsRow
@@ -1547,18 +1549,6 @@ export function SettingsNetwork() {
                             checked={rotation().autoContinue}
                             disabled={page.rotationBusy}
                             onChange={(checked) => void updateRotation({ autoContinue: checked })}
-                          />
-                        </SettingsRow>
-                        <SettingsRow
-                          title={t("settings.network.rotation.auto")}
-                          description={t("settings.network.rotation.auto.description")}
-                        >
-                          <Switch
-                            data-action="settings-network-auto-rotate"
-                            aria-label={t("settings.network.rotation.auto")}
-                            checked={rotation().autoRotate}
-                            disabled={page.rotationBusy}
-                            onChange={(checked) => void updateRotation({ autoRotate: checked })}
                           />
                         </SettingsRow>
                         <SettingsRow

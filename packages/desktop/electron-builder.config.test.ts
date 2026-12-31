@@ -14,9 +14,9 @@ import { verifyPreviewBinding } from "./script/preview-binding"
 const { FileMatcher } = createRequire(import.meta.resolve("electron-builder"))("app-builder-lib/out/fileMatcher")
 
 const channels = [
-  { channel: "dev", appId: "ai.opencode.desktop.dev", feed: "dev" },
-  { channel: "beta", appId: "ai.opencode.desktop.beta", feed: "beta" },
-  { channel: "prod", appId: "ai.opencode.desktop", feed: "latest" },
+  { channel: "dev", appId: "ai.larpcode.desktop.dev", productName: "LarpCode Dev" },
+  { channel: "beta", appId: "ai.larpcode.desktop.beta", productName: "LarpCode Beta" },
+  { channel: "prod", appId: "ai.larpcode.desktop", productName: "LarpCode" },
 ] as const
 
 function load(channel: string, target?: string): Configuration {
@@ -48,13 +48,19 @@ function trimFilter(dir: string, config: Configuration) {
   ]).createFilter()
 }
 
-test.each(channels)("channel identity for $channel", ({ channel, appId, feed }) => {
+test.each(channels)("channel identity for $channel", ({ channel, appId, productName }) => {
   const config = load(channel)
   expect(config.appId).toBe(appId)
-  // Every published channel updates from its own feed on the update service, one byte range per request.
+  expect(config.productName).toBe(productName)
+  expect(config.artifactName).toBe("larpcode-desktop-${os}-${arch}.${ext}")
+  expect(config.protocols).toEqual({
+    name: channel === "dev" ? "LarpCode" : productName,
+    schemes: ["opencode"],
+  })
+  // LarpCode publishes every channel from the latest GitHub release metadata.
   expect(config.publish).toEqual({
     provider: "generic",
-    url: `https://opencode.ai/update/api/${feed}/desktop/opencode/`,
+    url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",
     channel: "latest",
     useMultipleRangeRequest: false,
   })

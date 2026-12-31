@@ -8,13 +8,18 @@ export function roots(app: string) {
   const home = os.homedir()
   // A standalone LarpCode CLI runs without the desktop launcher that normally
   // sets XDG roots. Keep it out of OpenCode's ~/.local/share/opencode and use the
-  // same LarpCode-owned roots as the desktop app instead.
+  // same LarpCode-owned roots as the desktop app instead. Electron's userData is
+  // `<appData>/ai.larpcode.desktop`, so standalone and desktop agree on every OS.
   const standalone = typeof LARPCODE_CLI_DISTRIBUTION === "string"
-  const appData = process.env.APPDATA || (home ? path.join(home, "AppData", "Roaming") : undefined)
-  const standaloneRoot =
-    standalone && process.platform === "win32" && appData
-      ? path.join(appData, "ai.larpcode.desktop", "xdg")
-      : undefined
+  const appData =
+    process.platform === "win32"
+      ? process.env.APPDATA || (home ? path.join(home, "AppData", "Roaming") : undefined)
+      : process.platform === "darwin"
+        ? home
+          ? path.join(home, "Library", "Application Support")
+          : undefined
+        : process.env.XDG_CONFIG_HOME || (home ? path.join(home, ".config") : undefined)
+  const standaloneRoot = standalone && appData ? path.join(appData, "ai.larpcode.desktop", "xdg") : undefined
   const fallback = (name: "data" | "cache" | "config" | "state", directory: string | undefined) =>
     standaloneRoot ? path.join(standaloneRoot, name) : directory
   const data = process.env.XDG_DATA_HOME || fallback("data", home ? path.join(home, ".local", "share") : undefined)

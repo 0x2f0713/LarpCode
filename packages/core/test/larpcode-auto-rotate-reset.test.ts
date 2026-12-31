@@ -31,13 +31,16 @@ const service = await import("@opencode/core/larpcode-egress-service")
 const state = await import("@opencode/util/larpcode-egress-state")
 const rotation = await import("@opencode/util/larpcode-rotation-limit")
 const history = await import("@opencode/util/larpcode-egress-history")
+const fingerprint = await import("@opencode/util/larpcode-fingerprint")
+const identityEpoch = await import("@opencode/util/larpcode-identity-epoch")
 
 type Handler = (event: unknown) => Effect.Effect<void, never, never>
 
 const handlers = new Map<string, Handler>()
 const sessions = new Map<string, { parentID?: string }>()
 let activeSessions = new Set<string>()
-const promptCalls: Array<{ sessionID: string; text: string }> = []
+const syntheticCalls: Array<{ sessionID: string; text: string }> = []
+const syntheticMetadata: Array<Record<string, unknown> | undefined> = []
 let promptFailures = new Set<string>()
 let promptHook: ((sessionID: string, text: string) => Promise<void> | undefined) | undefined
 const dbRuns: string[] = []
@@ -148,10 +151,24 @@ const fakeContext = {
         }
         return Effect.succeed({})
       }
-      promptCalls.push({ sessionID, text: input.text })
+      return Effect.succeed({})
+    },
+    synthetic: (input: { sessionID: string; text: string; metadata?: Record<string, unknown> }) => {
+      const sessionID = String(input.sessionID)
+      syntheticMetadata.push(input.metadata)
+      syntheticCalls.push({ sessionID, text: input.text })
       const gate = promptHook?.(sessionID, input.text)
       if (gate) return Effect.promise(() => gate).pipe(Effect.as({}))
-      if (promptFailures.has(sessionID)) return Effect.fail(new Error(`prompt refused: ${sessionID}`))
+      if (promptFailures.has(sessionID)) return Effect.fail(new Error(`resume refused: ${sessionID}`))
+      const list = sessionMessages.get(sessionID) ?? []
+      list.push({
+        id: `msg_synthetic_${++sessionMessageSeq}`,
+        type: "synthetic",
+        text: input.text,
+        ...(input.metadata ? { metadata: input.metadata } : {}),
+        time: { created: Date.now() },
+      })
+      sessionMessages.set(sessionID, list)
       return Effect.succeed({})
     },
     context: (input: { sessionID: string }) => {
@@ -341,7 +358,8 @@ beforeEach(async () => {
   handlers.clear()
   sessions.clear()
   activeSessions = new Set()
-  promptCalls.length = 0
+  syntheticCalls.length = 0
+  syntheticMetadata.length = 0
   promptFailures = new Set()
   promptHook = undefined
   dbRuns.length = 0
@@ -372,6 +390,7 @@ beforeEach(async () => {
   rotation.resetRotationLimit()
   history.resetEgressHistory()
   state.resetEgressSnapshot()
+  identityEpoch.resetEgressIdentityGenerationsForTests()
   service._resetEgressServiceForTests({
     rotateWarp: async (options: any) => {
       rotateWarpCalls += 1
@@ -399,6 +418,20 @@ afterEach(async () => {
 })
 
 describe("autoReset on opencode.ai free-pool refusal", () => {
+  test("refreshes identity generation and TLS fingerprint before retrying a refusal", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    const beforeNonce = fingerprint.readFingerprint()?.nonce
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => syntheticCalls.length === 1, "auto reset prompt")
+
+    expect(identityEpoch.egressIdentityEpoch("203.0.113.5")).toBe("203.0.113.5\u0000g1")
+    const afterNonce = fingerprint.readFingerprint()?.nonce
+    expect(afterNonce).toBeTruthy()
+    expect(afterNonce).not.toBe(beforeNonce)
+  })
+
   test.each([
     ["429", 429],
     ["403", 403],
@@ -416,9 +449,9 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", status, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "auto reset prompt")
+    await waitFor(() => syntheticCalls.length === 1, "auto reset prompt")
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
     expect(dbRuns[0]).toContain("UPDATE session_v2")
     expect(dbRuns[0]).toContain("cost = 0")
@@ -441,7 +474,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     await waitFor(() => rotation.rotationTimestamps().length === 1, "rotation without auto continue")
     await sleep(80)
 
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(2)
     expect(dbRuns[0]).toContain("UPDATE session_v2")
     expect(rotateWarpCalls).toBe(1)
@@ -475,9 +508,9 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "auto reset prompt")
+    await waitFor(() => syntheticCalls.length === 1, "auto reset prompt")
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
     expect(dbRuns[0]).toContain("UPDATE session_v2")
     expect(dbRuns[1]).toContain("DELETE FROM event")
@@ -499,7 +532,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     await sleep(80)
 
     // Recovery never completed, so the chat must not be told to continue.
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(2)
     expect(rotateWarpCalls).toBe(0)
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
@@ -533,11 +566,11 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "auto reset prompt after retry")
+    await waitFor(() => syntheticCalls.length === 1, "auto reset prompt after retry")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     expect(history.isBurnedIp("203.0.113.9")).toBe(true)
@@ -576,7 +609,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotateWarpCalls).toBe(3)
     expect(probeCreated).toHaveLength(3)
     expect(probeRemoved).toEqual(["ses_probe_1", "ses_probe_2"])
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.11")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
     expect(rotation.rotationTimestamps()).toHaveLength(3)
@@ -605,12 +638,12 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after same_ip retry")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after same_ip retry")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
     expect(probeCreated).toHaveLength(1)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
   })
@@ -646,14 +679,14 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
     await waitFor(() => rotateWarpCalls === 1, "first rotation attempt")
     await sleep(15)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(rotateWarpCalls).toBe(1)
-    await waitFor(() => promptCalls.length === 1, "prompt after the retry succeeds")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after the retry succeeds")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
     expect(probeCreated).toHaveLength(1)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
     // Both rotation reservations (the failed attempt and the successful retry)
     // are recorded against the shared hourly cap.
@@ -692,11 +725,11 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
     try {
       await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-      await waitFor(() => promptCalls.length === 1, "prompt after recovery bypass")
+      await waitFor(() => syntheticCalls.length === 1, "prompt after recovery bypass")
       await sleep(20)
       expect(rotateWarpCalls).toBe(1)
       expect(rotateOptions[0]).toMatchObject({ skipFreshRegistration: true })
-      expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+      expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
       expect(state.readDiagTail(200).lines.join("\n")).toContain(
         `[egress] recovery bypass registration-backoff protocol=wireguard`,
       )
@@ -750,7 +783,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
       expect(rotateOptions).toHaveLength(1)
       expect(rotateOptions[0]).toMatchObject({ skipFreshRegistration: true })
       expect(rotateWarpCalls).toBe(1)
-      expect(promptCalls).toHaveLength(0)
+      expect(syntheticCalls).toHaveLength(0)
       expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
     } finally {
       fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
@@ -777,12 +810,12 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after unknown probe then ok")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after unknown probe then ok")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
     expect(probeCreated).toHaveLength(1)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(history.isBurnedIp("203.0.113.9")).toBe(false)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
   })
@@ -809,7 +842,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
 
     expect(rotateWarpCalls).toBe(3)
     expect(probeCreated).toHaveLength(1)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.9")).toBe(false)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
   })
@@ -823,7 +856,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
     await sleep(40)
 
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(0)
     expect(rotateWarpCalls).toBe(0)
     expect(history.burnedIps()).toHaveLength(0)
@@ -840,7 +873,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     // The legacy path never sends the auto-reset "continue" prompt; it resumes
     // through the retry hook instead.
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(0)
   })
 
@@ -862,7 +895,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     const retryEvent = { ...event, decision: retryDecision }
     await runRetry(retryEvent)
     expect(retryEvent.decision).toBe(retryDecision)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(0)
   })
 
@@ -881,7 +914,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     await runResponse("https://api.example.com/v1/messages", 429, QUOTA, "ses_chat")
     await sleep(40)
 
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(0)
   })
 })
@@ -912,10 +945,10 @@ describe("autoReset participants", () => {
     ])
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length >= 3, "participant prompts")
+    await waitFor(() => syntheticCalls.length >= 3, "participant prompts")
     await sleep(40)
 
-    expect(promptCalls).toEqual([
+    expect(syntheticCalls).toEqual([
       { sessionID: "ses_chat", text: "continue" },
       { sessionID: "ses_root2", text: "continue" },
       { sessionID: "ses_root3", text: "continue" },
@@ -930,10 +963,10 @@ describe("autoReset participants", () => {
     sessions.set("ses_root9", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_sub")
-    await waitFor(() => promptCalls.length === 1, "root trigger prompt")
+    await waitFor(() => syntheticCalls.length === 1, "root trigger prompt")
     await sleep(40)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
   })
 
   test("a peer limit during root recovery does not trigger another rotation or prompt", async () => {
@@ -942,15 +975,15 @@ describe("autoReset participants", () => {
     sessions.set("ses_sub", { parentID: "ses_root9" })
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_root9")
-    await waitFor(() => promptCalls.length === 1, "root recovery prompt")
+    await waitFor(() => syntheticCalls.length === 1, "root recovery prompt")
     expect(rotateWarpCalls).toBe(1)
-    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_sub")
     await sleep(80)
 
     expect(rotateWarpCalls).toBe(1)
-    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
   })
 
   test("waits for the triggering session to leave the active set and includes roots that became active", async () => {
@@ -975,10 +1008,10 @@ describe("autoReset participants", () => {
     }, 40)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length >= 2, "settled participants")
+    await waitFor(() => syntheticCalls.length >= 2, "settled participants")
     await sleep(30)
 
-    expect(promptCalls.map((call) => call.sessionID).sort()).toEqual(["ses_chat", "ses_late"])
+    expect(syntheticCalls.map((call) => call.sessionID).sort()).toEqual(["ses_chat", "ses_late"])
   })
 
   test("bounds the settle wait when the triggering session never leaves the active set", async () => {
@@ -1000,12 +1033,12 @@ describe("autoReset participants", () => {
     const began = Date.now()
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "bounded settle prompt")
+    await waitFor(() => syntheticCalls.length === 1, "bounded settle prompt")
     const elapsed = Date.now() - began
 
     expect(elapsed).toBeGreaterThanOrEqual(100)
     expect(elapsed).toBeLessThan(1_500)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
   })
 
   test("caps the number of prompted participants", async () => {
@@ -1024,10 +1057,10 @@ describe("autoReset participants", () => {
     activeSessions = new Set(["ses_a", "ses_b", "ses_c", "ses_d"])
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length >= 3, "capped prompts")
+    await waitFor(() => syntheticCalls.length >= 3, "capped prompts")
     await sleep(40)
 
-    expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_chat", "ses_a", "ses_b"])
+    expect(syntheticCalls.map((call) => call.sessionID)).toEqual(["ses_chat", "ses_a", "ses_b"])
   })
 
   test("one failing prompt does not stop the other prompts or the reset", async () => {
@@ -1039,10 +1072,10 @@ describe("autoReset participants", () => {
     promptFailures.add("ses_chat")
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length >= 2, "resilient prompts")
+    await waitFor(() => syntheticCalls.length >= 2, "resilient prompts")
     await sleep(30)
 
-    expect(promptCalls).toEqual([
+    expect(syntheticCalls).toEqual([
       { sessionID: "ses_chat", text: "continue" },
       { sessionID: "ses_root2", text: "continue" },
     ])
@@ -1056,9 +1089,9 @@ describe("autoReset participants", () => {
     dbFail = true
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after reset failure")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after reset failure")
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(0)
   })
 })
@@ -1072,10 +1105,10 @@ describe("autoReset loop guards", () => {
 
     await Effect.runPromise(handlers.get("http.response")!(event))
     await Effect.runPromise(handlers.get("http.response")!(event))
-    await waitFor(() => promptCalls.length === 1, "single prompt for replayed event")
+    await waitFor(() => syntheticCalls.length === 1, "single prompt for replayed event")
     await sleep(60)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
   })
 
@@ -1097,10 +1130,10 @@ describe("autoReset loop guards", () => {
 
     await Effect.runPromise(handlers.get("http.response")!(first))
     await Effect.runPromise(handlers.get("http.response")!(second))
-    await waitFor(() => promptCalls.length === 1, "single prompt for shared response")
+    await waitFor(() => syntheticCalls.length === 1, "single prompt for shared response")
     await sleep(60)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
   })
 
@@ -1113,10 +1146,10 @@ describe("autoReset loop guards", () => {
 
     await Effect.runPromise(handlers.get("http.response")!(first))
     await Effect.runPromise(handlers.get("http.response")!(second))
-    await waitFor(() => promptCalls.length === 1, "single prompt for keyed replay")
+    await waitFor(() => syntheticCalls.length === 1, "single prompt for keyed replay")
     await sleep(60)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
   })
 
@@ -1126,18 +1159,31 @@ describe("autoReset loop guards", () => {
     sessions.set("ses_chat", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "first prompt")
+    await waitFor(() => syntheticCalls.length === 1, "first prompt")
     await sleep(20)
     expect(dbRuns).toHaveLength(2)
 
+    // Simulate the resumed turn failing on the same limit again: the failed
+    // row and the prior synthetic resume are reverted together before resuming.
+    sessionMessages.set("ses_chat", [
+      ...(sessionMessages.get("ses_chat") ?? []),
+      {
+        id: `msg_assistant_${++sessionMessageSeq}`,
+        type: "assistant",
+        error: { type: "provider.free-limit", message: "free limit" },
+        time: { created: Date.now() },
+      },
+    ])
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "repeat prompt")
+    await waitFor(() => syntheticCalls.length === 2, "repeat prompt")
     await sleep(20)
 
-    expect(promptCalls).toEqual([
+    expect(syntheticCalls).toEqual([
       { sessionID: "ses_chat", text: "continue" },
       { sessionID: "ses_chat", text: "continue" },
     ])
+    expect(syntheticMetadata).toEqual([{ autoResume: true }, { autoResume: true }])
+    expect(revertCommitCalls).toEqual(["ses_chat"])
     expect(dbRuns).toHaveLength(4)
   })
 
@@ -1152,7 +1198,7 @@ describe("autoReset loop guards", () => {
     promptHook = (sessionID) => (sessionID === "ses_chat" ? gate : undefined)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    await waitFor(() => syntheticCalls.length === 1, "first prompt blocked")
     // A distinct response from the same failed turn arrives before the
     // continue prompt is accepted; it must not trigger a second wave/prompt.
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
@@ -1160,7 +1206,7 @@ describe("autoReset loop guards", () => {
     release()
     await sleep(60)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(dbRuns).toHaveLength(2)
   })
 
@@ -1176,15 +1222,15 @@ describe("autoReset loop guards", () => {
     promptHook = (sessionID) => (sessionID === "ses_a" ? gate : undefined)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
-    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    await waitFor(() => syntheticCalls.length === 1, "first prompt blocked")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_b")
     await sleep(20)
     release()
-    await waitFor(() => promptCalls.length >= 2, "fresh session prompt")
+    await waitFor(() => syntheticCalls.length >= 2, "fresh session prompt")
     await sleep(40)
 
-    expect(promptCalls).toEqual([
+    expect(syntheticCalls).toEqual([
       { sessionID: "ses_a", text: "continue" },
       { sessionID: "ses_b", text: "continue" },
     ])
@@ -1202,13 +1248,13 @@ describe("autoReset loop guards", () => {
     try {
       await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
       await sleep(60)
-      expect(promptCalls).toHaveLength(0)
+      expect(syntheticCalls).toHaveLength(0)
       expect(dbRuns).toHaveLength(2)
 
       host[key]!.inFlight.delete("ses_chat")
       await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-      await waitFor(() => promptCalls.length === 1, "prompt after in-flight guard cleared")
-      expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+      await waitFor(() => syntheticCalls.length === 1, "prompt after in-flight guard cleared")
+      expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     } finally {
       if (previous === undefined) delete host[key]
       else host[key] = previous
@@ -1243,19 +1289,19 @@ describe("autoReset loop guards", () => {
 
     try {
       await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
-      await waitFor(() => promptCalls.length === 1, "wave A prompt (blocked)")
+      await waitFor(() => syntheticCalls.length === 1, "wave A prompt (blocked)")
       // Wave A is still in flight waiting on its prompt; this trigger must
       // queue on the pending map rather than start a second concurrent wave.
       await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_b")
       await sleep(20)
       expect(dbRuns).toHaveLength(2)
-      expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_a"])
+      expect(syntheticCalls.map((call) => call.sessionID)).toEqual(["ses_a"])
 
       releaseA()
-      await waitFor(() => promptCalls.length >= 2, "wave B prompt")
+      await waitFor(() => syntheticCalls.length >= 2, "wave B prompt")
       await sleep(40)
 
-      expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
+      expect(syntheticCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
       expect(dbRuns).toHaveLength(4)
       // The follow-up pass waited for the wave cooldown before running.
       expect(dbRunTimes[2]! - dbRunTimes[0]!).toBeGreaterThanOrEqual(70)
@@ -1291,13 +1337,13 @@ describe("autoReset loop guards", () => {
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat_b")
     await sleep(40)
     expect(rotateWarpCalls).toBe(1)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
 
     releaseFirst()
-    await waitFor(() => promptCalls.length === 2, "both queued prompts")
+    await waitFor(() => syntheticCalls.length === 2, "both queued prompts")
     await sleep(60)
 
-    expect(promptCalls).toEqual([
+    expect(syntheticCalls).toEqual([
       { sessionID: "ses_chat_a", text: "continue" },
       { sessionID: "ses_chat_b", text: "continue" },
     ])
@@ -1316,12 +1362,12 @@ describe("autoReset loop guards", () => {
     setTimeout(() => warpReady(), 40)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after tunnel settled")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after tunnel settled")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(1)
     expect(dbRuns).toHaveLength(2)
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(syntheticCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
   })
 
@@ -1337,7 +1383,7 @@ describe("autoReset loop guards", () => {
     await sleep(160)
 
     expect(rotateWarpCalls).toBe(0)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(0)
   })
 
@@ -1358,16 +1404,16 @@ describe("autoReset loop guards", () => {
     sessions.set("ses_c", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
-    await waitFor(() => promptCalls.length === 1, "wave A")
+    await waitFor(() => syntheticCalls.length === 1, "wave A")
     await sleep(20)
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_b")
-    await waitFor(() => promptCalls.length === 2, "wave B")
+    await waitFor(() => syntheticCalls.length === 2, "wave B")
     await sleep(20)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_c")
     await sleep(60)
 
-    expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
+    expect(syntheticCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
     expect(dbRuns).toHaveLength(4)
   })
 })
@@ -1433,10 +1479,10 @@ describe("autoReset same-IP barren compaction", () => {
     await sleep(40)
 
     expect(compactCalls).toHaveLength(0)
-    expect(promptCalls).toHaveLength(0)
+    expect(syntheticCalls).toHaveLength(0)
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after compaction and rotation")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after compaction and rotation")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(1)
@@ -1457,13 +1503,13 @@ describe("autoReset same-IP barren compaction", () => {
     useRotatingIps()
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "first prompt")
+    await waitFor(() => syntheticCalls.length === 1, "first prompt")
     await sleep(20)
     expect(compactCalls).toHaveLength(1)
 
     appendAssistantContext("ses_chat")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await waitFor(() => syntheticCalls.length === 2, "second prompt")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
@@ -1483,7 +1529,7 @@ describe("autoReset same-IP barren compaction", () => {
     await registerPlugin()
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_child")
-    await waitFor(() => promptCalls.length === 2, "root and peer prompts")
+    await waitFor(() => syntheticCalls.length === 2, "root and peer prompts")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(1)
@@ -1519,7 +1565,7 @@ describe("autoReset same-IP barren compaction", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after failed-limit compaction")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after failed-limit compaction")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(1)
@@ -1538,7 +1584,7 @@ describe("autoReset same-IP barren compaction", () => {
     failLimit = false
     appendAssistantContext("ses_chat")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await waitFor(() => syntheticCalls.length === 2, "second prompt")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(2)
@@ -1567,14 +1613,14 @@ describe("autoReset same-IP barren compaction", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after request failure")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after request failure")
     await sleep(20)
     expect(compactCalls).toHaveLength(1)
     expect(revertCommitCalls).toHaveLength(0)
 
     appendAssistantContext("ses_chat")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await waitFor(() => syntheticCalls.length === 2, "second prompt")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(2)
@@ -1601,7 +1647,7 @@ describe("autoReset same-IP barren compaction", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after failed compaction")
+    await waitFor(() => syntheticCalls.length === 1, "prompt after failed compaction")
     await sleep(20)
     expect(compactCalls).toHaveLength(1)
     expect(revertCommitCalls).toEqual(["ses_chat"])
@@ -1611,7 +1657,7 @@ describe("autoReset same-IP barren compaction", () => {
 
     appendAssistantContext("ses_chat")
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await waitFor(() => syntheticCalls.length === 2, "second prompt")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(1)
@@ -1641,7 +1687,7 @@ describe("autoReset same-IP barren compaction", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1 && rotateWarpCalls === 1, "prompt after still-running compaction")
+    await waitFor(() => syntheticCalls.length === 1 && rotateWarpCalls === 1, "prompt after still-running compaction")
     await sleep(20)
     expect(compactCalls).toHaveLength(1)
     expect(revertStageCalls).toHaveLength(0)
@@ -1660,7 +1706,7 @@ describe("autoReset same-IP barren compaction", () => {
       sessionMessages.set(sessionID, list)
     }
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await waitFor(() => syntheticCalls.length === 2, "second prompt")
     await sleep(20)
 
     expect(rotateWarpCalls).toBe(2)
@@ -1676,7 +1722,7 @@ describe("autoReset same-IP barren compaction", () => {
     await registerPlugin()
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "Direct prompt")
+    await waitFor(() => syntheticCalls.length === 1, "Direct prompt")
     await sleep(20)
 
     expect(compactCalls).toHaveLength(0)
