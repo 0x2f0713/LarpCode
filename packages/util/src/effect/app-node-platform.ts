@@ -4,6 +4,7 @@ import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem"
 import * as NodePath from "@effect/platform-node/NodePath"
 import { Effect, FileSystem, Layer, Path } from "effect"
 import { FetchHttpClient, HttpClient } from "effect/http"
+import { wrapEgressFetch } from "../larpcode-egress-router.js"
 import { makeGlobalNode } from "./app-node.js"
 
 export const filesystem = makeGlobalNode({ service: FileSystem.FileSystem, layer: NodeFileSystem.layer, deps: [] })
@@ -19,7 +20,10 @@ export const fetchLayer = (fetch?: Fetch) =>
     FetchHttpClient.Fetch,
     Effect.gen(function* () {
       // Bun's `typeof fetch` adds `preconnect`, which nothing here calls.
-      return fetch ? (fetch as typeof globalThis.fetch) : yield* FetchHttpClient.Fetch
+      const base = fetch ? (fetch as typeof globalThis.fetch) : yield* FetchHttpClient.Fetch
+      // Route every fetch behind httpClient/AI SDK/MCP through the live egress
+      // snapshot. Opaque embedder fetches fail closed in tunnel modes.
+      return wrapEgressFetch(base)
     }),
   )
 export const httpFetch = makeGlobalNode({ service: FetchHttpClient.Fetch, layer: fetchLayer(), deps: [] })

@@ -9,7 +9,7 @@ export * as LarpcodeTor from "./larpcode-tor.js"
 // 9150/9151 ports or detached children.
 
 import { spawnSync } from "node:child_process"
-import { createServer, createConnection as netConnect, isIPv6, type Server, type Socket } from "node:net"
+import { createServer, createConnection as netConnect, isIP, isIPv6, type Server, type Socket } from "node:net"
 import { connect as tlsConnect } from "node:tls"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
@@ -95,6 +95,15 @@ export function geoipPaths(bin: string): { geoip?: string; geoip6?: string } {
   return { geoip, geoip6: existsSync(`${geoip}6`) ? `${geoip}6` : undefined }
 }
 
+function torrcPath(value: string): string {
+  return value.replace(/\\/g, "/")
+}
+
+function torrcPathValue(value: string): string {
+  const normalized = torrcPath(value)
+  return /\s/.test(normalized) ? `"${normalized}"` : normalized
+}
+
 export function renderTorrc(options: {
   dataDir: string
   socksPort: number
@@ -105,17 +114,20 @@ export function renderTorrc(options: {
   /** Transport name -> pluggable transport binary path. */
   transportPlugins?: Readonly<Record<string, string>>
 }): string {
+  const tordata = torrcPath(join(options.dataDir, "tordata"))
+  const cookiePath = `${tordata}/control_auth_cookie`
   const lines = [
     `SocksPort 127.0.0.1:${options.socksPort} IsolateSOCKSAuth`,
     `ControlPort 127.0.0.1:${options.controlPort}`,
     "CookieAuthentication 1",
-    `DataDirectory ${join(options.dataDir, "tordata")}`,
+    `CookieAuthFile ${torrcPathValue(cookiePath)}`,
+    `DataDirectory ${torrcPathValue(tordata)}`,
     "Log notice stdout",
     "ClientOnly 1",
     "AvoidDiskWrites 1",
   ]
-  if (options.geoip) lines.push(`GeoIPFile ${options.geoip}`)
-  if (options.geoip6) lines.push(`GeoIPv6File ${options.geoip6}`)
+  if (options.geoip) lines.push(`GeoIPFile ${torrcPathValue(options.geoip)}`)
+  if (options.geoip6) lines.push(`GeoIPv6File ${torrcPathValue(options.geoip6)}`)
   const bridges = (options.bridges ?? []).map((line) => line.trim()).filter(Boolean)
   if (bridges.length > 0) {
     lines.push("UseBridges 1")
@@ -131,8 +143,7 @@ export function renderTorrc(options: {
       byBinary.set(binary, list)
     }
     for (const [binary, names] of byBinary) {
-      const executable = /\s/.test(binary) ? `"${binary}"` : binary
-      lines.push(`ClientTransportPlugin ${names.join(",")} exec ${executable}`)
+      lines.push(`ClientTransportPlugin ${names.join(",")} exec ${torrcPathValue(binary)}`)
     }
     for (const bridge of bridges) lines.push(`Bridge ${bridge}`)
   }
@@ -450,81 +461,202 @@ async function connectSocks5Tunnel(options: {
   }
 }
 
-/** GET /api/ip through the Tor SOCKS listener and require IsTor: true. */
-export function probeTorExit(
+export function parseTorTraceIp(body: string): string | undefined {
+  const line = body
+    .split(/\r?\n/)
+    .find((entry) => entry.startsWith("ip="))
+  const ip = line?.slice("ip=".length).trim()
+  return ip && isIP(ip) ? ip : undefined
+}
+
+export function parseIpifyIp(body: string): string | undefined {
+  const ip = body.trim()
+  return isIP(ip) ? ip : undefined
+}
+
+function decodeChunkedBody(body: string): string | undefined {
+  let offset = 0
+  let out = ""
+  while (true) {
+    const lineEnd = body.indexOf("\r\n", offset)
+    if (lineEnd === -1) return undefined
+    const sizeText = body.slice(offset, lineEnd).split(";")[0]!.trim()
+    if (!/^[0-9a-fA-F]+$/.test(sizeText)) return undefined
+    const size = Number.parseInt(sizeText, 16)
+    offset = lineEnd + 2
+    if (size === 0) return out
+    if (offset + size > body.length) return undefined
+    out += body.slice(offset, offset + size)
+    offset += size
+    if (body.slice(offset, offset + 2) !== "\r\n") return undefined
+    offset += 2
+  }
+}
+
+export function decodeTorProbeResponse(
+  raw: string,
+): { ok: true; body: string } | { ok: false; error: string } {
+  const crlf = raw.indexOf("\r\n\r\n")
+  const lf = crlf === -1 ? raw.indexOf("\n\n") : -1
+  const split = crlf !== -1 ? crlf : lf
+  if (split === -1) return { ok: false, error: "Tor exit probe returned no HTTP body" }
+  const separator = crlf !== -1 ? 4 : 2
+  const head = raw.slice(0, split)
+  const rawBody = raw.slice(split + separator)
+  const lines = head.split(/\r?\n/)
+  const statusMatch = /^HTTP\/\d(?:\.\d)?\s+(\d{3})/.exec(lines[0] ?? "")
+  if (!statusMatch) return { ok: false, error: `Tor exit probe returned invalid HTTP response` }
+  const status = Number(statusMatch[1])
+  if (status !== 200) return { ok: false, error: `Tor exit probe returned HTTP ${status}` }
+  const headers = new Map<string, string>()
+  for (const line of lines.slice(1)) {
+    const colon = line.indexOf(":")
+    if (colon <= 0) continue
+    headers.set(line.slice(0, colon).trim().toLowerCase(), line.slice(colon + 1).trim())
+  }
+  if ((headers.get("transfer-encoding") ?? "").toLowerCase().includes("chunked")) {
+    const decoded = decodeChunkedBody(rawBody)
+    if (decoded === undefined) {
+      return { ok: false, error: "Tor exit probe returned invalid chunked HTTP body" }
+    }
+    return { ok: true, body: decoded }
+  }
+  const contentLength = headers.get("content-length")
+  if (contentLength && /^\d+$/.test(contentLength)) {
+    return { ok: true, body: rawBody.slice(0, Number(contentLength)) }
+  }
+  return { ok: true, body: rawBody }
+}
+
+function fetchTorProbe(
   socksPort: number,
-  timeoutMs = 20_000,
-  options: { username?: string; password?: string } = {},
-): Promise<{ ok: true; ip: string } | { ok: false; error: string }> {
+  host: string,
+  requestPath: string,
+  timeoutMs: number,
+  username: string,
+  password: string,
+): Promise<{ ok: true; body: string } | { ok: false; error: string; auth?: boolean }> {
   return new Promise((resolve) => {
     let settled = false
-    const finish = (result: { ok: true; ip: string } | { ok: false; error: string }) => {
+    let socket: Socket | undefined
+    let secure: ReturnType<typeof tlsConnect> | undefined
+    const finish = (result: { ok: true; body: string } | { ok: false; error: string; auth?: boolean }) => {
       if (settled) return
       settled = true
+      clearTimeout(timer)
+      try {
+        secure?.destroy()
+      } catch {
+        /* ignore */
+      }
+      try {
+        socket?.destroy()
+      } catch {
+        /* ignore */
+      }
       resolve(result)
     }
+    const timer = setTimeout(() => finish({ ok: false, error: "Tor exit probe timed out" }), Math.max(250, timeoutMs))
     void (async () => {
-      let socket: Socket
+      let connected: { socket: Socket; rest: Buffer }
       try {
-        const result = await connectSocks5Tunnel({
+        connected = await connectSocks5Tunnel({
           socksPort,
-          target: domainTarget("check.torproject.org", 443),
-          username: options.username ?? torCircuitUser(),
-          password: options.password ?? "x",
+          target: domainTarget(host, 443),
+          username,
+          password,
           timeoutMs: Math.min(timeoutMs, 15_000),
         })
-        socket = result.socket
-        if (result.rest.length > 0) socket.unshift(result.rest)
-        // release() pauses the socket so handshake bytes cannot be lost before
-        // the TLS wrapper attaches; resume so the server response can be read.
-        socket.resume()
       } catch (error) {
-        finish({ ok: false, error: error instanceof Error ? error.message : String(error) })
+        finish({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+          auth: error instanceof SocksAuthError,
+        })
         return
       }
-      const tls = tlsConnect({ socket, servername: "check.torproject.org", ALPNProtocols: ["http/1.1"] })
-      const timer = setTimeout(() => {
-        tls.destroy()
-        finish({ ok: false, error: "Tor exit probe timed out" })
-      }, timeoutMs)
+      if (settled) {
+        connected.socket.destroy()
+        return
+      }
+      socket = connected.socket
+      if (connected.rest.length > 0) socket.unshift(connected.rest)
+      // release() pauses the socket so handshake bytes cannot be lost before
+      // the TLS wrapper attaches; resume so the server response can be read.
+      socket.resume()
+      const tls = tlsConnect({ socket, servername: host, ALPNProtocols: ["http/1.1"] })
+      secure = tls
       let raw = ""
       tls.once("secureConnect", () => {
         tls.write(
-          "GET /api/ip HTTP/1.1\r\n" +
-            "Host: check.torproject.org\r\n" +
+          `GET ${requestPath} HTTP/1.1\r\n` +
+            `Host: ${host}\r\n` +
             "User-Agent: LarpCode-tor-probe\r\n" +
-            "Accept: application/json\r\n" +
+            "Accept: */*\r\n" +
             "Connection: close\r\n\r\n",
         )
       })
       tls.on("data", (chunk: Buffer) => {
         raw += chunk.toString("utf8")
       })
-      tls.on("end", () => {
-        clearTimeout(timer)
-        const split = raw.indexOf("\r\n\r\n")
-        if (split === -1) {
-          finish({ ok: false, error: "Tor exit probe returned no HTTP body" })
-          return
-        }
-        const body = raw.slice(split + 4).trim()
-        try {
-          const parsed = JSON.parse(body) as { IsTor?: boolean; IP?: string }
-          if (parsed.IsTor !== true || !parsed.IP) {
-            finish({ ok: false, error: `Tor probe did not verify IsTor: ${body.slice(0, 160)}` })
-            return
-          }
-          finish({ ok: true, ip: parsed.IP })
-        } catch {
-          finish({ ok: false, error: `Tor exit probe returned invalid JSON: ${body.slice(0, 160)}` })
-        }
-      })
-      tls.on("error", (error: Error) => {
-        clearTimeout(timer)
-        finish({ ok: false, error: error.message })
-      })
+      tls.once("end", () => finish(decodeTorProbeResponse(raw)))
+      tls.once("error", (error: Error) => finish({ ok: false, error: error.message }))
+      tls.once("close", () => finish({ ok: false, error: "Tor exit probe connection closed" }))
     })()
   })
+}
+
+type TorProbeTarget = {
+  readonly label: string
+  readonly host: string
+  readonly path: string
+  readonly parse: (body: string) => string | undefined
+}
+
+const TOR_PROBE_TARGETS: readonly TorProbeTarget[] = [
+  {
+    label: "Cloudflare trace",
+    host: "www.cloudflare.com",
+    path: "/cdn-cgi/trace",
+    parse: parseTorTraceIp,
+  },
+  {
+    label: "ipify",
+    host: "api.ipify.org",
+    path: "/",
+    parse: parseIpifyIp,
+  },
+]
+
+/** Resolve the Tor exit IP through the SOCKS listener using independent IP endpoints. */
+export async function probeTorExit(
+  socksPort: number,
+  timeoutMs = 20_000,
+  options: { username?: string; password?: string } = {},
+): Promise<{ ok: true; ip: string } | { ok: false; error: string }> {
+  const deadline = Date.now() + Math.max(250, timeoutMs)
+  const username = options.username ?? torCircuitUser()
+  const password = options.password ?? "x"
+  let lastError = "Tor exit probe failed"
+  for (let index = 0; index < TOR_PROBE_TARGETS.length; index++) {
+    const target = TOR_PROBE_TARGETS[index]!
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      lastError = "Tor exit probe timed out"
+      break
+    }
+    const budget = Math.max(250, Math.floor(remaining / (TOR_PROBE_TARGETS.length - index)))
+    const result = await fetchTorProbe(socksPort, target.host, target.path, budget, username, password)
+    if (result.ok) {
+      const ip = target.parse(result.body)
+      if (ip) return { ok: true, ip }
+      lastError = `Tor ${target.label} probe returned no IP: ${result.body.slice(0, 160)}`
+      continue
+    }
+    lastError = result.error
+    if (result.auth) break
+  }
+  return { ok: false, error: lastError }
 }
 
 // --- Local HTTP CONNECT -> Tor SOCKS5 bridge -------------------------------
@@ -834,6 +966,78 @@ export async function verifyTorConfig(options: TorSetupOptions = {}): Promise<To
   }
 }
 
+function parseTorrcPort(torrc: string, directive: "SocksPort" | "ControlPort"): number | undefined {
+  const match = new RegExp(`^${directive}[ \\t]+127\\.0\\.0\\.1:(\\d+)(?:[ \\t]|$)`, "m").exec(torrc)
+  if (!match) return undefined
+  const port = Number(match[1])
+  return Number.isInteger(port) && port > 0 && port <= 65_535 ? port : undefined
+}
+
+async function tryReuseWarmTor(options: {
+  owner: string
+  dir: string
+  torrcPath: string
+  tordata: string
+  pidFile: string
+  logPath: string
+  bridges: readonly string[]
+  transportPlugins: Readonly<Record<string, string>>
+  geo: { geoip?: string; geoip6?: string }
+  log: (line: string) => void
+}): Promise<TorSetupResult | undefined> {
+  const record = readPidRecord(options.pidFile)
+  if (!record || record.childPid <= 0 || !isPidAlive(record.childPid)) return undefined
+  let existingTorrc: string
+  try {
+    existingTorrc = readFileSync(options.torrcPath, "utf8")
+  } catch {
+    return undefined
+  }
+  const socksPort = parseTorrcPort(existingTorrc, "SocksPort")
+  const controlPort = parseTorrcPort(existingTorrc, "ControlPort")
+  if (!socksPort || !controlPort) return undefined
+  const expected = renderTorrc({
+    dataDir: options.dir,
+    socksPort,
+    controlPort,
+    ...options.geo,
+    bridges: options.bridges,
+    transportPlugins: options.transportPlugins,
+  })
+  if (existingTorrc !== expected) return undefined
+  const cookiePath = join(options.tordata, "control_auth_cookie")
+  if (!existsSync(cookiePath)) return undefined
+  if (!(await waitForPort(socksPort, Date.now() + 1_500))) return undefined
+  if (!(await waitForPort(controlPort, Date.now() + 700))) return undefined
+  const proof = await probeTorExit(socksPort, 10_000)
+  if (!proof.ok) return undefined
+  let bridge = bridges.get(options.owner)
+  if (!bridge || bridge.socksPort !== socksPort || !bridge.server.listening) {
+    try {
+      bridge = await startTorBridge(options.owner, socksPort)
+    } catch {
+      return undefined
+    }
+  }
+  options.log(`[tor] reusing warm daemon ip=${proof.ip} bridge=${bridge.url}`)
+  return {
+    ok: true,
+    tunnel: {
+      dir: options.dir,
+      torrcPath: options.torrcPath,
+      pidFile: options.pidFile,
+      logPath: options.logPath,
+      cookiePath,
+      socksPort,
+      controlPort,
+      httpPort: bridge.port,
+      socksUrl: `socks5://127.0.0.1:${socksPort}`,
+      httpUrl: bridge.url,
+      exitIp: proof.ip,
+    },
+  }
+}
+
 export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupResult> {
   const log = (line: string) => logLine(options, line)
   const owner = options.owner ?? "default"
@@ -841,9 +1045,6 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   mkdirSync(dir, { recursive: true })
   const pidFile = join(dir, "tor.pid")
   const logPath = join(dir, "tor.log")
-  cleanupStalePid(pidFile, dir)
-  await stopSupervisedPid(pidFile)
-  await closeBridge(owner)
 
   let binary = findTor()
   if (!binary) {
@@ -859,16 +1060,6 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
       options.onInstalling?.(undefined)
     }
   }
-
-  let socksPort = 0
-  let controlPort = 0
-  for (let attempt = 0; attempt < 3; attempt++) {
-    socksPort = await pickFreePort()
-    controlPort = await pickFreePort()
-    while (controlPort === socksPort) controlPort = await pickFreePort()
-    break
-  }
-  if (!socksPort || !controlPort) return { ok: false, step: "ports", error: "Could not allocate Tor loopback ports" }
 
   const bridges = (options.bridges ?? LarpcodeSettings.resolved().torBridges).map((line) => line.trim()).filter(Boolean)
   if (!options.skipDependencies) {
@@ -895,6 +1086,33 @@ export async function setupTor(options: TorSetupOptions = {}): Promise<TorSetupR
   const torEnv = torProcessEnv(binary!)
   const torrcPath = join(dir, "torrc")
   const tordata = join(dir, "tordata")
+  const warm = await tryReuseWarmTor({
+    owner,
+    dir,
+    torrcPath,
+    tordata,
+    pidFile,
+    logPath,
+    bridges,
+    transportPlugins,
+    geo,
+    log,
+  })
+  if (warm) return warm
+
+  cleanupStalePid(pidFile, dir)
+  await stopSupervisedPid(pidFile)
+  await closeBridge(owner)
+
+  let socksPort = 0
+  let controlPort = 0
+  for (let attempt = 0; attempt < 3; attempt++) {
+    socksPort = await pickFreePort()
+    controlPort = await pickFreePort()
+    while (controlPort === socksPort) controlPort = await pickFreePort()
+    break
+  }
+  if (!socksPort || !controlPort) return { ok: false, step: "ports", error: "Could not allocate Tor loopback ports" }
   mkdirSync(tordata, { recursive: true })
   writeFileSync(
     torrcPath,

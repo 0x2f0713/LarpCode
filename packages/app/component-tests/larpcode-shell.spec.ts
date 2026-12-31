@@ -202,6 +202,8 @@ story("shows the MASQUE default WARP protocol and switches to WireGuard", async 
   await expect(wireguard).toHaveAttribute("aria-checked", "false")
   await expect(page.locator('[data-action="settings-network-protocol-hint"]')).toContainText("MASQUE is the default")
   await expect(page.locator('[data-action="settings-network-bridges-input"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-warp-proxy-input"]')).toBeVisible()
+  await expect(page.locator('[data-action="settings-network-warp-endpoints-input"]')).toBeVisible()
   await expect(page.locator('[data-action="settings-network-masque-hint"]')).toContainText(
     "MASQUE exit IPs are hitting limits. Try switching the WARP protocol to WireGuard.",
   )
@@ -252,6 +254,8 @@ story("shows the desktop proxy section for Tor and hides it in Direct mode", asy
   await expect(desktop).toContainText("Applied")
   await expect(page.locator('[data-action="settings-network-bridges-input"]')).toBeVisible()
   await expect(page.locator('[data-action="settings-network-protocol-masque"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-warp-proxy-input"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-warp-endpoints-input"]')).toHaveCount(0)
 
   await mountShell(page, mount, { egress: "direct", kit: "graphite", content: "new-session" }, { width: 1440, height: 900 })
   await page.locator('[data-action="titlebar-network"]').click()
@@ -259,6 +263,26 @@ story("shows the desktop proxy section for Tor and hides it in Direct mode", asy
   await expect(page.locator('section[aria-label="Desktop proxy"]')).toHaveCount(0)
   await expect(page.locator('[data-action="settings-network-bridges-input"]')).toHaveCount(0)
   await expect(page.locator('[data-action="settings-network-protocol-masque"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-warp-proxy-input"]')).toHaveCount(0)
+  await expect(page.locator('[data-action="settings-network-warp-endpoints-input"]')).toHaveCount(0)
+})
+
+story("shows and saves the auto-continue switch", async ({ mount, page }) => {
+  await mountShell(page, mount, { egress: "direct", kit: "graphite", content: "new-session" }, { width: 1440, height: 900 })
+  await page.locator('[data-action="titlebar-network"]').click()
+
+  const toggle = page.locator('[data-action="settings-network-auto-continue"]')
+  await expect(toggle).toBeVisible()
+  const input = toggle.locator('[data-slot="switch-input"]')
+  await expect(input).toBeChecked()
+  await input.click()
+  await expect(input).not.toBeChecked()
+  await page.getByRole("button", { name: "Back to app" }).click()
+  await page.locator('[data-action="titlebar-network"]').click()
+  await expect(page.locator('[data-action="settings-network-auto-continue"] [data-slot="switch-input"]')).not.toBeChecked()
+  // Restore the default for component stories that share the fixture module.
+  await page.locator('[data-action="settings-network-auto-continue"] [data-slot="switch-input"]').click()
+  await expect(page.locator('[data-action="settings-network-auto-continue"] [data-slot="switch-input"]')).toBeChecked()
 })
 
 story("shows the display version in Settings About", async ({ mount, page }) => {

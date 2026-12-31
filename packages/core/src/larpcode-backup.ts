@@ -126,8 +126,12 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
   }
   if (typeof raw.forceTor === "boolean") out.forceTor = raw.forceTor
   if (raw.egress === "direct" || raw.egress === "warp" || raw.egress === "tor") out.egress = raw.egress
-  if (typeof raw.resumeAfterRotation === "boolean") out.resumeAfterRotation = raw.resumeAfterRotation
+  if (typeof raw.autoContinue === "boolean") out.autoContinue = raw.autoContinue
+  // Legacy backups stored the same recovery toggle under resumeAfterRotation.
+  if (raw.autoContinue === undefined && typeof raw.resumeAfterRotation === "boolean")
+    out.autoContinue = raw.resumeAfterRotation
   if (typeof raw.egressIdentity === "boolean") out.egressIdentity = raw.egressIdentity
+  if (typeof raw.fingerprintRotation === "boolean") out.fingerprintRotation = raw.fingerprintRotation
   if (typeof raw.autoJbCatalogUrl === "string" && raw.autoJbCatalogUrl.length <= 500) {
     out.autoJbCatalogUrl = raw.autoJbCatalogUrl
   }

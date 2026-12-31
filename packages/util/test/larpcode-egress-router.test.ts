@@ -20,6 +20,7 @@ import {
   selectTransport,
   supportsCertifiedProxy,
   uninstallGlobalEgressFetch,
+  wrapEgressFetch,
 } from "../src/larpcode-egress-router.js"
 
 const warpUrl = "http://user:pass@127.0.0.1:41001"
@@ -72,7 +73,7 @@ describe("egress routing decision table", () => {
     }
   })
 
-  test("WARP carries external hosts and keeps loopback, private, LAN, and NO_PROXY direct", () => {
+  test("WARP carries external hosts and keeps loopback, private, and LAN direct while ignoring NO_PROXY", () => {
     expect(decideRoute("warp", "https://api.kilo.ai/api/gateway", warpReady)).toEqual({
       route: "warp",
       reason: "selected",
@@ -131,17 +132,17 @@ describe("egress routing decision table", () => {
       })
     }
 
-    expect(
-      decideRoute("warp", "https://api.kilo.ai/v1", warpReady, { noProxy: "api.kilo.ai" }),
-    ).toMatchObject({ route: "direct", reason: "no_proxy", needsTunnel: false })
-    expect(
-      decideRoute("warp", "https://api.kilo.ai:8443/v1", warpReady, { noProxy: "api.kilo.ai:443" }),
-    ).toMatchObject({ route: "warp", reason: "selected" })
-
     process.env.NO_PROXY = "kilo.ai"
+    process.env.no_proxy = "api.kilo.ai"
     expect(decideRoute("warp", "https://api.kilo.ai/v1", warpReady)).toMatchObject({
-      route: "direct",
-      reason: "no_proxy",
+      route: "warp",
+      reason: "selected",
+      needsTunnel: true,
+    })
+    expect(decideRoute("warp", "https://api.kilo.ai:8443/v1", warpReady)).toMatchObject({
+      route: "warp",
+      reason: "selected",
+      needsTunnel: true,
     })
   })
 
@@ -162,9 +163,11 @@ describe("egress routing decision table", () => {
       })
     }
     expect(decideRoute("tor", "http://127.0.0.1/", torReady)).toMatchObject({ route: "direct", reason: "loopback" })
-    expect(decideRoute("tor", "https://api.opencode.ai/v1", torReady, { noProxy: "api.opencode.ai" })).toMatchObject({
-      route: "direct",
-      reason: "no_proxy",
+    process.env.NO_PROXY = "api.opencode.ai"
+    expect(decideRoute("tor", "https://api.opencode.ai/v1", torReady)).toMatchObject({
+      route: "tor",
+      reason: "tor-host",
+      needsTunnel: true,
     })
   })
 
@@ -336,14 +339,20 @@ describe("transport selection and routing guards", () => {
     expect(calls.at(-1)?.init).toMatchObject({ method: "GET", proxy: false })
 
     process.env.NO_PROXY = "api.kilo.ai"
+    process.env.no_proxy = "kilo.ai"
+    const expectedUpper = process.env.NO_PROXY
+    const expectedLower = process.env.no_proxy
     await routeFetch("https://api.kilo.ai/v1", undefined, {
       baseFetch: base,
       snapshot: warpReady,
       allowImpersonate: false,
       onRoute: (decision) => routes.push(`${decision.route}:${decision.reason}`),
     })
-    expect(calls.at(-1)?.init).toMatchObject({ proxy: false })
+    expect(calls.at(-1)?.init).toMatchObject({ proxy: warpUrl })
+    expect(process.env.NO_PROXY).toBe(expectedUpper)
+    expect(process.env.no_proxy).toBe(expectedLower)
     delete process.env.NO_PROXY
+    delete process.env.no_proxy
 
     await routeFetch("https://api.opencode.ai/v1", undefined, {
       baseFetch: base,
@@ -364,7 +373,7 @@ describe("transport selection and routing guards", () => {
       "direct:selected",
       "warp:selected",
       "direct:loopback",
-      "direct:no_proxy",
+      "warp:selected",
       "tor:tor-host",
       "direct:not-tor-host",
     ])
@@ -411,6 +420,36 @@ describe("transport selection and routing guards", () => {
     expect(() => assertCustomFetchUsable(opaque, warpReady)).toThrow("cannot use WARP")
     expect(() => assertCustomFetchUsable(opaque, torReady)).toThrow("cannot use Tor")
     expect(() => assertCustomFetchUsable(routed, warpReady)).not.toThrow()
+  })
+
+  test("wrapped embedder fetch passes through in Direct and fails closed for tunnel traffic", async () => {
+    const calls: Array<{ input: unknown; init: Record<string, unknown> | undefined }> = []
+    const opaque = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ input, init: init as Record<string, unknown> | undefined })
+      return new Response("ok")
+    }) as unknown as typeof fetch
+    const wrapped = wrapEgressFetch(opaque)
+    expect(isRoutedFetch(wrapped)).toBe(true)
+
+    setEgressSnapshot(direct)
+    expect((await wrapped("https://api.kilo.ai/v1")).ok).toBe(true)
+    expect(calls).toHaveLength(1)
+
+    setEgressSnapshot(warpReady)
+    await expect(wrapped("https://api.kilo.ai/v1")).rejects.toThrow("cannot use WARP")
+    expect(calls).toHaveLength(1)
+    // Direct decisions inside tunnel mode (loopback) still pass through.
+    await wrapped("http://127.0.0.1:4096/health")
+    expect(calls).toHaveLength(2)
+
+    const routedCalls: Array<Record<string, unknown> | undefined> = []
+    const routed = markRoutedFetch((async (_input: RequestInfo | URL, init?: RequestInit) => {
+      routedCalls.push(init as Record<string, unknown> | undefined)
+      return new Response("ok")
+    }) as unknown as typeof fetch)
+    const wrappedRouted = wrapEgressFetch(routed)
+    await wrappedRouted("https://api.kilo.ai/v1")
+    expect(routedCalls.at(-1)).toMatchObject({ proxy: warpUrl })
   })
 
   test("installed global fetch is marked as routed and restores cleanly", () => {

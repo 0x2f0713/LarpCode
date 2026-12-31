@@ -4,7 +4,10 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import {
+  decodeTorProbeResponse,
   geoipPaths,
+  parseIpifyIp,
+  parseTorTraceIp,
   probeTorExit,
   renderTorrc,
   rotateTor,
@@ -56,7 +59,8 @@ describe("Tor configuration", () => {
         "SocksPort 127.0.0.1:42001 IsolateSOCKSAuth",
         "ControlPort 127.0.0.1:42002",
         "CookieAuthentication 1",
-        `DataDirectory ${path.join("/state/egress/desktop/tor", "tordata")}`,
+        "CookieAuthFile /state/egress/desktop/tor/tordata/control_auth_cookie",
+        "DataDirectory /state/egress/desktop/tor/tordata",
         "Log notice stdout",
         "ClientOnly 1",
         "AvoidDiskWrites 1",
@@ -87,6 +91,22 @@ describe("Tor configuration", () => {
     expect(minimal).not.toContain("GeoIPv6File")
     expect(minimal).toContain("SocksPort 127.0.0.1:43001")
     expect(minimal).toContain("ControlPort 127.0.0.1:43002")
+  })
+
+  test("normalizes native Tor config paths to forward slashes and writes an explicit cookie path", () => {
+    const torrc = renderTorrc({
+      dataDir: "C:\\Users\\me\\AppData\\tor",
+      socksPort: 43001,
+      controlPort: 43002,
+      geoip: "C:\\deps\\tor\\geoip",
+      bridges: ["obfs4 192.0.2.1:443 AA cert=abc"],
+      transportPlugins: { obfs4: "C:\\deps\\tor\\lyrebird" },
+    })
+    expect(torrc).toContain("CookieAuthFile C:/Users/me/AppData/tor/tordata/control_auth_cookie")
+    expect(torrc).toContain("DataDirectory C:/Users/me/AppData/tor/tordata")
+    expect(torrc).toContain("GeoIPFile C:/deps/tor/geoip")
+    expect(torrc).toContain("ClientTransportPlugin obfs4 exec C:/deps/tor/lyrebird")
+    expect(torrc).not.toContain("\\")
   })
 
   test("groups multiple transports served by one PT binary into one ClientTransportPlugin line", () => {
@@ -151,7 +171,7 @@ describe("Tor configuration", () => {
       expect(ok.bridges).toBe(2)
       expect(ok.transports).toEqual({ obfs4: lyrebird, snowflake: lyrebird })
       const written = fs.readFileSync(ok.torrcPath, "utf8")
-      expect(written).toContain(`ClientTransportPlugin obfs4,snowflake exec ${lyrebird}`)
+      expect(written).toContain(`ClientTransportPlugin obfs4,snowflake exec ${lyrebird.replace(/\\/g, "/")}`)
       expect(written).toContain("Bridge obfs4 192.0.2.1:443 AA cert=abc")
 
       const bad = await verifyTorConfig({
@@ -225,6 +245,33 @@ describe("Tor control and probe", () => {
     const offline = await signalNewNym(port, cookiePath)
     expect(offline.ok).toBe(false)
     expect(offline.response.length).toBeGreaterThan(0)
+  })
+
+  test("parses Cloudflare trace, ipify, and chunked or content-length probe bodies", () => {
+    expect(parseTorTraceIp("fl=1\nip=203.0.113.7\nts=1\n")).toBe("203.0.113.7")
+    expect(parseTorTraceIp("ip=2001:db8::1\n")).toBe("2001:db8::1")
+    expect(parseTorTraceIp("ip=<html>blocked</html>\n")).toBeUndefined()
+    expect(parseTorTraceIp("warp=on\n")).toBeUndefined()
+    expect(parseIpifyIp("203.0.113.8\n")).toBe("203.0.113.8")
+    expect(parseIpifyIp("<html>blocked</html>")).toBeUndefined()
+    expect(parseIpifyIp("")).toBeUndefined()
+
+    expect(
+      decodeTorProbeResponse(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nip=1\r\nb\r\n92.0.113.9\n\r\n0\r\n\r\n",
+      ),
+    ).toEqual({ ok: true, body: "ip=192.0.113.9\n" })
+    expect(
+      decodeTorProbeResponse("HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n203.0.113.9extra"),
+    ).toEqual({ ok: true, body: "203.0.113.9" })
+    expect(decodeTorProbeResponse("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")).toEqual({
+      ok: false,
+      error: "Tor exit probe returned HTTP 502",
+    })
+    expect(decodeTorProbeResponse("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")).toEqual({
+      ok: false,
+      error: "Tor exit probe returned invalid chunked HTTP body",
+    })
   })
 
   test("probeTorExit rejects a SOCKS listener that refuses the greeting or is offline", async () => {

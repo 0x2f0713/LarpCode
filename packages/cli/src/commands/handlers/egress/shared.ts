@@ -1,6 +1,7 @@
 import { OpenCode } from "@opencode/client"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { dependencyFailureNotice, formatDependencyNotice, inspect } from "@opencode/util/larpcode-dependencies"
+import { egressDiagnosticsExtra } from "@opencode/util/larpcode-diagnostics"
 import { burnedIps, ipUsage, rotationHistory } from "@opencode/util/larpcode-egress-history"
 import {
   buildEgressDebugReport,
@@ -262,7 +263,11 @@ export function localDebugReport(includeBridges: boolean): DebugReportBundle {
     burned: burnedIps(),
     requestLog: snapshot.requestLog ?? [],
     ipUsage: ipUsage(),
-    extra: { logPath: diagLogPath(), settingsPath: LarpcodeSettings.filePath() },
+    extra: {
+      logPath: diagLogPath(),
+      settingsPath: LarpcodeSettings.filePath(),
+      ...egressDiagnosticsExtra(),
+    },
   })
   return { report, logPath: diagLogPath(), settingsPath: LarpcodeSettings.filePath() }
 }

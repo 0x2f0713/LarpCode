@@ -285,7 +285,7 @@ const handler = Effect.fn("cli.doctor")(function* (input: Runtime.Input<typeof C
             name: "Egress probe",
             status: ok ? "ok" : "fail",
             detail: ok
-              ? `${state.mode === "tor" ? "IsTor verified" : "warp=on verified"}${probed?.exitIp ? ` · exit ${probed.exitIp}` : ""}`
+              ? `${state.mode === "tor" ? "Tor exit verified" : "warp=on verified"}${probed?.exitIp ? ` · exit ${probed.exitIp}` : ""}`
               : String(body.error ?? `HTTP ${probe.success.status}`),
             hint: ok
               ? undefined

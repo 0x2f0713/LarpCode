@@ -104,18 +104,56 @@ describe("checkWarpRoute", () => {
     ])
   })
 
-  test("treats an unreachable direct probe as unverifiable and logs it", async () => {
+  test("fails closed when the direct probe cannot be verified and logs it", async () => {
     const lines: string[] = []
     const result = await checkWarpRoute("203.0.113.9", {
       fetchImpl: (async () => {
         throw new Error("offline")
       }) as unknown as typeof fetch,
       log: (line) => lines.push(line),
+      interfaces: ["CloudflareWARP"],
+      proxyEnv: ["HTTPS_PROXY"],
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.problem.kind).toBe("direct-unverified")
+      expect(result.problem.directError).toBe("direct trace failed: offline")
+      expect(result.problem.error).toContain("Could not verify the normal system route")
+      expect(result.problem.error).toContain("Cloudflare One / WARP")
+      expect(result.problem.error).toContain("LarpCode tunnel exit is 203.0.113.9")
+      expect(result.problem.error).toContain("Active tunnel interfaces: CloudflareWARP.")
+      expect(result.problem.error).toContain("Proxy environment set: HTTPS_PROXY.")
+    }
+    expect(lines[0]).toBe(
+      '[route] direct-unverified expected=203.0.113.9 error="direct trace failed: offline" interfaces=CloudflareWARP proxyEnv=HTTPS_PROXY',
+    )
+  })
+
+  test("fails closed on same-exit and on a direct trace without an exit IP", async () => {
+    const same = await checkWarpRoute("203.0.113.9", {
+      fetchImpl: (async () =>
+        new Response("ip=203.0.113.9\nwarp=off\n", { status: 200 })) as unknown as typeof fetch,
+      log: () => {},
+      interfaces: ["CloudflareWARP"],
+      proxyEnv: [],
+    })
+    expect(same.ok).toBe(false)
+    if (!same.ok) {
+      expect(same.problem.kind).toBe("same-exit")
+      expect(same.problem.error).toContain("Cloudflare WARP")
+    }
+
+    const missingIp = await checkWarpRoute("203.0.113.9", {
+      fetchImpl: (async () => new Response("warp=on\n", { status: 200 })) as unknown as typeof fetch,
+      log: () => {},
       interfaces: [],
       proxyEnv: [],
     })
-    expect(result).toMatchObject({ ok: true })
-    expect(lines[0]).toContain("[route] direct probe unavailable: direct trace failed: offline")
+    expect(missingIp.ok).toBe(false)
+    if (!missingIp.ok) {
+      expect(missingIp.problem.kind).toBe("direct-unverified")
+      expect(missingIp.problem.directError).toBe("direct trace did not report an exit IP")
+    }
   })
 
   test("logs ok when the direct route has a separate non-WARP exit", async () => {

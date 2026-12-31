@@ -52,15 +52,15 @@ The route is chosen in **Settings → Network** or with
 
 ## Routing table
 
-`decideRoute(mode, target, snapshot, { noProxy })` returns a route and a
-reason. Loopback, private/LAN, and `NO_PROXY` checks run first for both tunnel
-modes:
+`decideRoute(mode, target, snapshot)` returns a route and a reason. Loopback and
+private/LAN checks run first for both tunnel modes. Ambient `NO_PROXY` / `no_proxy`
+entries do not bypass a selected tunnel; use Direct for host-level bypasses:
 
 | Destination | Direct | WARP | Tor |
 | --- | --- | --- | --- |
 | Loopback: `localhost`, `*.localhost`, `127.0.0.0/8`, `0.0.0.0`, `::1`, `::`, `::ffff:127.x` | direct | direct (`loopback`) | direct (`loopback`) |
 | Private/LAN: `10/8`, `172.16/12`, `192.168/16`, `169.254/16`, `100.64/10`, `198.18/19`, ULA `fc00::/7`, link-local `fe80::/10`, `.local`, `.internal`, `.lan`, `.home.arpa` | direct | direct (`private`) | direct (`private`) |
-| `NO_PROXY` / `no_proxy` matches (host, `.suffix`, `*`, `host:port`, CIDR, scheme URLs) | direct | direct (`no_proxy`) | direct (`no_proxy`) |
+| `NO_PROXY` / `no_proxy` matches (host, `.suffix`, `*`, `host:port`, CIDR, scheme URLs) | direct (user proxy env applies) | tunnel ignores it | tunnel ignores it |
 | `opencode.ai` and `*.opencode.ai` | direct | WARP (`selected`) | Tor (`tor-host`) |
 | Any other external host | direct (`selected`) | WARP (`selected`) | direct (`not-tor-host`) |
 
@@ -160,7 +160,10 @@ supports bridge lines with pluggable transports: `obfs4`, `snowflake`,
   proxy. Leave empty to use no upstream proxy.
 - **Custom endpoints** (`warpEndpoints` in `larpcode-settings.json`, or
   `LARPCODE_WARP_ENDPOINTS`): up to 16 `host:port` entries replacing the
-  default anycast pool (WireGuard) and tried in order for MASQUE setup/rotation.
+  default anycast pool (WireGuard and a MASQUE HTTPS default list) and tried
+  in order for setup/rotation. Rotation uses a larger endpoint budget than
+  setup (`8` attempts where candidates exist) so **Rotate now** can move past
+  rejected/same-IP exits instead of stopping after the first two endpoints.
   Hostname entries are skipped for MASQUE because usque's config takes IP
   endpoints; IPv4 and bracketed IPv6 entries are supported. MASQUE rewrites a
   per-attempt copy of the usque config (`endpoint_v4`, `endpoint_v6`,
@@ -178,11 +181,23 @@ supports bridge lines with pluggable transports: `obfs4`, `snowflake`,
   exit IP (traffic is exiting through another VPN/proxy), setup, `testEgress`,
   and the watchdog fail closed with step `route` and an actionable error naming
   the conflicting interfaces and proxy variables. The diagnostic log gets a
-  `[route] wrong-exit ...` line. A direct probe that cannot reach Cloudflare is
-  treated as unverifiable and logged as `[route] direct probe unavailable`. The
-  watchdog runs this check at most once every 60 seconds. `larpcode doctor`
+  `[route] wrong-exit ...` line. A direct probe that cannot verify the normal
+  route fails closed with step `route` (`kind=direct-unverified`, logged as
+  `[route] direct-unverified ...`) rather than assuming the tunnel is isolated.
+  The watchdog runs this check at most once every 60 seconds. `larpcode doctor`
   reports a route failure from the egress probe with the same guidance, and
-  `larpcode egress logs` shows the `[route] wrong-exit ...` line.
+  `larpcode egress logs` shows the `[route] wrong-exit ...` line. A route
+  failure clears the snapshot's exit IP/verification fields, so readiness and
+  the client descriptor never report a verified route that is not in use.
+- **Automatic recovery and WARP registration cooldown:** when LarpCode's
+  automatic limit recovery is handling a verified provider limit, its first
+  attempt may bypass the persisted WARP registration 429 pause once per cooldown
+  window to try in-place key rotation and alternate endpoints. It still skips
+  fresh/backup registration (`fresh registration skipped`) so Cloudflare's
+  registration rate limit is not hammered. Manual **Rotate now**, Direct, and
+  retries after transient tunnel failures honor the cooldown normally. Each
+  decision is logged as `[egress] recovery bypass registration-backoff ...` or
+  `[egress] registration-backoff honored ...`.
 
 ## Stream and tool watchdogs
 
@@ -271,6 +286,16 @@ diagnostics report). There is no `fallbackModel`/`askOnPoolLimit` setting and
 no automatic retry or model switch. The **LarpCode** provider's **Kilo
 Free** model is a separate built-in provider and is only used when selected.
 
+**Compaction and project instructions.** Automatic compaction intentionally
+omits instruction files from its summary and treats earlier checkpoints as
+historical context. `larpcode-auto-agents` therefore reloads the active
+instructions on every context, compaction, and generate hook: with Auto JB
+enabled/skipped it re-injects the active Auto JB profile, and with Auto JB off
+it re-reads the workspace `AGENTS.md` and appends it as a tagged
+`<project-agents-md>` system part. When Auto JB replaces project instructions
+the project blocks are stripped from the discovery metadata so they do not
+duplicate or conflict. Failures are logged and never block a request.
+
 **Auto JB on free models.** Because injected instructions add tokens to every
 request on a pool whose quota is shared, Auto JB skips free models by default
 (`opencode`/`larpcode`, explicit model `free` flag, or zero input cost) and
@@ -338,15 +363,22 @@ LarpCode's chosen exit, not merely after a process starts.
      step `"config"` carries Tor's output in `logTail`.
   2. An ephemeral `SocksPort 127.0.0.1:<random>` and `ControlPort
      127.0.0.1:<random>` are written to `torrc` with `CookieAuthentication 1`,
+     an explicit `CookieAuthFile <dir>/tordata/control_auth_cookie`,
      `DataDirectory <dir>/tordata`, `ClientOnly 1`, `AvoidDiskWrites 1`, and
-     GeoIP paths when found. When `torBridges` are saved it also writes
-     `UseBridges 1`, `ClientTransportPlugin` lines for the resolved PT binaries,
-     and one `Bridge` line per entry.
+     GeoIP paths when found. All torrc paths use forward slashes. When
+     `torBridges` are saved it also writes `UseBridges 1`,
+     `ClientTransportPlugin` lines for the resolved PT binaries, and one
+     `Bridge` line per entry.
   3. The supervised Tor process must log `Bootstrapped 100%` (up to 180 seconds
      with bridges).
   4. A TLS request through the SOCKS listener to
-     `https://check.torproject.org/api/ip` must return `IsTor: true` and an
-     `IP`. Failure stops Tor and moves the state to `failed`.
+     `https://www.cloudflare.com/cdn-cgi/trace` must report an `ip=` exit
+     address, falling back to `https://api.ipify.org` (bare IP only). Failure
+     stops Tor and moves the state to `failed`.
+  5. A live supervised Tor daemon whose torrc matches the current config,
+     control cookie, ports, and exit proof is reused warm instead of restarted.
+     Switching between Tor and WARP keeps it warm; Direct, explicit stop, and
+     LarpCode shutdown still stop it.
 - The phase becomes `ready` after proof and `active` only once a real model
   request receives response headers through the verified tunnel.
 
@@ -431,11 +463,12 @@ profile is restored/kept rather than claiming rotation.
 - `tordata/` — Tor data directory, including `control_auth_cookie`.
 - `tor.pid`, `tor.log` — PID record and capped log.
 
-Rotation authenticates to the control port with the cookie, sends
-`SIGNAL NEWNYM`, waits, and proves the new exit through
-`check.torproject.org` (`IsTor: true`), retrying up to twice if the exit IP is
-unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
-`failed` vocabulary.
+Rotation authenticates to the control port with the cookie, excludes burned
+exit IPs with `SETCONF ExcludeExitNodes`, switches to a fresh isolated SOCKS
+circuit username, drops live bridge tunnels, and proves the new exit IP through
+Cloudflare's trace with the ipify fallback (retrying up to 40 probes if the exit
+IP is unchanged or not yet ready). Outcomes use the same `rotated` / `same_ip` /
+`unverified` / `failed` vocabulary.
 
 ### Rotation cap and auto-rotate
 
@@ -469,9 +502,15 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
      again; `same_ip` counts as still limited; `unknown`, `failed`, `retry`,
      `stopped`, or a rotation failure stops the loop. The wave still sends
      `"continue"` even when the limit remains after the last attempt;
-  3. prompts `"continue"` into the triggering session and each active root
-     session (walking `parentID` to the root, never prompting probe sessions)
-     after waiting up to 5 seconds for the triggering sessions to settle.
+  3. when `autoContinue` is enabled (the default), prompts `"continue"` into
+     each active root session (walking `parentID` to the root, never prompting
+     probe sessions or a child session in place of its root) after waiting up
+     to 5 seconds for the triggering sessions to settle. A peer/subagent limit
+     whose root is already recovering is suppressed instead of starting another
+     rotation or prompt wave, so one wave prompts each affected root at most
+     once; the log records `suppressed_peers=<count>`. With `autoContinue`
+     disabled the counters reset and rotation still run, but no synthetic
+     `"continue"` prompts are sent and the log records `continues=off`.
   Wave guards: one in-flight wave at a time, wave cooldown 5 seconds, at most
   120 waves per 10-minute rolling window, at most 32 participants per wave,
   and parent-walk depth capped at 16. There is no per-session time cooldown:
@@ -490,20 +529,28 @@ unchanged. Outcomes use the same `rotated` / `same_ip` / `unverified` /
   selected mode is WARP or Tor — LarpCode burns the current exit IP, rotates in
   the background, and records the outcome. Hitting the hourly cap lets the
   refusal pass through and records a rate-limited rotation entry.
-- **Resume after rotation** (`resumeAfterRotation: true` by default;
-  `LARPCODE_RESUME_AFTER_ROTATION`) is the legacy retry: it retries the refused
-  model request once after a successful rotation that produced a new IP. It
-  never retries when the rotation failed, returned `same_ip`, was rate limited,
-  or when Direct is selected. Disable it to keep the pre-rotation behavior
-  where the refused request shows its error and the next request uses the new
-  exit. It is inactive while `autoReset` is on (the `"continue"` prompt drives
-  recovery instead).
-- **Rotate request identity** (`egressIdentity: false` by default;
+- **Continue chats after automatic recovery** (`autoContinue: true` by default;
+  `LARPCODE_AUTO_CONTINUE`) is the single recovery switch. With auto-reset on it
+  gates the synthetic `"continue"` prompts sent after a wave; with auto-reset
+  off it gates the legacy retry that re-sends the refused model request once
+  after a successful rotation that produced a new IP. It never retries when the
+  rotation failed, returned `same_ip`, was rate limited, or when Direct is
+  selected. Disable it to reset counters and rotate without continuing chats.
+  `resumeAfterRotation` / `LARPCODE_RESUME_AFTER_ROTATION` remain legacy aliases
+  for the same setting and older settings/backups are migrated on write.
+- **Rotate request identity** (`egressIdentity: true` by default;
   `LARPCODE_EGRESS_IDENTITY`) rewrites session headers and cache keys into
   shape-valid identifiers derived from the current exit-IP epoch, so a rotated
-  exit looks like a fresh client to the gateway. This is experimental and must
-  be verified against the live gateway before relying on it; it stays off
-  unless explicitly enabled.
+  exit looks like a fresh client to the gateway. Disable it in settings or via
+  the environment if the gateway rejects rotated identifiers; when off, the
+  request shape stays stock.
+- **Rotate device fingerprint** (`fingerprintRotation: true` by default;
+  `LARPCODE_FINGERPRINT_ROTATION`) writes a fresh local fingerprint
+  (`larpcode-fingerprint.json`: nonce, UA, client label) and selects a new live
+  curl-impersonate TLS profile when a verified rotation lands on a new exit-IP
+  epoch. Same-IP rotations keep the fingerprint and TLS profile stable, and
+  disabling it leaves the existing fingerprint untouched even on a new exit;
+  both the regular rotation path and deep reset share the same atomic helper.
 - Direct mode has no tunnel to rotate, but its rotation controls stay visible
   with a note explaining that. A rotation request in Direct fails with `mode`
   ("Direct mode has no tunnel to rotate.").
@@ -699,8 +746,9 @@ renderer.
 Settings are read from `larpcode-settings.json` in the LarpCode data directory
 with environment overrides: `LARPCODE_EGRESS`, legacy `LARPCODE_FORCE_TOR`
 (`true` → Tor, `false` → WARP), `LARPCODE_WARP_PROTOCOL` (`masque` by
-default, or `wireguard`), `LARPCODE_AUTO_ROTATE`,
-`LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`, `LARPCODE_RESUME_AFTER_ROTATION`,
+default, or `wireguard`), `LARPCODE_AUTO_ROTATE`, `LARPCODE_AUTO_RESET`,
+`LARPCODE_AUTO_CONTINUE` (legacy alias `LARPCODE_RESUME_AFTER_ROTATION`),
+`LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`,
 `LARPCODE_EGRESS_IDENTITY`, `LARPCODE_TOR_BRIDGES`,
 `LARPCODE_TOR_BRIDGES_FILE`, `LARPCODE_WARP_UPSTREAM_PROXY`, and
 `LARPCODE_WARP_ENDPOINTS`. The UI uses the exact copy:
@@ -770,7 +818,14 @@ routed by LarpCode.
   upstream proxy, the latest diagnostics log errors, stale/live tunnel PIDs,
   live tunnel state, and (when ready) runs a probe. Use
   `larpcode doctor --report [--copy]` or **Settings → Network → Diagnostics**
-  to attach the redacted report to a bug report.
+  to attach the redacted report to a bug report. The report's `extra` section
+  includes `autoRoute` (automatic recovery/rotation enabled),
+  `sessionIdentityRewrite` (exit-epoch request identity rewrite),
+  `cliFound`/`cliId`/`cliPath` (whether the helper required by the configured
+  egress mode is installed and its path, with the home directory redacted),
+  and `warpCooldownSecs` (remaining persisted Cloudflare registration
+  cooldown). These fields are additive; credentials and tunnel secrets are
+  never included.
 - **Real-binary smoke** - `LARPCODE_EGRESS_SMOKE=1 bun script/egress-smoke.ts`
   resolves the helpers for the selected mode, runs each binary once, and prints
   a JSON summary. Add `LARPCODE_EGRESS_SMOKE_CLI=1` for doctor/status checks,
@@ -789,12 +844,49 @@ helper/tunnel rows are manual.
 | Windows x64, Linux x64, macOS arm64 | `doctor --json`, `egress status`, setup + `egress test` in WARP MASQUE, WARP WireGuard, Tor, and Direct |
 | Windows arm64 / Linux arm64 | MASQUE unavailable path suggests WireGuard; WireGuard helpers resolve; Tor/Direct still work |
 | Arch packaged build | bundled/managed helpers resolve without env overrides; PT binaries found beside `tor` |
-| With and without proxy env | WARP sidecars ignore inherited proxy env; `warpUpstreamProxy` applies only to registration helpers; `NO_PROXY` hosts stay direct |
+| With and without proxy env | WARP sidecars ignore inherited proxy env; `warpUpstreamProxy` applies only to registration helpers; ambient `NO_PROXY`/proxy variables cannot bypass WARP/Tor for LarpCode traffic (only loopback/private stay direct) |
 | Offline / blocked registration | clear dependency/offline error with URL/SHA/path, no infinite retry loop, last-good config preserved |
 | Rate-limited registration | 15-minute backoff reported, last-good config reused, lock prevents concurrent registrations |
 | ISP-block simulation (block CF API / Tor) | custom WARP endpoints and upstream proxy work; Tor bridges validate with `egress bridges test` and bootstrap |
 | Rotate reliability | user-clicked rotate proves a new exit, restores on failure, does not change protocol automatically, respects hourly cap |
 | Diagnostics | `egress logs`, `egress report`, `doctor --report`, TUI **Network log** / **Copy debug report**, and titlebar tooltip show phase/step/exit/error; report redacts tokens, proxy credentials, and bridges by default |
+
+### Cloudflare One / WARP coexistence matrix
+
+LarpCode uses app-scoped helpers and never controls the system `warp-cli`
+daemon. Its route check compares LarpCode's tunnel exit with the normal system
+route (the direct trace bypasses LarpCode's own proxy).
+
+| System setup | LarpCode WARP `warp`/exit | Direct trace | Result |
+| --- | --- | --- | --- |
+| Cloudflare One / WARP app off, no other VPN/proxy | `warp=on` + tunnel exit | separate IP, `warp=off` | Ready; traffic uses the tunnel exit |
+| Cloudflare One / WARP app on in WARP mode | `warp=on` but requests would exit via the app | `warp=on` on the app's shared address | Fail closed, step `route`, `kind=warp-app`; names contributing tunnel interfaces and proxy env variables |
+| Another VPN/proxy exercising the same exit | tunnel trace equals the system exit | same IP as tunnel, `warp` not `on` | Fail closed, step `route`, `kind=same-exit`; names interfaces and proxy env variables |
+| Direct probe blocked/unreachable/HTTP error/no exit IP | tunnel trace may look healthy | unavailable | Fail closed, step `route`, `kind=direct-unverified`; no assuming the tunnel is isolated |
+| Proxy environment set (`HTTPS_PROXY`, `ALL_PROXY`, etc.) with Cloudflare One off | tunnel still ignores ambient proxy env/`NO_PROXY` for external traffic | direct route may use user proxy | Tunnel works; route error diagnostics list proxy variable names only (never values/credentials) |
+| LarpCode Direct selected | no tunnel; no route/exit claimed | user route | Direct; exit/verification not claimed for an unused tunnel |
+| LarpCode WARP stopped/failed/route conflict | tunnel snapshot is not ready | — | Client descriptor `ready=false`; readiness **Exit verified** is false and stale exit/warp endpoint fields are cleared on route failure |
+
+### Coexistence manual QA
+
+1. Start LarpCode WARP (MASQUE or WireGuard) with Cloudflare One / WARP off;
+   run `larpcode egress test` and confirm the trace IP matches LarpCode's exit.
+2. Turn Cloudflare One / WARP on in WARP mode (or connect another system VPN);
+   run `larpcode egress test`, `larpcode egress status`, and inspect
+   `larpcode egress logs`. Expect step `route` with `kind=warp-app` (or
+   `same-exit`), the conflicting interface/proxy-env names, and no successful
+   provider request through the wrong exit.
+3. Disconnect the other client and retry; LarpCode should recover without
+   changing protocol automatically. Toggle an env proxy (`HTTPS_PROXY`) and
+   confirm the tunnel still ignores it for external traffic while only loopback
+   and private addresses stay direct.
+4. Block the direct trace target (firewall/proxy) and run `larpcode egress
+   test`; expect `kind=direct-unverified`, a failed-closed snapshot with no
+   verified exit, and an actionable error. Restore connectivity and verify
+   recovery.
+5. Stop LarpCode WARP (or select Direct) and confirm the readiness checklist and
+   client descriptor report not ready/off and never claim the unused tunnel
+   route.
 
 ### Common fixes
 
@@ -831,7 +923,10 @@ helper/tunnel rows are manual.
   minutes (`registration-backoff.json`) and reuses the cached
   `usque-config.last-good.json` (MASQUE) or `wgcf-profile.last-good.conf`
   (WireGuard) when available; if no cached profile exists, setup reports the
-  retry delay. For WireGuard, set `LARPCODE_WARP_ENDPOINTS` to a comma list of
+  retry delay. Automatic limit recovery gets one bounded attempt per cooldown
+  window to try in-place key rotation and alternate endpoints without fresh
+  registration, while manual rotation still waits out the cooldown. For
+  WireGuard, set `LARPCODE_WARP_ENDPOINTS` to a comma list of
   `host:port` endpoints to rotate through a different pool. If MASQUE
   registration is being rate limited, try switching the WARP protocol to
   WireGuard.
@@ -845,19 +940,21 @@ helper/tunnel rows are manual.
 - **Tunnel failed with step `watchdog`** — the 15-second health check could no
   longer prove the tunnel. Requests fail closed; open **Settings → Network**,
   run setup/test, or switch to Direct.
-- **Tunnel failed with step `route` (`wrong-exit`)** — LarpCode's WARP tunnel is
+- **Tunnel failed with step `route` (`wrong-exit`)** - LarpCode's WARP tunnel is
   up, but the normal route is owned by something else: another Cloudflare One /
-  WARP client (`kind=warp-app`, direct trace reports `warp=on`) or another
-  VPN/proxy exercising the same exit IP (`kind=same-exit`). The error names the
-  active tunnel interfaces and proxy environment variables it found. Disconnect
-  Cloudflare One / WARP (or turn off its WARP mode), stop the other VPN/proxy,
-  clear the listed proxy variables, then retry setup or **Test connection**;
-  the diagnostic log has a `[route] wrong-exit ...` line. This replaces the
-  old behavior where requests silently hit the free usage limit on the wrong
-  shared exit.
-- **`WARP is not ready: ... wrong route`** — same as above; check the
-  `[route]` lines in the diag log. A `[route] direct probe unavailable` line
-  only means the direct probe could not verify the route (no verdict).
+  WARP client (`kind=warp-app`, direct trace reports `warp=on`), another
+  VPN/proxy exercising the same exit IP (`kind=same-exit`), or the direct probe
+  could not verify the normal route (`kind=direct-unverified`, fail closed). The
+  error names the active tunnel interfaces and proxy environment variables it
+  found. Disconnect Cloudflare One / WARP (or turn off its WARP mode), stop the
+  other VPN/proxy, clear the listed proxy variables, and check connectivity to
+  the direct probe target, then retry setup or **Test connection**; the
+  diagnostic log has a `[route] wrong-exit ...` / `[route] direct-unverified ...`
+  line. This replaces the old behavior where requests silently hit the free
+  usage limit on the wrong shared exit.
+- **`WARP is not ready: ... wrong route`** - same as above; check the
+  `[route]` lines in the diag log. A `[route] direct-unverified` line means the
+  direct route could not be verified, so the tunnel fails closed until it can be.
 - **Hourly cap reached** — the error includes the used/limit counts and the
   retry-after minutes. The cap is persisted in
   `<data>/egress/rotations.json` and shared across restarts.
@@ -879,6 +976,8 @@ helper/tunnel rows are manual.
 - **Bridges are ignored in Direct/WARP** - by design. `torBridges` only
   configure how Tor reaches the Tor network and apply only to Tor mode; they
   never change which hosts go through the tunnel.
-- **`NO_PROXY` hosts stay direct by design** - entries in `NO_PROXY` (for
-  example a corporate host) always bypass WARP and Tor. Loopback, LAN, and
-  private addresses also stay direct so local servers and tools keep working.
+- **`NO_PROXY` is ignored in tunnel modes** - ambient `NO_PROXY` / `no_proxy`
+  entries cannot send LarpCode provider traffic directly while WARP or Tor is
+  selected (explicit-proxy Bun calls mask all spellings synchronously to avoid
+  a host leak). Loopback, LAN, and private addresses still stay direct so local
+  servers and tools keep working. Select Direct for host-level proxy bypasses.

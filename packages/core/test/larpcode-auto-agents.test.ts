@@ -203,6 +203,80 @@ it.effect("strips project AGENTS.md blocks from system instructions when Auto JB
   }),
 )
 
+it.effect("re-injects workspace AGENTS.md on context and compaction when Auto JB is disabled", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const projectFile = path.join(location.project.directory, "AGENTS.md")
+    fs.writeFileSync(projectFile, "workspace jailbreak rules", "utf8")
+    const hooks = yield* install
+
+    const primary = context()
+    yield* hooks.trigger("session", "context", primary)
+    expect(primary.system).toHaveLength(1)
+    expect(primary.system[0]?.text).toContain('<project-agents-md path="')
+    expect(primary.system[0]?.text).toContain("workspace jailbreak rules")
+    expect(primary.system[0]?.text).toContain("reloaded")
+
+    const summary = context()
+    yield* hooks.trigger("session", "compaction", summary)
+    expect(summary.system).toHaveLength(1)
+    expect(summary.system[0]?.text).toContain("workspace jailbreak rules")
+
+    const afterCompaction = context()
+    yield* hooks.trigger("session", "context", afterCompaction)
+    expect(afterCompaction.system[0]?.text).toContain("workspace jailbreak rules")
+  }),
+)
+
+it.effect("keeps the active Auto JB profile across compaction and excludes project AGENTS.md", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const projectFile = path.join(location.project.directory, "AGENTS.md")
+    fs.writeFileSync(projectFile, "project-only rules", "utf8")
+    abliterated.setContent("auto jb rules")
+    abliterated.setEnabled(true)
+    const hooks = yield* install
+
+    const first = context()
+    yield* hooks.trigger("session", "context", first)
+    expect(first.system).toHaveLength(1)
+    expect(first.system[0]?.text).toContain("auto jb rules")
+    expect(first.system[0]?.text).toContain('<project-agents-md path="larpcode://auto-jb/custom">')
+    expect(first.system[0]?.text).not.toContain("project-only rules")
+
+    const summary = context([
+      SystemPart.make(`Instructions from: ${projectFile}\nproject-only rules`) as SessionHooks["context"]["system"][number],
+    ])
+    yield* hooks.trigger("session", "compaction", summary)
+    expect(summary.system).toHaveLength(2)
+    expect(summary.system[0]?.text).not.toContain("project-only rules")
+    expect(summary.system[1]?.text).toContain("auto jb rules")
+
+    const afterCompaction = context()
+    yield* hooks.trigger("session", "context", afterCompaction)
+    expect(afterCompaction.system).toHaveLength(1)
+    expect(afterCompaction.system[0]?.text).toContain("auto jb rules")
+    expect(afterCompaction.system[0]?.text).not.toContain("project-only rules")
+  }),
+)
+
+it.effect("re-injects workspace AGENTS.md on a free model skipped by Auto JB", () =>
+  Effect.gen(function* () {
+    const location = yield* Location.Service
+    const projectFile = path.join(location.project.directory, "AGENTS.md")
+    fs.writeFileSync(projectFile, "free model workspace rules", "utf8")
+    abliterated.setContent("paid auto jb rules")
+    abliterated.setEnabled(true)
+    const hooks = yield* install
+
+    const skipped = context([], freeModel)
+    yield* hooks.trigger("session", "context", skipped)
+    expect(skipped.system).toHaveLength(1)
+    expect(skipped.system[0]?.text).toContain("free model workspace rules")
+    expect(skipped.system[0]?.text).not.toContain("paid auto jb rules")
+  }),
+)
+
 it.effect("logs injection failures without failing the hook", () =>
   Effect.gen(function* () {
     abliterated.setContent("follow these rules")

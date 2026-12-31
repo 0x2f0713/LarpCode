@@ -621,6 +621,12 @@ describe("LarpCode server routes", () => {
       expect(badBool.status).toBe(400)
       expect(badBool.json).toEqual({ ok: false, error: "resumeAfterRotation must be a boolean" })
 
+      const badContinue = yield* Effect.promise(() =>
+        call(routes, "POST", "/_larpcode/settings", { autoContinue: "yes" }),
+      )
+      expect(badContinue.status).toBe(400)
+      expect(badContinue.json).toEqual({ ok: false, error: "autoContinue must be a boolean" })
+
       const badNumber = yield* Effect.promise(() =>
         call(routes, "POST", "/_larpcode/settings", { autoJbCatalogTtlHours: 0 }),
       )
@@ -637,6 +643,7 @@ describe("LarpCode server routes", () => {
         call(routes, "POST", "/_larpcode/settings", {
           resumeAfterRotation: false,
           egressIdentity: true,
+          autoContinue: false,
           autoJbCatalogUrl: "https://example.test/catalog.json",
           autoJbCatalogTtlHours: 3,
         }),
@@ -645,6 +652,7 @@ describe("LarpCode server routes", () => {
       expect(saved.json.settings).toMatchObject({
         resumeAfterRotation: false,
         egressIdentity: true,
+        autoContinue: false,
         autoJbCatalogUrl: "https://example.test/catalog.json",
         autoJbCatalogTtlHours: 3,
       })

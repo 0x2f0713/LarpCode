@@ -19,11 +19,15 @@ export type SupervisorSpec = {
   readonly parentPid: number
   readonly pidFile: string
   readonly logPath: string
+  /** Extra pid records this supervisor may remove on exit, only when still its own. */
+  readonly cleanupPidFiles?: ReadonlyArray<string>
   readonly env?: Record<string, string>
 }
 
 export type PidRecord = {
   readonly supervisorPid?: number
+  /** Server process that spawned the supervisor; the tunnel's live owner. */
+  readonly parentPid?: number
   readonly childPid: number
   readonly kind?: SupervisorKind
   readonly command: string
@@ -147,6 +151,16 @@ export function cleanupStalePid(pidFile: string, marker = "opencode"): { killed:
   return { killed: true }
 }
 
+/**
+ * Live server pid that owns the tunnel in pidFile when it is a different
+ * process than the caller; undefined when the tunnel may be stopped.
+ */
+export function foreignLiveOwnerPid(pidFile: string): number | undefined {
+  const parent = readPidRecord(pidFile)?.parentPid
+  if (!parent || parent === process.pid || !isPidAlive(parent)) return undefined
+  return parent
+}
+
 export async function stopSupervisedPid(pidFile: string, timeoutMs = 4_000): Promise<{ stopped: boolean }> {
   const record = readPidRecord(pidFile)
   if (!record) {
@@ -260,15 +274,22 @@ export async function runSupervisor(spec: SupervisorSpec): Promise<number> {
     } catch {
       /* ignore */
     }
-    try {
-      if (existsSync(pidFile)) unlinkSync(pidFile)
-    } catch {
-      /* ignore */
+    const removeOwnedPid = (file: string) => {
+      try {
+        const current = readPidRecord(file)
+        if (current && current.supervisorPid !== process.pid && current.childPid !== child.pid) return
+        if (existsSync(file)) unlinkSync(file)
+      } catch {
+        /* ignore */
+      }
     }
+    removeOwnedPid(pidFile)
+    for (const extra of spec.cleanupPidFiles ?? []) removeOwnedPid(extra)
   }
   if (child.pid) {
     writePidRecord(pidFile, {
       supervisorPid: process.pid,
+      parentPid: spec.parentPid,
       childPid: child.pid,
       kind: spec.kind,
       command: spec.binary,

@@ -4,6 +4,7 @@ import { define, type Context as PluginContext } from "@opencode/plugin/effect/p
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
+import { SessionMessage } from "@opencode/schema/session-message"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { decideRoute } from "@opencode/util/larpcode-egress-router"
 import { isBurnedIp } from "@opencode/util/larpcode-egress-history"
@@ -53,10 +54,11 @@ import { clearLocalLimitState } from "../larpcode-limit-state.js"
 // long streak pauses for a few minutes before trying again. WARP failures
 // pause/back off with their own status; there is no automatic fallback to Tor.
 //
-// When `resumeAfterRotation` is on (the default), the session retry hook waits
-// for that rotation and asks the runner to retry only when the probe answered
-// (or could not tell). Rotation failures (including the shared hourly cap)
-// leave the original free-limit error in place.
+// When `autoContinue` is on (the default; legacy alias `resumeAfterRotation`),
+// the session retry hook waits for that rotation and asks the runner to retry
+// only when the probe answered (or could not tell). Rotation failures
+// (including the shared hourly cap) leave the original free-limit error in
+// place.
 //
 // It deliberately does not touch session ids, project ids, client labels, or
 // User-Agent values: opencode.ai's free gateway rejects non-official request
@@ -66,9 +68,10 @@ import { clearLocalLimitState } from "../larpcode-limit-state.js"
 // Toggles (persisted in larpcode-settings.json, environment wins):
 //   autoRotate=false  disable (default ON).
 //   egress=warp|tor  choose app-scoped Cloudflare WARP (all LarpCode traffic
-//     except loopback/private/LAN/NO_PROXY hosts) or Tor (only opencode.ai
-//     traffic). Default is direct.
-//   resumeAfterRotation=false  rotate but let the refused request fail.
+//     except loopback/private/LAN hosts, ignoring ambient NO_PROXY) or Tor
+//     (only opencode.ai traffic). Default is direct.
+//   autoContinue=false  rotate without prompting/retrying refused chats
+//     (legacy alias resumeAfterRotation=false).
 //   LARPCODE_AUTO_ROTATE=0 / LARPCODE_AUTO_ROTATE_MAX_PER_HOUR=<n>
 //     environment overrides. Hitting the hourly cap lets the 429 pass through.
 
@@ -106,6 +109,13 @@ export const AUTO_PARENT_MAX_DEPTH = 16
 export const AUTO_PROMPT_TEXT = "continue"
 export const IP_COOLDOWN_MS = 10 * 60_000
 export const TURN_LATCH_MS = 10 * 60_000
+export const AUTO_COMPACT_BARREN_THRESHOLD = 2
+export const AUTO_COMPACT_COOLDOWN_MS = 5 * 60_000
+export const AUTO_COMPACT_WAIT_MS = 90_000
+export const AUTO_COMPACT_POLL_MS = 500
+export const AUTO_COMPACT_START_DELAY_MS = 1_200
+export const AUTO_COMPACT_SETTLE_MS = 5_000
+export const AUTO_COMPACT_MIN_TOKENS = 1
 export const TRACE_VERIFY_WAIT_MS = TRACE_VERIFY_TIMEOUT_MS
 
 export type ProbeState = "ok" | "limit" | "retry" | "unknown" | "failed" | "stopped"
@@ -161,6 +171,13 @@ export type AutoRotateTiming = {
   readonly autoSettlePollMs: number
   readonly autoParticipantCap: number
   readonly autoParentMaxDepth: number
+  readonly autoCompactBarrenThreshold: number
+  readonly autoCompactCooldownMs: number
+  readonly autoCompactWaitMs: number
+  readonly autoCompactPollMs: number
+  readonly autoCompactStartDelayMs: number
+  readonly autoCompactSettleMs: number
+  readonly autoCompactMinTokens: number
   readonly probeMode: ProbeMode
   readonly ipCooldownMs: number
   readonly turnLatchMs: number
@@ -202,6 +219,13 @@ const DEFAULT_TIMING: AutoRotateTiming = {
   autoSettlePollMs: AUTO_SETTLE_POLL_MS,
   autoParticipantCap: AUTO_PARTICIPANT_CAP,
   autoParentMaxDepth: AUTO_PARENT_MAX_DEPTH,
+  autoCompactBarrenThreshold: AUTO_COMPACT_BARREN_THRESHOLD,
+  autoCompactCooldownMs: AUTO_COMPACT_COOLDOWN_MS,
+  autoCompactWaitMs: AUTO_COMPACT_WAIT_MS,
+  autoCompactPollMs: AUTO_COMPACT_POLL_MS,
+  autoCompactStartDelayMs: AUTO_COMPACT_START_DELAY_MS,
+  autoCompactSettleMs: AUTO_COMPACT_SETTLE_MS,
+  autoCompactMinTokens: AUTO_COMPACT_MIN_TOKENS,
   probeMode: "none",
   ipCooldownMs: IP_COOLDOWN_MS,
   turnLatchMs: TURN_LATCH_MS,
@@ -313,6 +337,8 @@ type AutoResetServices = {
 }
 
 type AutoResetTrigger = {
+  /** Unique per delivered free-limit response event. Replays keep the same id. */
+  readonly id: string
   readonly sessionID: string
   readonly url: string
   readonly at: number
@@ -322,8 +348,17 @@ type AutoResetRotationResult = {
   readonly egress?: RotationOutcome
   readonly probe?: ProbeState
   readonly rounds: number
+  readonly recovered: boolean
   readonly stopped?: boolean
+  readonly retryAfterMs?: number
+  readonly step?: string
+  readonly error?: string
 }
+
+type AutoResetPlan =
+  | { readonly kind: "counters" }
+  | { readonly kind: "rotate"; readonly mode: RotationMode }
+  | { readonly kind: "wait" }
 
 // Kept separate from the legacy waiter/controller state so
 // resetAutoRotateState() (called by the reset helper during a wave) never
@@ -331,20 +366,66 @@ type AutoResetRotationResult = {
 const autoState = {
   generation: 0,
   running: false,
-  pending: new Map<string, AutoResetTrigger>(),
-  // Last time each session was sent "continue". A trigger that arrived before
-  // that prompt is stale (same failed request); any limit that arrives after it
-  // is a real repeat and must schedule another wave.
+  eventSeq: 0,
+  // Ordered queue: a genuinely new limit that lands during recovery stays
+  // here until the active wave finishes instead of overwriting or being lost.
+  queue: [] as AutoResetTrigger[],
+  // Delivery identity: repeated hook calls for the same response/event object
+  // (or explicit event id) are duplicates and never create a second cycle.
+  seenEvents: new WeakSet<object>(),
+  seenResponses: new WeakSet<object>(),
+  seenEventKeys: new Set<string>(),
   lastPromptAt: new Map<string, number>(),
+  // Primary/root sessions of a recovery wave. Peer/subagent limit events map
+  // to the root and must not start another rotation or prompt wave while it is
+  // still recovering.
+  recoveringRoots: new Map<string, number>(),
+  // Same-IP barren limit hits keyed by root session. A new exit identity starts
+  // a fresh streak instead of carrying old-IP hits forward.
+  barrenStreaks: new Map<string, { readonly exitIp: string; readonly count: number; readonly at: number }>(),
+  // Last verified exit identity on which an auto-resume prompt was accepted.
+  lastResumedIps: new Map<string, { readonly ip: string; readonly at: number }>(),
+  // Per-root compaction attempt timestamps (5-minute cooldown) and the one-shot
+  // retry marker set when compaction itself hit a free/shared-pool limit.
+  compactAttempts: new Map<string, number>(),
+  compactOnNextIp: new Set<string>(),
   waveCooldownUntil: 0,
   waveWindow: [] as number[],
+}
+
+type SharedAutoResumeState = {
+  readonly inFlight: Set<string>
+}
+
+const SHARED_AUTO_RESUME_KEY = Symbol.for("larpcode.autoRotate.resumeState")
+
+function sharedAutoResumeState(): SharedAutoResumeState {
+  const global = globalThis as Record<symbol, SharedAutoResumeState | undefined>
+  if (!global[SHARED_AUTO_RESUME_KEY]) {
+    global[SHARED_AUTO_RESUME_KEY] = { inFlight: new Set<string>() }
+  }
+  return global[SHARED_AUTO_RESUME_KEY]!
+}
+
+function isStaleAutoResetTrigger(trigger: AutoResetTrigger): boolean {
+  const lastPromptAt = autoState.lastPromptAt.get(trigger.sessionID) ?? 0
+  return trigger.at <= lastPromptAt
 }
 
 function clearAutoResetState(): void {
   autoState.generation += 1
   autoState.running = false
-  autoState.pending.clear()
+  autoState.eventSeq = 0
+  autoState.queue.length = 0
+  autoState.seenEvents = new WeakSet<object>()
+  autoState.seenResponses = new WeakSet<object>()
+  autoState.seenEventKeys.clear()
   autoState.lastPromptAt.clear()
+  autoState.recoveringRoots.clear()
+  autoState.barrenStreaks.clear()
+  autoState.lastResumedIps.clear()
+  autoState.compactAttempts.clear()
+  autoState.compactOnNextIp.clear()
   autoState.waveCooldownUntil = 0
   autoState.waveWindow.length = 0
 }
@@ -546,9 +627,9 @@ export type RotationMode = Exclude<EgressMode, "direct">
 /**
  * Only rotate when the persisted selection and the live snapshot agree on a
  * usable tunnel. A Direct request (including one that routes Direct inside
- * WARP/Tor mode because of NO_PROXY or a loopback/private host) must never
- * start or rotate a tunnel. `allowRotating` lets a request piggyback on the
- * round that is already in flight.
+ * WARP/Tor mode because of a loopback/private host or a host outside Tor) must
+ * never start or rotate a tunnel. `allowRotating` lets a request piggyback on
+ * the round that is already in flight.
  */
 export function rotationMode(
   settings: Pick<LarpcodeSettings.Resolved, "autoRotate" | "egress">,
@@ -1100,9 +1181,11 @@ function fallbackFailure(mode: RotationMode, error: unknown): RotationOutcome {
   }
 }
 
-async function safeRotate(mode: RotationMode): Promise<RotationOutcome> {
+async function safeRotate(mode: RotationMode, recovery = false): Promise<RotationOutcome> {
   try {
-    const outcome = rotateOverride ? await rotateOverride() : await rotateEgress(mode)
+    const outcome = rotateOverride
+      ? await rotateOverride()
+      : await rotateEgress(mode, recovery ? { recovery: true } : undefined)
     if (outcome.status === "failed" && outcome.step === "rate-limit") {
       // The hourly cap is expected; the controller settles immediately without a warning.
     } else if (outcome.status === "failed" && outcome.retryAfterMs !== undefined) {
@@ -1232,7 +1315,9 @@ async function rotateUntilAnswer(ctx: ProbeContext, gen: number, mode: RotationM
       return { ok: false, outcome, probe: lastProbe, tries, stopped: true }
     }
     tries += 1
-    const outcome = await safeRotate(mode)
+    // Only the first attempt after a verified provider limit may bypass a WARP
+    // registration cooldown; retries after transient tunnel failures honor it.
+    const outcome = await safeRotate(mode, tries === 1)
     if (gen !== state.generation) {
       return {
         ok: false,
@@ -1753,21 +1838,44 @@ async function readBody(response: Response): Promise<string> {
 
 const QUOTA_BODY = /FreeUsageLimitError/
 
-function autoResetRotationMode(url: string): RotationMode | undefined {
+/**
+ * Decide how one auto-reset wave should recover. The live gate mirrors the
+ * legacy waiter: Direct, a mismatched snapshot, a failed/stopped tunnel, or a
+ * request that actually left Direct (loopback/private/non-Tor host) only
+ * resets counters and never starts or rotates a tunnel. A tunnel that is
+ * already starting/rotating is allowed to settle before the plan is chosen.
+ */
+function autoResetPlan(url: string): AutoResetPlan {
   const settings = LarpcodeSettings.resolved()
-  if (!settings.autoRotate) return undefined
+  if (!settings.autoRotate || settings.egress === "direct") return { kind: "counters" }
+  const mode: RotationMode = settings.egress
   const snapshot = getEgressSnapshot()
-  const mode = rotationMode(settings, snapshot)
-  if (!mode) return undefined
+  if (snapshot.mode !== mode) return { kind: "counters" }
   const decision = decideRoute(snapshot.mode, url, snapshot)
-  if (decision.route !== mode || decision.reason === "not-ready") return undefined
-  return mode
+  if (decision.route !== mode) return { kind: "counters" }
+  if (snapshot.phase === "ready" || snapshot.phase === "active") return { kind: "rotate", mode }
+  if (snapshot.phase === "starting" || snapshot.phase === "rotating") return { kind: "wait" }
+  return { kind: "counters" }
 }
 
 function pruneAutoResetState(now: number): void {
   const cutoff = now - Math.max(0, timing.autoWindowMs)
   for (const [id, at] of autoState.lastPromptAt) {
     if (at <= cutoff) autoState.lastPromptAt.delete(id)
+  }
+  const rootCutoff = now - Math.max(0, timing.autoWindowMs, timing.turnLatchMs)
+  for (const [id, at] of autoState.recoveringRoots) {
+    if (at <= rootCutoff) autoState.recoveringRoots.delete(id)
+  }
+  for (const [id, entry] of autoState.barrenStreaks) {
+    if (entry.at <= rootCutoff) autoState.barrenStreaks.delete(id)
+  }
+  for (const [id, entry] of autoState.lastResumedIps) {
+    if (entry.at <= rootCutoff) autoState.lastResumedIps.delete(id)
+  }
+  const cooldownMs = Math.max(0, timing.autoCompactCooldownMs)
+  for (const [id, at] of autoState.compactAttempts) {
+    if (now - at >= cooldownMs) autoState.compactAttempts.delete(id)
   }
   while (autoState.waveWindow.length > 0 && autoState.waveWindow[0]! <= cutoff) autoState.waveWindow.shift()
 }
@@ -1777,43 +1885,92 @@ function autoResetWindowExhausted(now: number): boolean {
   return autoState.waveWindow.length >= Math.max(1, timing.autoMaxWavesPerWindow)
 }
 
+/** Extract an explicit, replay-stable event identifier from a hook event, if one is supplied. */
+function autoResetEventKey(event: unknown): string | undefined {
+  if (!event || typeof event !== "object") return undefined
+  const record = event as Record<string, unknown>
+  for (const field of ["eventID", "eventId", "eventKey", "key", "id"] as const) {
+    const value = record[field]
+    if (typeof value === "string" && value.trim()) return `${field}:${value.trim()}`
+    if (typeof value === "number" && Number.isFinite(value)) return `${field}:${value}`
+  }
+  return undefined
+}
+
+function rememberAutoResetEventKey(key: string): void {
+  // Bound the explicit-key memory so a long-running app cannot grow it forever.
+  if (autoState.seenEventKeys.size >= 4096) {
+    const oldest = autoState.seenEventKeys.values().next().value
+    if (oldest !== undefined) autoState.seenEventKeys.delete(oldest)
+  }
+  autoState.seenEventKeys.add(key)
+}
+
 /**
  * Entry point from the http.response hook. Admission is deliberately cheap:
- * a spent rolling window is logged and ignored; anything else is queued with
- * its arrival time and picked up by the single in-flight wave loop. A limit
- * that arrives after this session's last "continue" prompt is a real repeat
- * and always schedules another wave.
+ * one delivered response/event object (or explicit event key) is admitted at
+ * most once, a spent rolling window is logged and ignored, anything else gets
+ * a unique event id and is queued with its arrival time for the single
+ * in-flight wave loop. A genuinely new free-limit event that lands while a
+ * wave is running stays queued and is drained in order afterwards.
  */
 function scheduleAutoReset(
   ctx: ProbeContext,
   services: AutoResetServices,
   sessionID: string,
   url: string,
+  event: object,
 ): void {
   const now = Date.now()
   pruneAutoResetState(now)
+  const response = (event as { readonly response?: unknown }).response
+  const explicitKey = autoResetEventKey(event)
+  const markSeen = () => {
+    autoState.seenEvents.add(event)
+    if (response && typeof response === "object") autoState.seenResponses.add(response)
+    if (explicitKey) rememberAutoResetEventKey(explicitKey)
+  }
+  if (autoState.seenEvents.has(event)) {
+    writeDiag(`[auto-reset] duplicate event ignored session=${sessionID} key=${explicitKey ?? "object"}`)
+    return
+  }
+  if (response && typeof response === "object" && autoState.seenResponses.has(response)) {
+    markSeen()
+    writeDiag(`[auto-reset] duplicate event ignored session=${sessionID} key=${explicitKey ?? "response"}`)
+    return
+  }
+  if (explicitKey && autoState.seenEventKeys.has(explicitKey)) {
+    markSeen()
+    writeDiag(`[auto-reset] duplicate event ignored session=${sessionID} key=${explicitKey}`)
+    return
+  }
+  // Mark delivery identity before the window check so a replay of the same
+  // response can never be admitted later once the rolling window resets.
+  markSeen()
   if (autoResetWindowExhausted(now)) {
     writeDiag(
       `[auto-reset] wave window exhausted max=${Math.max(1, timing.autoMaxWavesPerWindow)} window_ms=${Math.max(0, timing.autoWindowMs)} session=${sessionID}`,
     )
     return
   }
-  const existing = autoState.pending.get(sessionID)
-  if (!existing || now >= existing.at) {
-    autoState.pending.set(sessionID, { sessionID, url, at: now })
-  }
+  const id = `auto-${++autoState.eventSeq}-${now}`
+  autoState.queue.push({ id, sessionID, url, at: now })
+  writeDiag(`[auto-reset] event queued id=${id} session=${sessionID}`)
+  startAutoResetLoop(ctx, services)
+}
+
+function startAutoResetLoop(ctx: ProbeContext, services: AutoResetServices): void {
   if (autoState.running) return
   autoState.running = true
   const gen = autoState.generation
-  void runAutoResetLoop(ctx, services, gen).catch((error: unknown) => {
-    console.warn(`[larpcode-auto-rotate] auto reset wave failed: ${String(error)}`)
-  })
+  void runAutoResetLoop(ctx, services, gen)
 }
 
 function autoResetReset(services: AutoResetServices) {
   return resetUsageAndRotate({
     db: services.db,
-    afterCounters: resetAutoRotateState,
+    // Only the legacy controller state resets here; clearing autoState would advance its generation and cancel the active wave from inside itself.
+    afterCounters: clearAutoRotateState,
     burnCurrent: false,
     rotate: false,
     manual: false,
@@ -1823,41 +1980,64 @@ function autoResetReset(services: AutoResetServices) {
 async function runAutoResetLoop(ctx: ProbeContext, services: AutoResetServices, gen: number): Promise<void> {
   try {
     while (gen === autoState.generation) {
-      if (autoState.pending.size === 0) return
-      // One wave at a time: triggers that land during a pass are drained by a
-      // follow-up pass once the wave cooldown elapses, never concurrently.
+      if (autoState.queue.length === 0) return
+      // One wave at a time: triggers that land during a pass stay queued and
+      // are drained by a follow-up pass after the wave cooldown elapses.
       const wait = autoState.waveCooldownUntil - Date.now()
       if (wait > 0) {
-        await plainSleep(wait)
+        const cancelled = await cancellableSleep(wait)
         if (gen !== autoState.generation) return
+        if (cancelled) continue
       }
       const at = Date.now()
       if (autoResetWindowExhausted(at)) {
         writeDiag(
           `[auto-reset] wave window exhausted max=${Math.max(1, timing.autoMaxWavesPerWindow)} window_ms=${Math.max(0, timing.autoWindowMs)}`,
         )
-        autoState.pending.clear()
+        autoState.queue.length = 0
         return
       }
+      const queued = autoState.queue.splice(0, autoState.queue.length)
+      if (queued.length === 0) continue
       const batch: AutoResetTrigger[] = []
-      for (const [sessionID, trigger] of [...autoState.pending.entries()]) {
-        autoState.pending.delete(sessionID)
-        // A trigger that arrived before this session's last "continue" prompt
-        // belongs to the same failed request; any newer arrival is a repeat
-        // limit and must schedule another wave.
-        if (trigger.at <= (autoState.lastPromptAt.get(sessionID) ?? 0)) continue
+      for (const trigger of queued) {
+        if (isStaleAutoResetTrigger(trigger)) {
+          writeDiag(`[auto-reset] stale trigger skipped id=${trigger.id} session=${trigger.sessionID}`)
+          continue
+        }
         batch.push(trigger)
       }
       if (batch.length === 0) continue
-      autoState.waveCooldownUntil = at + Math.max(0, timing.autoWaveCooldownMs)
       autoState.waveWindow.push(at)
-      await runAutoResetPass(ctx, services, gen, batch)
+      let retryAfterMs = 0
+      try {
+        const result = await runAutoResetPass(ctx, services, gen, batch)
+        if (gen !== autoState.generation) return
+        const value = result?.retryAfterMs
+        if (typeof value === "number" && Number.isFinite(value) && value > 0) retryAfterMs = value
+      } catch (error) {
+        console.warn(`[larpcode-auto-rotate] auto reset wave failed: ${String(error)}`)
+        writeDiag(`[auto-reset] wave error=${sanitizeDiagValue(String(error))}`)
+      }
+      // A rate-limit outcome (hourly cap, registration backoff) pushes the next
+      // queued wave out by at least the remaining retry window instead of
+      // spinning another rotation in the same pass.
+      autoState.waveCooldownUntil =
+        Date.now() + Math.max(0, timing.autoWaveCooldownMs, retryAfterMs)
     }
+  } catch (error) {
+    console.warn(`[larpcode-auto-rotate] auto reset loop failed: ${String(error)}`)
+    writeDiag(`[auto-reset] loop error=${sanitizeDiagValue(String(error))}`)
   } finally {
     // clearAutoResetState()/gen change resets `running` itself; only the
     // owning generation may touch it here.
     if (gen === autoState.generation) autoState.running = false
   }
+}
+
+function sanitizeDiagValue(value: string | undefined): string {
+  if (!value) return "none"
+  return value.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 240) || "none"
 }
 
 async function autoResetRotateUntilClear(
@@ -1872,13 +2052,24 @@ async function autoResetRotateUntilClear(
   let egress: RotationOutcome | undefined
   let probe: ProbeState | undefined
   let rounds = 0
+  let step: string | undefined
+  let error: string | undefined
   const seen = new Set<string>()
   const initial = canonicalEgressIdentity(getEgressSnapshot().exitIp)
   if (initial) seen.add(initial)
 
-  // The address that hit the limit is spent before the first disconnect/connect.
+  // The address that hit the limit is spent before the first rotation attempt.
   burnCurrentEgressIp("quota limit")
 
+  const stoppedResult = (): AutoResetRotationResult => ({
+    ...(egress ? { egress } : {}),
+    ...(probe ? { probe } : {}),
+    rounds,
+    recovered: false,
+    stopped: true,
+    ...(step ? { step } : {}),
+    ...(error ? { error } : {}),
+  })
   const waitRetry = async (): Promise<boolean> => {
     if (retryDelayMs <= 0) return gen === autoState.generation
     const cancelled = await cancellableSleep(retryDelayMs)
@@ -1886,63 +2077,494 @@ async function autoResetRotateUntilClear(
   }
 
   while (rounds < maxAttempts) {
-    if (gen !== autoState.generation) return { egress, probe, rounds, stopped: true }
-    const settings = LarpcodeSettings.resolved()
-    const live = getEgressSnapshot()
-    if (settings.egress !== mode || live.mode !== mode || autoResetRotationMode(url) !== mode) {
-      return { egress, probe, rounds, stopped: true }
-    }
+    if (gen !== autoState.generation) return stoppedResult()
+    const plan = autoResetPlan(url)
+    if (plan.kind !== "rotate" || plan.mode !== mode) return stoppedResult()
     rounds += 1
-    // rotateEgress registers a fresh identity, stops the current WARP/Tor
-    // tunnel, then starts the new one: one disconnect/connect cycle per round.
-    const outcome = await safeRotate(mode)
-    if (gen !== autoState.generation) return { egress: outcome, probe, rounds, stopped: true }
+    // rotateEgress uses blue/green candidate verification and only adopts after
+    // the replacement tunnel is healthy; it also registers a fresh identity.
+    // Only the first recovery attempt may bypass a WARP registration cooldown.
+    const outcome = await safeRotate(mode, rounds === 1)
     egress = outcome
+    step = outcome.step
+    error = outcome.error
+    if (gen !== autoState.generation) return stoppedResult()
     if (outcome.status === "failed") {
+      if (outcome.step === "mode" || outcome.step === "cancelled") return stoppedResult()
       if (outcome.step === "rate-limit" || outcome.retryAfterMs !== undefined) {
-        return { egress, probe, rounds }
-      }
-      if (outcome.step === "mode" || outcome.step === "cancelled") {
-        return { egress, probe, rounds, stopped: true }
+        // Hourly cap or registration backoff: report the wait to the wave loop
+        // instead of burning the remaining budget against the same limit.
+        return {
+          egress,
+          ...(probe ? { probe } : {}),
+          rounds,
+          recovered: false,
+          ...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
+          ...(step ? { step } : {}),
+          ...(error ? { error } : {}),
+        }
       }
       probe = "failed"
-      return { egress, probe, rounds }
+      if (rounds >= maxAttempts) break
+      if (!(await waitRetry())) return stoppedResult()
+      continue
     }
     if (outcome.status === "same_ip") {
-      // No new address to test; the exit IP is still the spent one, so treat
-      // this round as still limited and rotate again when budget remains.
+      // No new address to test; the exit IP is still the spent one.
       probe = "limit"
-      if (rounds >= maxAttempts) return { egress, probe, rounds }
-      if (!(await waitRetry())) return { egress, probe, rounds, stopped: true }
+      if (rounds >= maxAttempts) break
+      if (!(await waitRetry())) return stoppedResult()
+      continue
+    }
+    if (outcome.status === "unverified") {
+      // Process exit alone never proves the replacement route works.
+      probe = "failed"
+      if (rounds >= maxAttempts) break
+      if (!(await waitRetry())) return stoppedResult()
       continue
     }
     const ip = outcome.ip_after ?? getEgressSnapshot().exitIp ?? ""
     const identity = canonicalEgressIdentity(ip)
-    if (identity && (seen.has(identity) || isBurnedIp(identity))) {
-      probe = "limit"
-      if (rounds >= maxAttempts) return { egress, probe, rounds }
-      if (!(await waitRetry())) return { egress, probe, rounds, stopped: true }
+    if (!identity) {
+      // A missing externally observed IP is not a successful recovery.
+      probe = "failed"
+      if (rounds >= maxAttempts) break
+      if (!(await waitRetry())) return stoppedResult()
       continue
     }
-    if (identity) seen.add(identity)
+    if (seen.has(identity) || isBurnedIp(identity)) {
+      probe = "limit"
+      if (rounds >= maxAttempts) break
+      if (!(await waitRetry())) return stoppedResult()
+      continue
+    }
+    seen.add(identity)
     const result = await probeState(ctx, model, state.generation, ip)
-    if (gen !== autoState.generation) return { egress, probe: result.state, rounds, stopped: true }
-    if (result.state === "stopped") return { egress, probe: "stopped", rounds, stopped: true }
+    if (gen !== autoState.generation) {
+      return {
+        egress,
+        ...(result.state ? { probe: result.state } : {}),
+        rounds,
+        recovered: false,
+        stopped: true,
+        ...(step ? { step } : {}),
+        ...(error ? { error } : {}),
+      }
+    }
+    if (result.state === "stopped") {
+      probe = "stopped"
+      return stoppedResult()
+    }
     probe = result.state
-    if (result.state === "ok") return { egress, probe: "ok", rounds }
-    if (result.state !== "limit") return { egress, probe: result.state, rounds }
-
-    // Still limited on the fresh address: burn it and retest on a clean probe
-    // chat after the next disconnect/connect cycle.
-    burnEgressIp(ip, "quota limit", mode)
-    if (rounds >= maxAttempts) return { egress, probe: "limit", rounds }
-    const previousProbe = loadProbeStore().sid
-    resetProbeStore()
-    if (previousProbe) await deleteProbeSession(ctx, previousProbe, state.generation)
-    if (gen !== autoState.generation) return { egress, probe: "limit", rounds, stopped: true }
-    if (!(await waitRetry())) return { egress, probe: "limit", rounds, stopped: true }
+    if (result.state === "ok") return { egress, probe: "ok", rounds, recovered: true }
+    if (result.state === "limit") {
+      // Still limited on the fresh address: burn it, drop the spent probe chat
+      // and retest on a clean chat after the next rotation.
+      burnEgressIp(ip, "quota limit", mode)
+      if (rounds >= maxAttempts) break
+      const previousProbe = loadProbeStore().sid
+      resetProbeStore()
+      if (previousProbe) await deleteProbeSession(ctx, previousProbe, state.generation)
+      if (gen !== autoState.generation) return stoppedResult()
+      if (!(await waitRetry())) return stoppedResult()
+      continue
+    }
+    // failed / unknown: never treat an unanswered or errored probe as success.
+    if (rounds >= maxAttempts) break
+    if (!(await waitRetry())) return stoppedResult()
   }
-  return { egress, probe, rounds }
+  return {
+    ...(egress ? { egress } : {}),
+    ...(probe ? { probe } : {}),
+    rounds,
+    recovered: false,
+    ...(step ? { step } : {}),
+    ...(error ? { error } : {}),
+  }
+}
+
+type AutoResetPassResult = { readonly retryAfterMs?: number }
+
+type AutoCompactOutcome = "skipped" | "succeeded" | "failed-limit" | "failed-other" | "still-running"
+
+type CompactionObservation = {
+  readonly found: boolean
+  readonly status?: "running" | "failed-limit" | "failed-other" | "succeeded"
+}
+
+function messageRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" ? (value as Record<string, unknown>) : undefined
+}
+
+function messageTokensTotal(message: Record<string, unknown>): number {
+  const tokens = messageRecord(message.tokens)
+  if (!tokens) return 0
+  const cache = messageRecord(tokens.cache)
+  const count = (value: unknown) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0
+  return count(tokens.input) + count(cache?.read) + count(cache?.write)
+}
+
+/**
+ * Whether the session has uncompacted context worth compacting before another
+ * same-IP resume. Completed/running compactions and contexts below the minimum
+ * token count are skipped; failed compaction rows do not count as compacted.
+ */
+export function sessionNeedsCompact(messages: ReadonlyArray<unknown>, minTokens: number): number | undefined {
+  if (!(minTokens > 0)) return undefined
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messageRecord(messages[index])
+    if (!message) continue
+    const type = typeof message.type === "string" ? message.type : ""
+    if (type === "idle" || type === "synthetic") continue
+    if (type === "compaction") {
+      if (message.status === "failed") continue
+      return undefined
+    }
+    if (type === "assistant") {
+      const tokens = messageTokensTotal(message)
+      if (tokens <= 0) continue
+      return tokens >= minTokens ? tokens : undefined
+    }
+  }
+  return undefined
+}
+
+function isFreeLimitCompactionError(error: unknown): boolean {
+  const record = messageRecord(error)
+  if (!record) return false
+  const type = typeof record.type === "string" ? record.type.toLowerCase() : ""
+  if (isFreePoolLimit(type) || type.includes("free-limit") || type.includes("shared-pool-limit")) return true
+  const name = typeof record.name === "string" ? record.name.toLowerCase() : ""
+  if (name.includes("freeusagelimit")) return true
+  const data = messageRecord(record.data)
+  const text = `${typeof record.message === "string" ? record.message : ""} ${
+    typeof data?.message === "string" ? data.message : ""
+  }`.toLowerCase()
+  return (
+    text.includes("free usage limit") ||
+    text.includes("free limit") ||
+    text.includes("free-limit") ||
+    text.includes("rate limit") ||
+    text.includes("too many requests")
+  )
+}
+
+function observeCompaction(messages: unknown, inputID: string): CompactionObservation {
+  if (!Array.isArray(messages)) return { found: false }
+  for (const raw of messages) {
+    const message = messageRecord(raw)
+    if (!message || message.type !== "compaction" || message.id !== inputID) continue
+    if (message.status === "completed") return { found: true, status: "succeeded" }
+    if (message.status === "failed") {
+      return {
+        found: true,
+        status: isFreeLimitCompactionError(message.error) ? "failed-limit" : "failed-other",
+      }
+    }
+    return { found: true, status: "running" }
+  }
+  return { found: false }
+}
+
+function compactionModeValid(url: string, mode: RotationMode): boolean {
+  const plan = autoResetPlan(url)
+  return plan.kind === "rotate" && plan.mode === mode
+}
+
+type IdleWait = "idle" | "busy" | "stopped" | "mode"
+
+async function waitForCompactionIdle(
+  services: AutoResetServices,
+  root: string,
+  url: string,
+  mode: RotationMode,
+  gen: number,
+): Promise<IdleWait> {
+  let active = await readActiveSessions(services)
+  if (gen !== autoState.generation) return "stopped"
+  if (!active.has(root)) return "idle"
+  if (!compactionModeValid(url, mode)) return "mode"
+  const waitMs = Math.max(0, timing.autoSettleWaitMs)
+  if (waitMs <= 0) return "busy"
+  const pollMs = Math.max(1, timing.autoSettlePollMs)
+  const deadline = Date.now() + waitMs
+  while (true) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return "busy"
+    const cancelled = await cancellableSleep(Math.min(pollMs, remaining))
+    if (cancelled || gen !== autoState.generation) return "stopped"
+    if (!compactionModeValid(url, mode)) return "mode"
+    active = await readActiveSessions(services)
+    if (gen !== autoState.generation) return "stopped"
+    if (!active.has(root)) return "idle"
+  }
+}
+
+async function revertFailedCompaction(
+  ctx: ProbeContext,
+  services: AutoResetServices,
+  root: string,
+  compactionID: string,
+  gen: number,
+): Promise<boolean> {
+  if (gen !== autoState.generation) return false
+  const active = await readActiveSessions(services)
+  if (gen !== autoState.generation || active.has(root)) return false
+  const contextResult = await runSessionEffect(() =>
+    ctx.session.context({ sessionID: Session.ID.make(root) }),
+  )
+  if (gen !== autoState.generation || !contextResult.ok) return false
+  const messages = Array.isArray(contextResult.value) ? contextResult.value : []
+  const index = messages.findIndex((raw) => messageRecord(raw)?.id === compactionID)
+  if (index < 0) return false
+  const row = messageRecord(messages[index])
+  if (!row || row.type !== "compaction" || row.status !== "failed") return false
+  if (index !== messages.length - 1) {
+    // Committing a revert boundary deletes that row and everything after it.
+    // Never risk newer user/assistant history: only remove a trailing failed row.
+    writeDiag(`[auto-reset] compact revert skipped session=${root} reason=not-last`)
+    return false
+  }
+  const sessionID = Session.ID.make(root)
+  let staged = false
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    if (gen !== autoState.generation) return false
+    const stagedResult = await runSessionEffect(() =>
+      ctx.session.revert.stage({
+        sessionID,
+        messageID: SessionMessage.ID.make(compactionID),
+        files: false,
+      }),
+    )
+    if (gen !== autoState.generation) {
+      if (stagedResult.ok) await clearStagedCompactionRevert(ctx, root)
+      return false
+    }
+    if (stagedResult.ok) {
+      staged = true
+      break
+    }
+    const cancelled = await cancellableSleep(Math.max(1, Math.min(timing.autoCompactPollMs, 1_000)))
+    if (cancelled || gen !== autoState.generation) return false
+  }
+  if (!staged) return false
+  const committed = await runSessionEffect(() => ctx.session.revert.commit({ sessionID }))
+  if (!committed.ok || gen !== autoState.generation) {
+    await clearStagedCompactionRevert(ctx, root)
+    return false
+  }
+  writeDiag(`[auto-reset] compact reverted session=${root} row=${compactionID}`)
+  return true
+}
+
+async function clearStagedCompactionRevert(ctx: ProbeContext, root: string): Promise<void> {
+  await runSessionEffect(() =>
+    ctx.session.revert.clear({ sessionID: Session.ID.make(root) }),
+  )
+}
+
+async function maybeAutoCompactRoot(
+  ctx: ProbeContext,
+  services: AutoResetServices,
+  target: { readonly root: string; readonly url: string; readonly mode: RotationMode },
+  gen: number,
+): Promise<AutoCompactOutcome> {
+  const { root, url, mode } = target
+  if (gen !== autoState.generation) return "skipped"
+  const minTokens = timing.autoCompactMinTokens
+  if (!(minTokens > 0)) return "skipped"
+  const cooldownMs = Math.max(0, timing.autoCompactCooldownMs)
+  const lastAttempt = autoState.compactAttempts.get(root)
+  if (cooldownMs > 0 && lastAttempt !== undefined && Date.now() - lastAttempt < cooldownMs) {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=cooldown`)
+    return "skipped"
+  }
+  if (!compactionModeValid(url, mode)) {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=mode`)
+    return "skipped"
+  }
+  const idle = await waitForCompactionIdle(services, root, url, mode, gen)
+  if (idle === "stopped") return "skipped"
+  if (idle === "mode") {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=mode`)
+    return "skipped"
+  }
+  if (idle === "busy") {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=session-active`)
+    return "skipped"
+  }
+  const before = await runSessionEffect(() =>
+    ctx.session.context({ sessionID: Session.ID.make(root) }),
+  )
+  if (gen !== autoState.generation) return "skipped"
+  if (!before.ok) {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=context`)
+    return "skipped"
+  }
+  const tokens = sessionNeedsCompact(Array.isArray(before.value) ? before.value : [], minTokens)
+  if (tokens === undefined) {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=no-context`)
+    return "skipped"
+  }
+  if (!compactionModeValid(url, mode)) {
+    writeDiag(`[auto-reset] compact skipped session=${root} reason=mode`)
+    return "skipped"
+  }
+  autoState.compactAttempts.set(root, Date.now())
+  const inputID = SessionMessage.ID.create()
+  const started = await runSessionEffect(() =>
+    ctx.session.compact({ sessionID: Session.ID.make(root), id: inputID }),
+  )
+  if (gen !== autoState.generation) return "skipped"
+  if (!started.ok) {
+    // The request never reached the inbox; clear the cooldown so a later limit
+    // can retry without waiting five minutes for a compaction that never ran.
+    autoState.compactAttempts.delete(root)
+    writeDiag(`[auto-reset] compact session=${root} outcome=request-failed tokens=${tokens}`)
+    return "failed-other"
+  }
+  const delay = Math.max(0, timing.autoCompactStartDelayMs)
+  if (delay > 0) {
+    const cancelled = await cancellableSleep(delay)
+    if (cancelled || gen !== autoState.generation) return "skipped"
+  }
+  const waitMs = Math.max(0, timing.autoCompactWaitMs)
+  const pollMs = Math.max(1, timing.autoCompactPollMs)
+  const deadline = Date.now() + waitMs
+  let observed: CompactionObservation = { found: false }
+  let stillRunning = false
+  let modeAborted = false
+  while (true) {
+    if (gen !== autoState.generation) return "skipped"
+    if (!compactionModeValid(url, mode)) {
+      modeAborted = true
+      break
+    }
+    const read = await runSessionEffect(() =>
+      ctx.session.context({ sessionID: Session.ID.make(root) }),
+    )
+    if (gen !== autoState.generation) return "skipped"
+    if (read.ok) {
+      observed = observeCompaction(read.value, inputID)
+      if (
+        observed.status === "succeeded" ||
+        observed.status === "failed-limit" ||
+        observed.status === "failed-other"
+      )
+        break
+    }
+    const active = await readActiveSessions(services)
+    if (gen !== autoState.generation) return "skipped"
+    if (!active.has(root)) break
+    if (Date.now() >= deadline) {
+      stillRunning = true
+      break
+    }
+    const cancelled = await cancellableSleep(Math.max(1, Math.min(pollMs, deadline - Date.now())))
+    if (cancelled || gen !== autoState.generation) return "skipped"
+  }
+  if (modeAborted) {
+    autoState.compactAttempts.delete(root)
+    writeDiag(`[auto-reset] compact session=${root} outcome=aborted reason=mode`)
+    return "skipped"
+  }
+  if (!observed.status || observed.status === "running" || !observed.found) {
+    if (!stillRunning) {
+      const settleMs = Math.max(0, timing.autoCompactSettleMs)
+      const settleDeadline = Date.now() + settleMs
+      while (!observed.status || observed.status === "running" || !observed.found) {
+        if (gen !== autoState.generation) return "skipped"
+        if (!compactionModeValid(url, mode)) {
+          modeAborted = true
+          break
+        }
+        const read = await runSessionEffect(() =>
+          ctx.session.context({ sessionID: Session.ID.make(root) }),
+        )
+        if (gen !== autoState.generation) return "skipped"
+        if (read.ok) {
+          observed = observeCompaction(read.value, inputID)
+          if (
+            observed.status === "succeeded" ||
+            observed.status === "failed-limit" ||
+            observed.status === "failed-other"
+          )
+            break
+        }
+        if (Date.now() >= settleDeadline) {
+          const active = await readActiveSessions(services)
+          if (gen !== autoState.generation) return "skipped"
+          if (active.has(root)) stillRunning = true
+          break
+        }
+        const cancelled = await cancellableSleep(
+          Math.max(1, Math.min(pollMs, settleDeadline - Date.now())),
+        )
+        if (cancelled || gen !== autoState.generation) return "skipped"
+      }
+    }
+  }
+  if (modeAborted) {
+    autoState.compactAttempts.delete(root)
+    writeDiag(`[auto-reset] compact session=${root} outcome=aborted reason=mode`)
+    return "skipped"
+  }
+  if (observed.status === "succeeded") {
+    autoState.compactOnNextIp.delete(root)
+    writeDiag(`[auto-reset] compact session=${root} outcome=succeeded tokens=${tokens}`)
+    return "succeeded"
+  }
+  if (observed.status === "failed-limit" || observed.status === "failed-other") {
+    const active = await readActiveSessions(services)
+    if (gen !== autoState.generation) return "skipped"
+    const stillActive = active.has(root)
+    if (observed.status === "failed-limit") {
+      autoState.compactAttempts.delete(root)
+      autoState.compactOnNextIp.add(root)
+      const reverted = stillActive
+        ? false
+        : await revertFailedCompaction(ctx, services, root, inputID, gen)
+      if (gen !== autoState.generation) return "skipped"
+      writeDiag(
+        `[auto-reset] compact session=${root} outcome=failed-limit tokens=${tokens} reverted=${reverted} still_active=${stillActive}`,
+      )
+      return "failed-limit"
+    }
+    autoState.compactOnNextIp.delete(root)
+    const reverted = stillActive
+      ? false
+      : await revertFailedCompaction(ctx, services, root, inputID, gen)
+    if (gen !== autoState.generation) return "skipped"
+    writeDiag(
+      `[auto-reset] compact session=${root} outcome=failed-other tokens=${tokens} reverted=${reverted} still_active=${stillActive}`,
+    )
+    return "failed-other"
+  }
+  if (stillRunning || observed.status === "running") {
+    writeDiag(`[auto-reset] compact session=${root} outcome=still-running tokens=${tokens}`)
+    return "still-running"
+  }
+  autoState.compactOnNextIp.delete(root)
+  writeDiag(`[auto-reset] compact session=${root} outcome=no-row tokens=${tokens}`)
+  return "failed-other"
+}
+
+async function waitForAutoResetPlan(url: string, gen: number): Promise<AutoResetPlan | undefined> {
+  let plan = autoResetPlan(url)
+  if (plan.kind !== "wait") return plan
+  const waitMs = Math.max(0, timing.autoSettleWaitMs)
+  const pollMs = Math.max(1, timing.autoSettlePollMs)
+  const deadline = Date.now() + waitMs
+  while (plan.kind === "wait") {
+    if (gen !== autoState.generation) return undefined
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) return plan
+    await cancellableSleep(Math.min(pollMs, remaining))
+    if (gen !== autoState.generation) return undefined
+    plan = autoResetPlan(url)
+  }
+  return plan
 }
 
 async function runAutoResetPass(
@@ -1950,54 +2572,128 @@ async function runAutoResetPass(
   services: AutoResetServices,
   gen: number,
   triggers: ReadonlyArray<AutoResetTrigger>,
-): Promise<void> {
-  if (gen !== autoState.generation) return
+): Promise<AutoResetPassResult> {
+  if (gen !== autoState.generation) return {}
   const url = triggers[0]?.url ?? ""
-  const mode = autoResetRotationMode(url)
-  const rotate = mode !== undefined
+  const triggerIDs = triggers.map((trigger) => trigger.sessionID)
+  const eventIDs = triggers.map((trigger) => trigger.id)
+  const plan = await waitForAutoResetPlan(url, gen)
+  if (gen !== autoState.generation || !plan) return {}
+  if (plan.kind === "wait") {
+    writeDiag(
+      `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=wait egress=none probe=none rounds=0 recovered=false step=none error=egress_not_settled retry_after_ms=0 participants=none suppressed_peers=0`,
+    )
+    return {}
+  }
+
+  const resolvedTriggers = await resolveAutoResetTriggerRoots(ctx, gen, triggers, Date.now())
+  if (gen !== autoState.generation) return {}
+  const triggerRoots = resolvedTriggers.roots
+  const suppressedPeers = resolvedTriggers.suppressedPeers
+  if (triggerRoots.length === 0) {
+    writeDiag(
+      `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=suppressed suppressed_peers=${suppressedPeers}`,
+    )
+    return {}
+  }
+  const recoveringAt = Date.now()
+  for (const root of triggerRoots) autoState.recoveringRoots.set(root, recoveringAt)
+
   let egress: RotationOutcome | undefined
   let probe: ProbeState | undefined
   let rounds = 0
+  let recovered = false
+  let step: string | undefined
+  let error: string | undefined
+  let retryAfterMs: number | undefined
+  let resetOk = true
+  let resetError: string | undefined
   try {
     const result = await Effect.runPromise(autoResetReset(services))
     egress = result.egress
-  } catch (error) {
-    // A failed local reset or rotation must not strand the sessions that hit
-    // the limit: log it and still send "continue" so they can retry.
-    console.warn(`[larpcode-auto-rotate] auto reset failed: ${String(error)}`)
+  } catch (caught) {
+    resetOk = false
+    resetError = sanitizeDiagValue(errorText(caught))
+    console.warn(`[larpcode-auto-rotate] auto reset counters failed: ${String(caught)}`)
   }
-  if (gen !== autoState.generation) return
+  if (gen !== autoState.generation) return {}
 
-  if (rotate) {
-    const rotated = await autoResetRotateUntilClear(ctx, url, mode, gen)
-    egress = rotated.egress ?? egress
-    probe = rotated.probe
-    rounds = rotated.rounds
-    if (gen !== autoState.generation) return
-  }
-
-  const triggerIDs = triggers.map((trigger) => trigger.sessionID)
-  const active = await waitForAutoResetSettle(services, gen, triggerIDs)
-  if (gen !== autoState.generation) return
-  const participants = await collectAutoResetParticipants(ctx, gen, triggers, active)
-  if (gen !== autoState.generation) return
-  writeDiag(
-    `[auto-reset] triggers=${triggerIDs.join(",")} rotate=${rotate ? mode : "none"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} participants=${participants.join(",") || "none"}`,
-  )
-
-  for (const sessionID of participants) {
-    if (gen !== autoState.generation) return
-    // Mark at prompt time (not admission): a limit that arrives after this
-    // prompt is a real repeat and will schedule the next wave.
-    const now = Date.now()
-    autoState.lastPromptAt.set(sessionID, now)
-    try {
-      await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
-    } catch (error) {
-      // One chat refusing the prompt must not stop the rest of the wave.
-      console.warn(`[larpcode-auto-rotate] auto reset prompt failed for ${sessionID}: ${String(error)}`)
+  let compacted: string | undefined
+  if (plan.kind === "rotate") {
+    const exitIp = canonicalEgressIdentity(getEgressSnapshot().exitIp) || "unknown"
+    const threshold = Math.max(1, Math.floor(timing.autoCompactBarrenThreshold))
+    for (const root of triggerRoots) {
+      if (gen !== autoState.generation) return {}
+      const retryCompact = autoState.compactOnNextIp.delete(root)
+      const previous = autoState.barrenStreaks.get(root)
+      const count = previous && previous.exitIp === exitIp ? previous.count + 1 : 1
+      autoState.barrenStreaks.set(root, { exitIp, count, at: Date.now() })
+      if (!retryCompact && count < threshold) continue
+      const outcome = await maybeAutoCompactRoot(ctx, services, { root, url, mode: plan.mode }, gen)
+      if (gen !== autoState.generation) return {}
+      autoState.barrenStreaks.delete(root)
+      if (outcome !== "skipped") {
+        const entry = `${root}:${outcome}`
+        compacted = compacted ? `${compacted},${entry}` : entry
+      }
     }
   }
+
+  if (plan.kind === "rotate") {
+    const rotated = await autoResetRotateUntilClear(ctx, url, plan.mode, gen)
+    if (gen !== autoState.generation) return {}
+    egress = rotated.egress ?? egress
+    probe = rotated.probe ?? probe
+    rounds = rotated.rounds
+    recovered = rotated.recovered
+    step = rotated.step ?? step
+    error = rotated.error ?? error
+    retryAfterMs = rotated.retryAfterMs
+    if (!recovered) {
+      const retryValue =
+        typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+          ? retryAfterMs
+          : undefined
+      writeDiag(
+        `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=rotate:${plan.mode} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=false reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryValue ?? 0} participants=none suppressed_peers=${suppressedPeers}`,
+      )
+      return retryValue !== undefined ? { retryAfterMs: retryValue } : {}
+    }
+  }
+
+  const active = await waitForAutoResetSettle(services, gen, triggerIDs)
+  if (gen !== autoState.generation) return {}
+  const participants = await collectAutoResetParticipants(ctx, gen, triggerRoots, active)
+  if (gen !== autoState.generation) return {}
+  const markedAt = Date.now()
+  for (const participant of participants) autoState.recoveringRoots.set(participant, markedAt)
+  const autoContinue = LarpcodeSettings.resolved().autoContinue
+  writeDiag(
+    `[auto-reset] events=${eventIDs.join(",")} triggers=${triggerIDs.join(",")} plan=${plan.kind === "rotate" ? `rotate:${plan.mode}` : "counters"} egress=${egress?.status ?? "skipped"} probe=${probe ?? "none"} rounds=${rounds} recovered=${plan.kind === "rotate" ? recovered : "counters"} reset=${resetOk ? "ok" : "failed"} step=${step ?? "none"} error=${sanitizeDiagValue(error ?? resetError)} retry_after_ms=${retryAfterMs ?? 0} participants=${participants.join(",") || "none"} continues=${autoContinue ? "on" : "off"} suppressed_peers=${suppressedPeers}`,
+  )
+  if (!autoContinue) return {}
+
+  const resumeState = sharedAutoResumeState()
+  for (const sessionID of participants) {
+    if (gen !== autoState.generation) return {}
+    if (resumeState.inFlight.has(sessionID)) {
+      writeDiag(`[auto-reset] prompt skipped in-flight session=${sessionID}`)
+      continue
+    }
+    resumeState.inFlight.add(sessionID)
+    try {
+      await Effect.runPromise(ctx.session.prompt({ sessionID: Session.ID.make(sessionID), text: AUTO_PROMPT_TEXT }))
+      // Record only after the prompt was accepted; a refused prompt is not a
+      // delivered continuation.
+      autoState.lastPromptAt.set(sessionID, Date.now())
+    } catch (caught) {
+      // One chat refusing the prompt must not stop the rest of the wave.
+      console.warn(`[larpcode-auto-rotate] auto reset prompt failed for ${sessionID}: ${String(caught)}`)
+    } finally {
+      resumeState.inFlight.delete(sessionID)
+    }
+  }
+  return {}
 }
 
 async function readActiveSessions(services: AutoResetServices): Promise<ReadonlySet<string>> {
@@ -2055,10 +2751,49 @@ async function resolveAutoResetRoot(ctx: ProbeContext, sessionID: string): Promi
   }
 }
 
-async function collectAutoResetParticipants(
+type AutoResetTriggerRoots = {
+  readonly roots: string[]
+  readonly suppressedPeers: number
+}
+
+/**
+ * Map each triggering chat to its primary/root session and drop peer/subagent
+ * triggers while that root is already recovering. A child limit never rotates
+ * or prompts the child in place of the chat the user sees.
+ */
+async function resolveAutoResetTriggerRoots(
   ctx: ProbeContext,
   gen: number,
   triggers: ReadonlyArray<AutoResetTrigger>,
+  now: number,
+): Promise<AutoResetTriggerRoots> {
+  const roots: string[] = []
+  const seen = new Set<string>()
+  let suppressedPeers = 0
+  const rootWindowMs = Math.max(0, timing.autoWindowMs, timing.turnLatchMs)
+  for (const trigger of triggers) {
+    const root = await resolveAutoResetRoot(ctx, trigger.sessionID)
+    if (gen !== autoState.generation) return { roots, suppressedPeers }
+    if (root === undefined) continue
+    const isPeer = root !== trigger.sessionID
+    const recoveringAt = autoState.recoveringRoots.get(root)
+    const recovering = recoveringAt !== undefined && now - recoveringAt <= rootWindowMs
+    if (isPeer && (recovering || seen.has(root))) {
+      suppressedPeers += 1
+      writeDiag(`[auto-reset] peer trigger suppressed session=${trigger.sessionID} root=${root}`)
+      continue
+    }
+    if (seen.has(root)) continue
+    seen.add(root)
+    roots.push(root)
+  }
+  return { roots, suppressedPeers }
+}
+
+async function collectAutoResetParticipants(
+  ctx: ProbeContext,
+  gen: number,
+  triggerRoots: ReadonlyArray<string>,
   active: ReadonlySet<string>,
 ): Promise<string[]> {
   const cap = Math.max(1, timing.autoParticipantCap)
@@ -2070,15 +2805,10 @@ async function collectAutoResetParticipants(
     participants.push(id)
   }
 
-  // The chats that actually hit the limit are prompted as they are (a child
-  // subagent session gets its own "continue"; only the active sweep roots).
-  for (const trigger of triggers) {
+  // Triggering chats are already resolved to their primary/root session.
+  for (const sessionID of triggerRoots) {
     if (participants.length >= cap) break
-    const sessionID = trigger.sessionID
     if (isProbeSessionID(sessionID) || seen.has(sessionID)) continue
-    const existing = await runSessionEffect(() => ctx.session.get({ sessionID: Session.ID.make(sessionID) }))
-    if (gen !== autoState.generation) return participants
-    if (!existing.ok) continue
     add(sessionID)
   }
 
@@ -2137,16 +2867,19 @@ function clearAutoRotateState(): void {
  * Clear auto-rotate cooldown, probe and waiting-chat state after a usage-limit
  * reset. Waiting chats resume directly, the persisted probe store (including
  * its reused session and last spent address) is removed, and any controller
- * still running is invalidated without touching tunnels or sessions.
+ * still running (legacy or auto-reset) is invalidated without touching tunnels
+ * or sessions.
  */
 export function resetAutoRotateState(): void {
   clearAutoRotateState()
+  clearAutoResetState()
 }
 
 /** Test seam: clear module state and pending waits without touching processes. */
 export function _resetAutoRotateForTests(overrides: AutoRotateTestOverrides = {}): void {
   clearAutoRotateState()
   clearAutoResetState()
+  sharedAutoResumeState().inFlight.clear()
   timing = { ...DEFAULT_TIMING, probeMode: defaultProbeMode(), ...overrides.timing }
   rotateOverride = overrides.rotate
   traceOverride = overrides.traceOverride
@@ -2177,7 +2910,7 @@ export const Plugin = define({
           // gate allows it), then send "continue" to the triggering chat and
           // active roots. The hook returns immediately so the failed request
           // can settle before the wave prompts those sessions.
-          scheduleAutoReset(ctx, autoServices, sessionID, event.request.url)
+          scheduleAutoReset(ctx, autoServices, sessionID, event.request.url, event)
           return
         }
         if (!settings.autoRotate) return
@@ -2191,8 +2924,8 @@ export const Plugin = define({
         }
         const decision = decideRoute(snapshot.mode, event.request.url, snapshot)
         if (decision.route !== mode || decision.reason === "not-ready") {
-          // The request actually left Direct (NO_PROXY, loopback/private, or
-          // a non-Tor host), so rotating the tunnel would burn the wrong mode.
+          // The request actually left Direct (loopback/private or a non-Tor
+          // host), so rotating the tunnel would burn the wrong mode.
           abandonWaiter(sessionID)
           return
         }

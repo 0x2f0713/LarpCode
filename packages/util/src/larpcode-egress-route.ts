@@ -20,13 +20,14 @@ export type DirectRouteTrace =
   | { readonly ok: true; readonly ip?: string; readonly warp?: string }
   | { readonly ok: false; readonly error: string; readonly ip?: string; readonly warp?: string }
 
-export type WarpRouteProblemKind = "warp-app" | "same-exit"
+export type WarpRouteProblemKind = "warp-app" | "same-exit" | "direct-unverified"
 
 export type WarpRouteProblem = {
   readonly kind: WarpRouteProblemKind
   readonly expectedIp: string
   readonly observedIp?: string
   readonly directWarp?: string
+  readonly directError?: string
   readonly interfaces: string[]
   readonly proxyEnv: string[]
   readonly error: string
@@ -125,6 +126,13 @@ function routeError(problem: Omit<WarpRouteProblem, "error" | "logLine">): strin
   if (problem.proxyEnv.length > 0) context.push(`Proxy environment set: ${problem.proxyEnv.join(", ")}.`)
   const suffix = context.length > 0 ? ` ${context.join(" ")}` : ""
   const logHint = "The route check was written to the LarpCode diagnostics log (Settings › Network › Diagnostics or `larpcode egress logs`)."
+  if (problem.kind === "direct-unverified") {
+    return (
+      `Could not verify the normal system route (${problem.directError ?? "direct trace unavailable"}), so LarpCode cannot prove its WARP tunnel traffic ` +
+      `is not being captured by another VPN, proxy, or Cloudflare One / WARP client (LarpCode tunnel exit is ${problem.expectedIp}). ` +
+      `Check network connectivity or the direct probe target and retry, or switch LarpCode to Direct.${suffix} ${logHint}`
+    )
+  }
   if (problem.kind === "warp-app") {
     return (
       `Another WARP client is active on this system: the normal route reports Cloudflare warp=on with exit IP ` +
@@ -173,6 +181,26 @@ export function detectWarpRouteProblem(
   return { ...base, error: routeError(base), logLine }
 }
 
+/** Fail-closed verdict when the direct route trace cannot be verified. */
+export function directUnverifiedProblem(
+  expectedIp: string,
+  direct: Extract<DirectRouteTrace, { ok: false }>,
+  extras: { readonly interfaces?: readonly string[]; readonly proxyEnv?: readonly string[] } = {},
+): WarpRouteProblem {
+  const expected = expectedIp.trim()
+  const base = {
+    kind: "direct-unverified" as const,
+    expectedIp: expected,
+    directError: direct.error,
+    interfaces: [...(extras.interfaces ?? [])],
+    proxyEnv: [...(extras.proxyEnv ?? [])],
+  }
+  const logLine =
+    `[route] direct-unverified expected=${expected || "unknown"} error=${JSON.stringify(direct.error)} ` +
+    `interfaces=${base.interfaces.join(",") || "none"} proxyEnv=${base.proxyEnv.join(",") || "none"}`
+  return { ...base, error: routeError(base), logLine }
+}
+
 /** Compare the LarpCode WARP tunnel exit with the normal system route and log any interference. */
 export async function checkWarpRoute(expectedIp: string | undefined, options: WarpRouteCheckOptions = {}): Promise<WarpRouteCheck> {
   if (!expectedIp?.trim()) return { ok: true }
@@ -180,14 +208,16 @@ export async function checkWarpRoute(expectedIp: string | undefined, options: Wa
     options.timeoutMs ?? DIRECT_TRACE_TIMEOUT_MS,
     options.fetchImpl ?? rawFetch(),
   )
-  if (!direct.ok) {
-    logTo(options.log, `[route] direct probe unavailable: ${direct.error}`)
-    return { ok: true, direct }
-  }
-  const problem = detectWarpRouteProblem(expectedIp, direct, {
+  const extras = {
     interfaces: options.interfaces ?? systemTunnelInterfaces(),
     proxyEnv: options.proxyEnv ?? proxyEnvNames(),
-  })
+  }
+  if (!direct.ok) {
+    const problem = directUnverifiedProblem(expectedIp, direct, extras)
+    logTo(options.log, problem.logLine)
+    return { ok: false, problem, direct }
+  }
+  const problem = detectWarpRouteProblem(expectedIp, direct, extras)
   if (!problem) {
     logTo(
       options.log,

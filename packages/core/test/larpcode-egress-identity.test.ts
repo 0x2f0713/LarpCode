@@ -71,7 +71,7 @@ describe("egress identity shape helpers", () => {
     const hashed = LarpcodeEgressIdentityPlugin.hashSessionId(raw, "0123456789abcdef0123456789abcdef")
     expect(hashed).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
     // The time prefix is minted per call; the hashed tail is deterministic for
-    // the same nonce/epoch/generation/input.
+    // the same nonce/epoch/input.
     const tail = (value: string) => value.slice(16)
     expect(tail(hashed)).toBe(
       tail(LarpcodeEgressIdentityPlugin.hashSessionId(raw, "0123456789abcdef0123456789abcdef")),
@@ -80,10 +80,7 @@ describe("egress identity shape helpers", () => {
       tail(LarpcodeEgressIdentityPlugin.hashSessionId(raw, "ffffffffffffffffffffffffffffffff")),
     )
     expect(tail(hashed)).not.toBe(
-      tail(LarpcodeEgressIdentityPlugin.hashSessionId(raw, "0123456789abcdef0123456789abcdef", "203.0.113.5:1", 0)),
-    )
-    expect(tail(hashed)).not.toBe(
-      tail(LarpcodeEgressIdentityPlugin.hashSessionId(raw, "0123456789abcdef0123456789abcdef", "203.0.113.5:1", 1)),
+      tail(LarpcodeEgressIdentityPlugin.hashSessionId(raw, "0123456789abcdef0123456789abcdef", "203.0.113.5")),
     )
   })
 
@@ -107,11 +104,13 @@ describe("egress identity shape helpers", () => {
     })
   })
 
-  test("uses exit IP and rotation time as the egress epoch outside Direct", () => {
+  test("uses only the verified exit IP as the egress epoch outside Direct", () => {
     resetEgressSnapshot()
     expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("")
     setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 1234 })
-    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5:1234")
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5")
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 5678 })
+    expect(LarpcodeEgressIdentityPlugin.currentEgressEpoch()).toBe("203.0.113.5")
   })
 })
 
@@ -175,36 +174,28 @@ describe("egress identity plugin", () => {
     expect(secondEvent.request).toBe(second)
   })
 
-  test("a limit response bumps the generation so the next request gets a new id", async () => {
+  test("keeps ids stable on the same exit IP across limit responses and same-IP rotations, and rotates them on a new exit IP", async () => {
     setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 100 })
     const plugin = await install()
     const first = modelEvent({ "x-opencode-session-id": raw })
     await plugin.run("model.request", first)
     const firstHashed = first.headers["x-opencode-session-id"]
 
-    await plugin.run("http.response", {
-      sessionID: "ses_parent",
-      request: new Request("https://opencode.ai/v1/chat", { method: "POST" }),
-      response: new Response('{"error":"FreeUsageLimitError"}', { status: 429 }),
-      model: { providerID: "opencode" },
-    })
+    // Same IP, new rotation timestamp: identity stays stable so prompt cache stays coherent.
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5", rotatedAt: 200 })
+    const sameIp = modelEvent({ "x-opencode-session-id": raw })
+    await plugin.run("model.request", sameIp)
+    expect(sameIp.headers["x-opencode-session-id"]).toBe(firstHashed)
 
-    const second = modelEvent({ "x-opencode-session-id": raw })
-    await plugin.run("model.request", second)
-    expect(second.headers["x-opencode-session-id"]).not.toBe(firstHashed)
-    expect(second.headers["x-opencode-session-id"]).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
+    // No limit-response hook exists to force a rotation on the same IP.
+    expect(plugin.hooks.has("http.response")).toBe(false)
 
-    // Successful responses do not bump the generation.
-    const before = second.headers["x-opencode-session-id"]
-    await plugin.run("http.response", {
-      sessionID: "ses_parent",
-      request: new Request("https://opencode.ai/v1/chat", { method: "POST" }),
-      response: new Response("ok", { status: 200 }),
-      model: { providerID: "opencode" },
-    })
-    const third = modelEvent({ "x-opencode-session-id": raw })
-    await plugin.run("model.request", third)
-    expect(third.headers["x-opencode-session-id"]).toBe(before)
+    // Moving to a different exit IP starts a new identity epoch.
+    setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.9", rotatedAt: 300 })
+    const newIp = modelEvent({ "x-opencode-session-id": raw })
+    await plugin.run("model.request", newIp)
+    expect(newIp.headers["x-opencode-session-id"]).not.toBe(firstHashed)
+    expect(newIp.headers["x-opencode-session-id"]).toMatch(/^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/)
   })
 
   test("rewrites WebSocket handshake headers and respects the enable/provider gates", async () => {

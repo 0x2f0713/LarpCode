@@ -38,12 +38,14 @@ export type LarpcodeResetResult = {
 export type LarpcodeSettings = {
   autoRotate: boolean
   autoReset?: boolean
+  autoContinue?: boolean
   autoRotateMaxPerHour: number
   forceTor: boolean
   egress: LarpcodeEgress
   warpProtocol: LarpcodeWarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
+  fingerprintRotation?: boolean
   autoJbCatalogUrl?: string
   autoJbCatalogTtlHours?: number
 }

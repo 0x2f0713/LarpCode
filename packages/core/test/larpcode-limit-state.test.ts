@@ -203,6 +203,34 @@ describe("clearLocalLimitState", () => {
     ])
   })
 
+  test("removes a single/first free-limit marker from every store and is idempotent", async () => {
+    const json = path.join(xdgState, "opencode", "kv.json")
+    writeJson(json, { "free-limit": { until: 1 } })
+    const db = path.join(xdgData, "opencode", "opencode.db")
+    createDatabase(
+      db,
+      `CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
+       INSERT INTO kv VALUES ('free-limit', '1');
+       CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT);
+       INSERT INTO session_v2 VALUES ('ses_keep', 'Keep me');`,
+    )
+    const drafts = path.join(root, "userData", "drafts.sqlite")
+    createDatabase(
+      drafts,
+      `CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+       INSERT INTO state (key, value) VALUES ('free-limit', '{}');`,
+    )
+
+    const first = await clearLocalLimitState()
+    expect(first).toEqual({ json_keys: 1, kv_keys: 1, draft_keys: 1, files: 3 })
+    expect(readJson(json)).toEqual({})
+    expect(readRows(db, "SELECT key FROM kv")).toEqual([])
+    expect(readRows<{ id: string }>(db, "SELECT id FROM session_v2")).toEqual([{ id: "ses_keep" }])
+    expect(readRows(drafts, "SELECT key FROM state")).toEqual([])
+
+    expect(await clearLocalLimitState()).toEqual({ json_keys: 0, kv_keys: 0, draft_keys: 0, files: 0 })
+  })
+
   test("missing files and empty directories return zero counts", async () => {
     const summary = await clearLocalLimitState()
     expect(summary).toEqual({ json_keys: 0, kv_keys: 0, draft_keys: 0, files: 0 })

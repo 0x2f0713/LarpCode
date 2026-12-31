@@ -15,8 +15,10 @@ import { Effect } from "effect"
 // fields, so a stable `ses_` id arriving across addresses still links one
 // session to one allowance. When `egressIdentity` is enabled, the metered
 // provider's grouping ids are replaced with format-valid `ses_` ids derived
-// from a per-install nonce, the current egress epoch (exit IP + rotation
-// time), and a per-session generation that increments on limit responses.
+// from a per-install nonce and the current egress exit-IP epoch. Ids stay
+// stable on the same exit IP (including after a same-IP rotation or a limit
+// response) so prompt caches remain coherent; moving to a different exit IP
+// starts a new identity epoch.
 //
 // The gateway checks the id shape (a 12-hex time prefix plus 14 base62 chars),
 // so the hash keeps a real time prefix and hashes only the random tail. This
@@ -26,15 +28,11 @@ import { Effect } from "effect"
 const NONCE_KEY = "larpcode.egress.identity.nonce"
 const MINTED_KEY_PREFIX = "larpcode.egress.identity.minted."
 const MINTED_MEMO_PREFIX = "larpcode.egress.identity.mint/"
-const GEN_KEY_PREFIX = "larpcode.egress.identity.gen."
 const PROMPT_CACHE_KEY_MAX_LENGTH = 64
 const MAX_TRACKED = 5_000
 
 /** The ids the provider groups requests by. Hashed together so cache affinity stays coherent. */
 export const SESSION_HEADERS = ["x-opencode-session-id", "x-opencode-session", "x-session-affinity", "X-Session-Id"]
-
-const LIMIT_BODY_PATTERN =
-  /(free.*usage|usage.*limit|free.*limit|limit.*reached|reached.*limit|rate.?limit|quota|too many requests|insufficient.*(credit|quota|balance)|exceeded.*(usage|quota|limit)|payment required|upgrade.*(plan|subscription))/i
 
 /** A raw upstream session id (`ses_.` nanoid shape), excluding the hashed `ses_` + 64 hex form. */
 export function looksLikeRawSessionId(value: string): boolean {
@@ -61,18 +59,6 @@ function rememberTracked(set: Set<string>, value: string): void {
   set.add(value)
 }
 
-function rememberAffinity(map: Map<string, string>, key: string, value: string): void {
-  if (map.has(key)) {
-    map.set(key, value)
-    return
-  }
-  if (map.size >= MAX_TRACKED) {
-    const oldest = map.keys().next().value
-    if (oldest !== undefined) map.delete(oldest)
-  }
-  map.set(key, value)
-}
-
 const ID_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 let mintLastTimestamp = 0
 let mintCounter = 0n
@@ -90,22 +76,21 @@ function mintTimePrefix(): string {
   return out
 }
 
-export function hashSessionId(value: string, nonce: string, ipEpoch = "", generation = 0): string {
-  const input =
-    ipEpoch === "" && generation === 0
-      ? `${nonce}\u0000${value}`
-      : `${nonce}\u0000${ipEpoch}\u0000${generation}\u0000${value}`
+export function hashSessionId(value: string, nonce: string, ipEpoch = ""): string {
+  const input = ipEpoch === "" ? `${nonce}\u0000${value}` : `${nonce}\u0000${ipEpoch}\u0000${value}`
   const digest = Buffer.from(Hash.sha256(input), "hex")
   let tail = ""
   for (let i = 0; i < 14; i++) tail += ID_CHARS[digest[i % digest.length]! % 62]
   return `ses_${mintTimePrefix()}${tail}`
 }
 
-/** The current egress epoch: the verified exit address and last rotation time. */
+/** The current egress epoch: the verified exit IP. A same-IP rotation or a
+ * limit response does not change it, so prompt caches and session ids stay
+ * coherent; only moving to a different exit starts a new identity epoch. */
 export function currentEgressEpoch(): string {
   const snapshot = getEgressSnapshot()
   if (snapshot.mode === "direct") return ""
-  return `${snapshot.exitIp ?? ""}:${snapshot.rotatedAt ?? 0}`
+  return snapshot.exitIp ?? ""
 }
 
 /** Rewrites the metered provider's grouping headers in place. */
@@ -134,54 +119,13 @@ export const nonceOf = Effect.fn("LarpcodeEgressIdentityPlugin.nonce")(function*
   return nonce
 })
 
-function parseGeneration(raw: unknown): number {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return Math.floor(raw)
-  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    const parsed = Number.parseInt(raw.trim(), 10)
-    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0
-  }
-  return 0
-}
-
-const getGeneration = Effect.fn("LarpcodeEgressIdentityPlugin.getGeneration")(function* (
-  storage: Context["storage"],
-  cache: Map<string, number>,
-  id: string,
-) {
-  const stored = parseGeneration(yield* storage.get(`${GEN_KEY_PREFIX}${id}`))
-  const gen = Math.max(cache.get(id) ?? 0, stored)
-  if (gen > 0) cache.set(id, gen)
-  return gen
-})
-
-const bumpGeneration = Effect.fn("LarpcodeEgressIdentityPlugin.bumpGeneration")(function* (
-  storage: Context["storage"],
-  cache: Map<string, number>,
-  id: string,
-) {
-  const current = yield* getGeneration(storage, cache, id)
-  const next = current + 1
-  cache.set(id, next)
-  yield* storage.set(`${GEN_KEY_PREFIX}${id}`, String(next))
-  return next
-})
-
-async function isLimitResponse(response: Response): Promise<boolean> {
-  if (response.status === 429) return true
-  if (response.status < 400) return false
-  const text = await response.clone().text().catch(() => "")
-  return LIMIT_BODY_PATTERN.test(text)
-}
-
 const rewriteJsonBody = Effect.fn("LarpcodeEgressIdentityPlugin.rewriteJsonBody")(function* (
   rawText: string,
-  storage: Context["storage"],
-  generations: Map<string, number>,
   nonce: string,
   ipEpoch: string,
   issuedCacheKeys: Set<string>,
   isMinted: (id: string) => Effect.Effect<boolean>,
-  minter: (raw: string, generation: number) => Effect.Effect<string>,
+  minter: (raw: string) => Effect.Effect<string>,
 ) {
   let parsed: unknown
   try {
@@ -215,8 +159,7 @@ const rewriteJsonBody = Effect.fn("LarpcodeEgressIdentityPlugin.rewriteJsonBody"
       hashedByKey.set(rawKey, rawKey)
       continue
     }
-    const gen = yield* getGeneration(storage, generations, rawKey)
-    const hashed = (yield* minter(rawKey, gen)).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH)
+    const hashed = (yield* minter(rawKey)).slice(0, PROMPT_CACHE_KEY_MAX_LENGTH)
     hashedByKey.set(rawKey, hashed)
     rememberTracked(issuedCacheKeys, hashed)
   }
@@ -243,8 +186,6 @@ export const Plugin = define({
   id: "larpcode.egress.identity",
   effect: Effect.fn("LarpcodeEgressIdentityPlugin")(function* (ctx) {
     const nonce = yield* nonceOf(ctx.storage)
-    const generations = new Map<string, number>()
-    const affinityBySession = new Map<string, string>()
     const issuedHashes = new Set<string>()
     const issuedCacheKeys = new Set<string>()
 
@@ -253,15 +194,15 @@ export const Plugin = define({
       return typeof (yield* ctx.storage.get(`${MINTED_KEY_PREFIX}${id}`)) === "string"
     })
 
-    const mint = Effect.fn("LarpcodeEgressIdentity.mint")(function* (raw: string, epoch: string, gen: number) {
-      const memoKey = `${MINTED_MEMO_PREFIX}${Hash.sha256(`${raw}\u0000${epoch}\u0000${gen}`).slice(0, 32)}`
+    const mint = Effect.fn("LarpcodeEgressIdentity.mint")(function* (raw: string, epoch: string) {
+      const memoKey = `${MINTED_MEMO_PREFIX}${Hash.sha256(`${raw}\u0000${epoch}`).slice(0, 32)}`
       const stored = yield* ctx.storage.get(memoKey)
       if (typeof stored === "string") {
         rememberTracked(issuedHashes, stored)
         yield* ctx.storage.set(`${MINTED_KEY_PREFIX}${stored}`, "1")
         return stored
       }
-      const out = hashSessionId(raw, nonce, epoch, gen)
+      const out = hashSessionId(raw, nonce, epoch)
       rememberTracked(issuedHashes, out)
       yield* ctx.storage.set(memoKey, out)
       yield* ctx.storage.set(`${MINTED_KEY_PREFIX}${out}`, "1")
@@ -273,8 +214,6 @@ export const Plugin = define({
       (event) =>
         Effect.gen(function* () {
           if (!appliesTo(event)) return
-          const rawAffinity = event.headers["x-session-affinity"] ?? event.headers["x-opencode-session-id"]
-          if (rawAffinity) rememberAffinity(affinityBySession, String(event.sessionID), rawAffinity)
           const ipEpoch = currentEgressEpoch()
           const uniqueValues = new Set<string>()
           for (const name of SESSION_HEADERS) {
@@ -288,8 +227,7 @@ export const Plugin = define({
           }
           const resolved = new Map<string, string>()
           for (const value of uniqueValues) {
-            const gen = yield* getGeneration(ctx.storage, generations, value)
-            resolved.set(value, yield* mint(value, ipEpoch, gen))
+            resolved.set(value, yield* mint(value, ipEpoch))
           }
           for (const [name, value] of Object.entries(event.headers)) {
             if (typeof value !== "string") continue
@@ -312,8 +250,7 @@ export const Plugin = define({
             const current = nextHeaders.get(name)
             if (current === null || issuedHashes.has(current)) continue
             if (yield* isMinted(current)) continue
-            const gen = yield* getGeneration(ctx.storage, generations, current)
-            const hashed = yield* mint(current, ipEpoch, gen)
+            const hashed = yield* mint(current, ipEpoch)
             rememberTracked(issuedHashes, hashed)
             nextHeaders.set(name, hashed)
             changed = true
@@ -322,8 +259,7 @@ export const Plugin = define({
           for (const [name, current] of nextHeaders.entries()) {
             if (!looksLikeRawSessionId(current) || issuedHashes.has(current)) continue
             if (yield* isMinted(current)) continue
-            const gen = yield* getGeneration(ctx.storage, generations, current)
-            const hashed = yield* mint(current, ipEpoch, gen)
+            const hashed = yield* mint(current, ipEpoch)
             rememberTracked(issuedHashes, hashed)
             nextHeaders.set(name, hashed)
             changed = true
@@ -337,13 +273,11 @@ export const Plugin = define({
             if (rawText && rawText.includes("prompt_cache_key")) {
               const rewritten = yield* rewriteJsonBody(
                 rawText,
-                ctx.storage,
-                generations,
                 nonce,
                 ipEpoch,
                 issuedCacheKeys,
                 isMinted,
-                (raw, gen) => mint(raw, ipEpoch, gen),
+                (raw) => mint(raw, ipEpoch),
               )
               if (rewritten !== undefined) {
                 nextBody = rewritten
@@ -376,26 +310,12 @@ export const Plugin = define({
           for (const [name, value] of Object.entries(event.headers)) {
             if (typeof value !== "string" || !looksLikeRawSessionId(value) || issuedHashes.has(value)) continue
             if (yield* isMinted(value)) continue
-            const gen = yield* getGeneration(ctx.storage, generations, value)
-            event.headers[name] = yield* mint(value, ipEpoch, gen)
+            event.headers[name] = yield* mint(value, ipEpoch)
           }
         }).pipe(Effect.catch(() => Effect.void)),
     )
 
-    yield* ctx.session.hook(
-      "http.response",
-      (event) =>
-        Effect.gen(function* () {
-          if (!appliesTo(event)) return
-          if (event.response.ok) return
-          const matched = yield* Effect.promise(() => isLimitResponse(event.response))
-          if (!matched) return
-          yield* bumpGeneration(ctx.storage, generations, String(event.sessionID))
-          const affinity = affinityBySession.get(String(event.sessionID))
-          if (affinity && affinity !== String(event.sessionID)) {
-            yield* bumpGeneration(ctx.storage, generations, affinity)
-          }
-        }).pipe(Effect.catch(() => Effect.void)),
-    )
+    // IDs intentionally rotate only when the exit IP epoch changes (not on
+    // limit responses or same-IP rotations), so prompt caches stay coherent.
   }),
 })

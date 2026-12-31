@@ -12,6 +12,7 @@ const envKeys = [
   "LARPCODE_EGRESS",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_RESET",
+  "LARPCODE_AUTO_CONTINUE",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_RESUME_AFTER_ROTATION",
@@ -43,13 +44,25 @@ const dbRuns: string[] = []
 let dbFail = false
 let rotateWarpCalls = 0
 let rotateWarpOverride: ((options: any) => Promise<any>) | undefined
-let probeReplies: Array<"ok" | "limit"> = []
+type ProbeReply = "ok" | "limit" | "unknown"
+let probeReplies: ProbeReply[] = []
 let probeSeq = 0
 let probeMessageSeq = 0
-const probeOutcomes = new Map<string, "ok" | "limit">()
+const probeOutcomes = new Map<string, ProbeReply>()
 const probeMessages = new Map<string, Array<Record<string, unknown>>>()
 const probeCreated: string[] = []
 const probeRemoved: string[] = []
+const sessionMessages = new Map<string, Array<Record<string, any>>>()
+const compactCalls: Array<{ sessionID: string; id: string }> = []
+let compactSeq = 0
+let compactHook: ((sessionID: string, id: string) => Promise<void> | void) | undefined
+const revertStageCalls: Array<{ sessionID: string; messageID: string; files?: boolean }> = []
+const revertClearCalls: string[] = []
+const revertCommitCalls: string[] = []
+const stagedReverts = new Map<string, string>()
+let switchModelCalls = 0
+let switchAgentCalls = 0
+let sessionMessageSeq = 0
 
 const rotatedTunnel = {
   dir: root,
@@ -115,13 +128,23 @@ const fakeContext = {
                   error: { type: "provider.free-limit", retryAfterMs: 60_000 },
                   time: { created: Date.now() },
                 }
-              : {
-                  id: `msg_probe_${++probeMessageSeq}`,
-                  type: "assistant",
-                  content: [{ type: "text", text: "pong" }],
-                  time: { created: Date.now() },
-                }
+              : outcome === "unknown"
+                ? {
+                    id: `msg_probe_${++probeMessageSeq}`,
+                    type: "assistant",
+                    error: { type: "provider.error", message: "boom" },
+                    time: { created: Date.now() },
+                  }
+                : {
+                    id: `msg_probe_${++probeMessageSeq}`,
+                    type: "assistant",
+                    content: [{ type: "text", text: "pong" }],
+                    time: { created: Date.now() },
+                  }
           probeMessages.get(sessionID)?.push(message)
+          // A reused probe chat advances to the next scripted reply; limit
+          // replies delete the chat and the next create pulls from the queue.
+          if (outcome === "unknown") probeOutcomes.set(sessionID, probeReplies.shift() ?? "ok")
         }
         return Effect.succeed({})
       }
@@ -131,13 +154,72 @@ const fakeContext = {
       if (promptFailures.has(sessionID)) return Effect.fail(new Error(`prompt refused: ${sessionID}`))
       return Effect.succeed({})
     },
-    context: (input: { sessionID: string }) => Effect.succeed(probeMessages.get(String(input.sessionID)) ?? []),
+    context: (input: { sessionID: string }) => {
+      const sessionID = String(input.sessionID)
+      return Effect.succeed(probeMessages.get(sessionID) ?? sessionMessages.get(sessionID) ?? [])
+    },
+    compact: (input: { sessionID: string; id?: string }) => {
+      const sessionID = String(input.sessionID)
+      const id = String(input.id ?? `msg_compact_${++compactSeq}`)
+      compactCalls.push({ sessionID, id })
+      if (compactHook) return Effect.tryPromise(() => Promise.resolve(compactHook!(sessionID, id))).pipe(Effect.as({}))
+      const list = sessionMessages.get(sessionID) ?? []
+      list.push({
+        id,
+        type: "compaction",
+        status: "completed",
+        reason: "manual",
+        summary: "compacted",
+        time: { created: Date.now() },
+      })
+      sessionMessages.set(sessionID, list)
+      return Effect.succeed({})
+    },
+    revert: {
+      stage: (input: { sessionID: string; messageID: string; files?: boolean }) => {
+        const sessionID = String(input.sessionID)
+        const messageID = String(input.messageID)
+        revertStageCalls.push({ sessionID, messageID, files: input.files })
+        const list = sessionMessages.get(sessionID) ?? []
+        if (!list.some((message) => message.id === messageID)) {
+          return Effect.fail(new Error(`message not found: ${messageID}`))
+        }
+        stagedReverts.set(sessionID, messageID)
+        return Effect.succeed({ messageID })
+      },
+      clear: (input: { sessionID: string }) => {
+        const sessionID = String(input.sessionID)
+        revertClearCalls.push(sessionID)
+        stagedReverts.delete(sessionID)
+        return Effect.succeed(undefined)
+      },
+      commit: (input: { sessionID: string }) => {
+        const sessionID = String(input.sessionID)
+        revertCommitCalls.push(sessionID)
+        const boundary = stagedReverts.get(sessionID)
+        if (!boundary) return Effect.succeed(undefined)
+        const list = sessionMessages.get(sessionID) ?? []
+        const index = list.findIndex((message) => message.id === boundary)
+        if (index >= 0) list.splice(index)
+        stagedReverts.delete(sessionID)
+        return Effect.succeed(undefined)
+      },
+    },
+    switchModel: () => {
+      switchModelCalls += 1
+      return Effect.void
+    },
+    switchAgent: () => {
+      switchAgentCalls += 1
+      return Effect.void
+    },
     update: (_input: unknown) => Effect.succeed(undefined),
     remove: (input: { sessionID: string }) => {
       const sessionID = String(input.sessionID)
       probeRemoved.push(sessionID)
       probeOutcomes.delete(sessionID)
       probeMessages.delete(sessionID)
+      sessionMessages.delete(sessionID)
       return Effect.succeed(undefined)
     },
   },
@@ -195,7 +277,46 @@ const FAST_RESET = {
   probeDeleteRetryMs: 1,
   autoParticipantCap: 32,
   autoParentMaxDepth: 16,
+  autoCompactBarrenThreshold: 2,
+  autoCompactCooldownMs: 600_000,
+  autoCompactWaitMs: 20,
+  autoCompactPollMs: 1,
+  autoCompactStartDelayMs: 0,
+  autoCompactSettleMs: 10,
+  autoCompactMinTokens: 1,
 } as const
+
+function seedSessionContext(sessionID: string, tokens = 2_000) {
+  const list = sessionMessages.get(sessionID) ?? []
+  list.push({
+    id: `msg_user_${++sessionMessageSeq}`,
+    type: "user",
+    content: [{ type: "text", text: "question" }],
+    time: { created: Date.now() },
+  })
+  list.push({
+    id: `msg_assistant_${++sessionMessageSeq}`,
+    type: "assistant",
+    status: "completed",
+    content: [{ type: "text", text: "answer" }],
+    tokens: { input: tokens, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: Date.now() },
+  })
+  sessionMessages.set(sessionID, list)
+}
+
+function appendAssistantContext(sessionID: string, tokens = 2_000) {
+  const list = sessionMessages.get(sessionID) ?? []
+  list.push({
+    id: `msg_assistant_${++sessionMessageSeq}`,
+    type: "assistant",
+    status: "completed",
+    content: [{ type: "text", text: "answer" }],
+    tokens: { input: tokens, output: 10, reasoning: 0, cache: { read: 0, write: 0 } },
+    time: { created: Date.now() },
+  })
+  sessionMessages.set(sessionID, list)
+}
 
 async function registerPlugin() {
   await Effect.runPromise(
@@ -234,6 +355,17 @@ beforeEach(async () => {
   probeMessages.clear()
   probeCreated.length = 0
   probeRemoved.length = 0
+  sessionMessages.clear()
+  compactCalls.length = 0
+  compactSeq = 0
+  compactHook = undefined
+  revertStageCalls.length = 0
+  revertClearCalls.length = 0
+  revertCommitCalls.length = 0
+  stagedReverts.clear()
+  switchModelCalls = 0
+  switchAgentCalls = 0
+  sessionMessageSeq = 0
   plugin._resetAutoRotateForTests({ timing: FAST_RESET })
   for (const key of envKeys.slice(1)) delete process.env[key]
   process.env.XDG_DATA_HOME = root
@@ -300,6 +432,22 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(order).toEqual([{ dbRuns: 2, exitIp: "203.0.113.9", phase: "ready" }])
   })
 
+  test("autoContinue=false still resets counters and rotates but sends no continue prompts", async () => {
+    warpReady()
+    process.env.LARPCODE_AUTO_CONTINUE = "0"
+    sessions.set("ses_chat", {})
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotation.rotationTimestamps().length === 1, "rotation without auto continue")
+    await sleep(80)
+
+    expect(promptCalls).toHaveLength(0)
+    expect(dbRuns).toHaveLength(2)
+    expect(dbRuns[0]).toContain("UPDATE session_v2")
+    expect(rotateWarpCalls).toBe(1)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
   test.each([
     ["Direct", () => {
       process.env.LARPCODE_EGRESS = "direct"
@@ -309,10 +457,6 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
       process.env.LARPCODE_EGRESS = "tor"
       process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
       state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
-    }],
-    ["NO_PROXY covering the host", () => {
-      warpReady()
-      process.env.NO_PROXY = "opencode.ai"
     }],
     ["autoRotate off", () => {
       warpReady()
@@ -342,7 +486,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotation.rotationTimestamps()).toHaveLength(0)
   })
 
-  test("rotation respects the shared hourly cap and still prompts continue", async () => {
+  test("rotation respects the shared hourly cap and withholds continue until the limit clears", async () => {
     warpReady()
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
     const rotationsFile = path.join(root, "opencode", "larpcode", "egress", "rotations.json")
@@ -351,9 +495,11 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     sessions.set("ses_chat", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "auto reset prompt")
+    await waitFor(() => dbRuns.length === 2, "counters reset before the capped rotation")
+    await sleep(80)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    // Recovery never completed, so the chat must not be told to continue.
+    expect(promptCalls).toHaveLength(0)
     expect(dbRuns).toHaveLength(2)
     expect(rotateWarpCalls).toBe(0)
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
@@ -402,7 +548,7 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(rotation.rotationTimestamps()).toHaveLength(2)
   })
 
-  test("stops after the max rotation attempts if the limit never clears and still prompts continue", async () => {
+  test("stops after the max rotation attempts if the limit never clears and withholds continue", async () => {
     warpReady()
     sessions.set("ses_chat", {})
     plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateMaxAttempts: 3 } })
@@ -421,13 +567,16 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     }
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
-    await waitFor(() => promptCalls.length === 1, "prompt after max rotation attempts")
-    await sleep(20)
+    await waitFor(
+      () => rotation.rotationTimestamps().length === 3 && probeRemoved.length === 2,
+      "three capped rotation attempts",
+    )
+    await sleep(80)
 
     expect(rotateWarpCalls).toBe(3)
     expect(probeCreated).toHaveLength(3)
     expect(probeRemoved).toEqual(["ses_probe_1", "ses_probe_2"])
-    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(promptCalls).toHaveLength(0)
     expect(history.isBurnedIp("203.0.113.11")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
     expect(rotation.rotationTimestamps()).toHaveLength(3)
@@ -464,6 +613,205 @@ describe("autoReset on opencode.ai free-pool refusal", () => {
     expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
     expect(history.isBurnedIp("203.0.113.5")).toBe(true)
     expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("a failed rotation attempt retries inside the same wave without an early prompt", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateRetryDelayMs: 60 } })
+    await registerPlugin()
+    rotateWarpOverride = async (options: any) => {
+      if (rotateWarpCalls === 1) {
+        return {
+          status: "failed",
+          mode: "warp",
+          ip_before: "203.0.113.5",
+          ip_after: null,
+          step: "connect",
+          error: "candidate failed",
+          steps: [],
+          keptPrevious: true,
+          tunnel: { ...rotatedTunnel, exitIp: "203.0.113.5" },
+        }
+      }
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? "203.0.113.5",
+        ip_after: "203.0.113.9",
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.9" },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotateWarpCalls === 1, "first rotation attempt")
+    await sleep(15)
+    expect(promptCalls).toHaveLength(0)
+    expect(rotateWarpCalls).toBe(1)
+    await waitFor(() => promptCalls.length === 1, "prompt after the retry succeeds")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+    // Both rotation reservations (the failed attempt and the successful retry)
+    // are recorded against the shared hourly cap.
+    expect(rotation.rotationTimestamps()).toHaveLength(2)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
+  test("automatic limit recovery bypasses WARP registration cooldown once without fresh registration", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    const rotateOptions: any[] = []
+    rotateWarpOverride = async (options: any) => {
+      rotateOptions.push(options)
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? "203.0.113.5",
+        ip_after: "203.0.113.9",
+        steps: [],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.9" },
+      }
+    }
+    try {
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await waitFor(() => promptCalls.length === 1, "prompt after recovery bypass")
+      await sleep(20)
+      expect(rotateWarpCalls).toBe(1)
+      expect(rotateOptions[0]).toMatchObject({ skipFreshRegistration: true })
+      expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+      expect(state.readDiagTail(200).lines.join("\n")).toContain(
+        `[egress] recovery bypass registration-backoff protocol=wireguard`,
+      )
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("a retry after a transient rotation failure honors the registration cooldown", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateRetryDelayMs: 1 } })
+    await registerPlugin()
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    const rotateOptions: any[] = []
+    rotateWarpOverride = async (options: any) => {
+      rotateOptions.push(options)
+      return {
+        status: "failed",
+        mode: "warp",
+        ip_before: "203.0.113.5",
+        ip_after: null,
+        step: "connect",
+        error: "transient candidate failure",
+        steps: [],
+        keptPrevious: true,
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.5" },
+      }
+    }
+    try {
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await waitFor(() => rotateWarpCalls === 1, "first recovery attempt")
+      await sleep(80)
+      expect(rotateOptions).toHaveLength(1)
+      expect(rotateOptions[0]).toMatchObject({ skipFreshRegistration: true })
+      expect(rotateWarpCalls).toBe(1)
+      expect(promptCalls).toHaveLength(0)
+      expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("an unknown probe answer is not recovery and triggers another rotation", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    probeReplies = ["unknown", "ok"]
+    const ips = ["203.0.113.9", "203.0.113.10"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after unknown probe then ok")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(history.isBurnedIp("203.0.113.9")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("never prompts when every probe answer is unknown", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    probeReplies = ["unknown", "unknown", "unknown"]
+    const ips = ["203.0.113.9", "203.0.113.10", "203.0.113.11"]
+    rotateWarpOverride = async (options: any) => {
+      const ip = ips[rotateWarpCalls - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotation.rotationTimestamps().length === 3, "three rotations against unknown probes")
+    await sleep(80)
+
+    expect(rotateWarpCalls).toBe(3)
+    expect(probeCreated).toHaveLength(1)
+    expect(promptCalls).toHaveLength(0)
+    expect(history.isBurnedIp("203.0.113.9")).toBe(false)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.11" })
   })
 
   test("autoReset=false leaves the auto path off", async () => {
@@ -575,17 +923,34 @@ describe("autoReset participants", () => {
     expect(dbRuns).toHaveLength(2)
   })
 
-  test("a child session that triggered the limit is prompted itself", async () => {
+  test("a child session that triggered the limit prompts its root instead", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })
     sessions.set("ses_sub", { parentID: "ses_root9" })
     sessions.set("ses_root9", {})
 
     await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_sub")
-    await waitFor(() => promptCalls.length === 1, "child trigger prompt")
+    await waitFor(() => promptCalls.length === 1, "root trigger prompt")
     await sleep(40)
 
-    expect(promptCalls).toEqual([{ sessionID: "ses_sub", text: "continue" }])
+    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
+  })
+
+  test("a peer limit during root recovery does not trigger another rotation or prompt", async () => {
+    warpReady()
+    sessions.set("ses_root9", {})
+    sessions.set("ses_sub", { parentID: "ses_root9" })
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_root9")
+    await waitFor(() => promptCalls.length === 1, "root recovery prompt")
+    expect(rotateWarpCalls).toBe(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_sub")
+    await sleep(80)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(promptCalls).toEqual([{ sessionID: "ses_root9", text: "continue" }])
   })
 
   test("waits for the triggering session to leave the active set and includes roots that became active", async () => {
@@ -699,6 +1064,62 @@ describe("autoReset participants", () => {
 })
 
 describe("autoReset loop guards", () => {
+  test("the same response event delivered twice is admitted once", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const event = responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+
+    await Effect.runPromise(handlers.get("http.response")!(event))
+    await Effect.runPromise(handlers.get("http.response")!(event))
+    await waitFor(() => promptCalls.length === 1, "single prompt for replayed event")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("two distinct events sharing one Response object are admitted once", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const shared = new Response(QUOTA, { status: 429 })
+    const first = {
+      sessionID: "ses_chat",
+      request: new Request("https://opencode.ai/v1/messages", { method: "POST" }),
+      response: shared,
+    }
+    const second = {
+      sessionID: "ses_chat",
+      request: new Request("https://opencode.ai/v1/messages", { method: "POST" }),
+      response: shared,
+    }
+
+    await Effect.runPromise(handlers.get("http.response")!(first))
+    await Effect.runPromise(handlers.get("http.response")!(second))
+    await waitFor(() => promptCalls.length === 1, "single prompt for shared response")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("an explicit event key dedupes distinct requests and responses", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const first = { ...responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat"), eventID: "evt-1" }
+    const second = { ...responseEvent("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat"), eventID: "evt-1" }
+
+    await Effect.runPromise(handlers.get("http.response")!(first))
+    await Effect.runPromise(handlers.get("http.response")!(second))
+    await waitFor(() => promptCalls.length === 1, "single prompt for keyed replay")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
   test("sends another continue when a limit repeats after the previous prompt", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })
@@ -718,6 +1139,80 @@ describe("autoReset loop guards", () => {
       { sessionID: "ses_chat", text: "continue" },
     ])
     expect(dbRuns).toHaveLength(4)
+  })
+
+  test("a queued trigger at or before the session's last continue prompt is skipped", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    promptHook = (sessionID) => (sessionID === "ses_chat" ? gate : undefined)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    // A distinct response from the same failed turn arrives before the
+    // continue prompt is accepted; it must not trigger a second wave/prompt.
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await sleep(20)
+    release()
+    await sleep(60)
+
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(dbRuns).toHaveLength(2)
+  })
+
+  test("stale queued triggers are filtered without dropping a newer session from the same batch", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_a", {})
+    sessions.set("ses_b", {})
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    promptHook = (sessionID) => (sessionID === "ses_a" ? gate : undefined)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
+    await waitFor(() => promptCalls.length === 1, "first prompt blocked")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_a")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_b")
+    await sleep(20)
+    release()
+    await waitFor(() => promptCalls.length >= 2, "fresh session prompt")
+    await sleep(40)
+
+    expect(promptCalls).toEqual([
+      { sessionID: "ses_a", text: "continue" },
+      { sessionID: "ses_b", text: "continue" },
+    ])
+    expect(dbRuns).toHaveLength(4)
+  })
+
+  test("skips a continue that is already in flight in another plugin instance", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    const key = Symbol.for("larpcode.autoRotate.resumeState")
+    const host = globalThis as Record<symbol, { inFlight: Set<string> } | undefined>
+    const previous = host[key]
+    host[key] = { inFlight: new Set(["ses_chat"]) }
+    try {
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await sleep(60)
+      expect(promptCalls).toHaveLength(0)
+      expect(dbRuns).toHaveLength(2)
+
+      host[key]!.inFlight.delete("ses_chat")
+      await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+      await waitFor(() => promptCalls.length === 1, "prompt after in-flight guard cleared")
+      expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    } finally {
+      if (previous === undefined) delete host[key]
+      else host[key] = previous
+    }
   })
 
   test("a trigger during an in-flight wave is drained by one follow-up pass after the wave cooldown", async () => {
@@ -769,6 +1264,83 @@ describe("autoReset loop guards", () => {
     }
   })
 
+  test("a new event arriving during an active rotation is queued and processed after it finishes", async () => {
+    warpReady()
+    sessions.set("ses_chat_a", {})
+    sessions.set("ses_chat_b", {})
+    let releaseFirst!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const ips = ["203.0.113.9", "203.0.113.10"]
+    rotateWarpOverride = async (options: any) => {
+      const call = rotateWarpCalls
+      if (call === 1) await gate
+      const ip = ips[call - 1]!
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat_a")
+    await waitFor(() => rotateWarpCalls === 1, "first rotation in flight")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat_b")
+    await sleep(40)
+    expect(rotateWarpCalls).toBe(1)
+    expect(promptCalls).toHaveLength(0)
+
+    releaseFirst()
+    await waitFor(() => promptCalls.length === 2, "both queued prompts")
+    await sleep(60)
+
+    expect(promptCalls).toEqual([
+      { sessionID: "ses_chat_a", text: "continue" },
+      { sessionID: "ses_chat_b", text: "continue" },
+    ])
+    expect(rotateWarpCalls).toBe(2)
+    expect(dbRuns).toHaveLength(4)
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.10" })
+  })
+
+  test("waits for a starting tunnel to settle, then rotates and prompts", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "starting", exitIp: "203.0.113.5" })
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoSettleWaitMs: 400, autoSettlePollMs: 10 } })
+    await registerPlugin()
+    sessions.set("ses_chat", {})
+    setTimeout(() => warpReady(), 40)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after tunnel settled")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(1)
+    expect(dbRuns).toHaveLength(2)
+    expect(promptCalls).toEqual([{ sessionID: "ses_chat", text: "continue" }])
+    expect(state.getEgressSnapshot()).toMatchObject({ mode: "warp", phase: "ready", exitIp: "203.0.113.9" })
+  })
+
+  test("a tunnel still starting past the settle wait neither rotates nor prompts", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "starting", exitIp: "203.0.113.5" })
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoSettleWaitMs: 80, autoSettlePollMs: 10 } })
+    await registerPlugin()
+    sessions.set("ses_chat", {})
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await sleep(160)
+
+    expect(rotateWarpCalls).toBe(0)
+    expect(promptCalls).toHaveLength(0)
+    expect(dbRuns).toHaveLength(0)
+  })
+
   test("the rolling window cap stops further waves", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     state.setEgressSnapshot({ mode: "direct", phase: "off" })
@@ -797,5 +1369,322 @@ describe("autoReset loop guards", () => {
 
     expect(promptCalls.map((call) => call.sessionID)).toEqual(["ses_a", "ses_b"])
     expect(dbRuns).toHaveLength(4)
+  })
+})
+
+describe("autoReset same-IP barren compaction", () => {
+  const completedCompaction = (id: string) => ({
+    id,
+    type: "compaction",
+    status: "completed",
+    reason: "manual",
+    summary: "compacted",
+    time: { created: Date.now() },
+  })
+  const useRotatingIps = () => {
+    let next = 9
+    rotateWarpOverride = async (options: any) => {
+      const ip = `203.0.113.${next++}`
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: ip,
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: ip },
+      }
+    }
+  }
+
+  test("threshold=2 compacts once on the same exit IP, then rotates", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoRotateMaxAttempts: 1 } })
+    await registerPlugin()
+    const order: string[] = []
+    compactHook = (_sessionID, id) => {
+      order.push("compact")
+      const list = sessionMessages.get("ses_chat") ?? []
+      list.push(completedCompaction(id))
+      sessionMessages.set("ses_chat", list)
+    }
+    rotateWarpOverride = async (options: any) => {
+      order.push("rotate")
+      if (rotateWarpCalls === 1) {
+        return {
+          status: "same_ip",
+          ip_before: "203.0.113.5",
+          ip_after: "203.0.113.5",
+          steps: ["register fresh wgcf identity"],
+          tunnel: { ...rotatedTunnel, exitIp: "203.0.113.5" },
+        }
+      }
+      return {
+        status: "rotated",
+        ip_before: options?.ipBefore ?? null,
+        ip_after: "203.0.113.9",
+        steps: ["register fresh wgcf identity"],
+        tunnel: { ...rotatedTunnel, exitIp: "203.0.113.9" },
+      }
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => rotateWarpCalls === 1, "failed same-IP rotation")
+    await sleep(40)
+
+    expect(compactCalls).toHaveLength(0)
+    expect(promptCalls).toHaveLength(0)
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after compaction and rotation")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(1)
+    expect(compactCalls[0]?.sessionID).toBe("ses_chat")
+    expect(order).toEqual(["rotate", "compact", "rotate"])
+    expect(rotateWarpCalls).toBe(2)
+    expect(sessionMessages.get("ses_chat")?.filter((message) => message.type === "compaction")).toHaveLength(1)
+    expect(switchModelCalls).toBe(0)
+    expect(switchAgentCalls).toBe(0)
+  })
+
+  test("compaction cooldown prevents a second compaction", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+    useRotatingIps()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "first prompt")
+    await sleep(20)
+    expect(compactCalls).toHaveLength(1)
+
+    appendAssistantContext("ses_chat")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(compactCalls).toHaveLength(1)
+  })
+
+  test("compacts only the primary root and leaves peer sessions untouched", async () => {
+    warpReady()
+    sessions.set("ses_root", {})
+    sessions.set("ses_child", { parentID: "ses_root" })
+    sessions.set("ses_peer", {})
+    seedSessionContext("ses_root")
+    seedSessionContext("ses_child")
+    seedSessionContext("ses_peer")
+    activeSessions = new Set(["ses_peer"])
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_child")
+    await waitFor(() => promptCalls.length === 2, "root and peer prompts")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(1)
+    expect(compactCalls[0]?.sessionID).toBe("ses_root")
+    expect(sessionMessages.get("ses_root")?.some((message) => message.type === "compaction")).toBe(true)
+    expect(sessionMessages.get("ses_child")?.some((message) => message.type === "compaction")).toBe(false)
+    expect(sessionMessages.get("ses_peer")?.some((message) => message.type === "compaction")).toBe(false)
+  })
+
+  test("reverts a free-limit failed compaction row and clears cooldown for the next hit", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+    useRotatingIps()
+    let failLimit = true
+    compactHook = (_sessionID, id) => {
+      const list = sessionMessages.get("ses_chat") ?? []
+      if (failLimit) {
+        list.push({
+          id,
+          type: "compaction",
+          status: "failed",
+          reason: "manual",
+          error: { type: "provider.free-limit", message: "free usage limit reached" },
+          time: { created: Date.now() },
+        })
+      } else {
+        list.push(completedCompaction(id))
+      }
+      sessionMessages.set("ses_chat", list)
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after failed-limit compaction")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(1)
+    expect(revertStageCalls).toEqual([
+      { sessionID: "ses_chat", messageID: compactCalls[0]!.id, files: false },
+    ])
+    expect(revertCommitCalls).toEqual(["ses_chat"])
+    const rows = sessionMessages.get("ses_chat") ?? []
+    expect(rows.some((message) => message.type === "compaction")).toBe(false)
+    expect(rows.some((message) => message.type === "user")).toBe(true)
+    expect(rows.some((message) => message.type === "assistant")).toBe(true)
+    expect(rotateWarpCalls).toBe(1)
+    expect(switchModelCalls).toBe(0)
+    expect(switchAgentCalls).toBe(0)
+
+    failLimit = false
+    appendAssistantContext("ses_chat")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(2)
+    expect(revertCommitCalls).toEqual(["ses_chat"])
+    expect(
+      sessionMessages.get("ses_chat")?.filter((message) => message.type === "compaction"),
+    ).toHaveLength(1)
+  })
+
+  test("a transient compaction request failure clears the cooldown", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+    useRotatingIps()
+    let failRequest = true
+    compactHook = (sessionID, id) => {
+      if (failRequest) {
+        failRequest = false
+        throw new Error("transient compact request failure")
+      }
+      const list = sessionMessages.get(sessionID) ?? []
+      list.push(completedCompaction(id))
+      sessionMessages.set(sessionID, list)
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after request failure")
+    await sleep(20)
+    expect(compactCalls).toHaveLength(1)
+    expect(revertCommitCalls).toHaveLength(0)
+
+    appendAssistantContext("ses_chat")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(2)
+  })
+
+  test("a non-limit failed compaction row is reverted and keeps the cooldown", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+    useRotatingIps()
+    compactHook = (_sessionID, id) => {
+      const list = sessionMessages.get("ses_chat") ?? []
+      list.push({
+        id,
+        type: "compaction",
+        status: "failed",
+        reason: "manual",
+        error: { type: "provider.error", message: "transient upstream error" },
+        time: { created: Date.now() },
+      })
+      sessionMessages.set("ses_chat", list)
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "prompt after failed compaction")
+    await sleep(20)
+    expect(compactCalls).toHaveLength(1)
+    expect(revertCommitCalls).toEqual(["ses_chat"])
+    expect(
+      sessionMessages.get("ses_chat")?.some((message) => message.type === "compaction"),
+    ).toBe(false)
+
+    appendAssistantContext("ses_chat")
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(1)
+  })
+
+  test("a still-running compaction retains cooldown and is not reverted", async () => {
+    warpReady()
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({
+      timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1, autoCompactWaitMs: 15, autoCompactSettleMs: 5 },
+    })
+    await registerPlugin()
+    useRotatingIps()
+    compactHook = (sessionID, id) => {
+      const list = sessionMessages.get(sessionID) ?? []
+      list.push({
+        id,
+        type: "compaction",
+        status: "running",
+        reason: "manual",
+        summary: "",
+        time: { created: Date.now() },
+      })
+      sessionMessages.set(sessionID, list)
+      activeSessions.add(sessionID)
+    }
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1 && rotateWarpCalls === 1, "prompt after still-running compaction")
+    await sleep(20)
+    expect(compactCalls).toHaveLength(1)
+    expect(revertStageCalls).toHaveLength(0)
+    expect(revertClearCalls).toHaveLength(0)
+    expect(revertCommitCalls).toHaveLength(0)
+
+    activeSessions.delete("ses_chat")
+    sessionMessages.set(
+      "ses_chat",
+      (sessionMessages.get("ses_chat") ?? []).filter((message) => message.type !== "compaction"),
+    )
+    appendAssistantContext("ses_chat")
+    compactHook = (sessionID, id) => {
+      const list = sessionMessages.get(sessionID) ?? []
+      list.push(completedCompaction(id))
+      sessionMessages.set(sessionID, list)
+    }
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 2, "second prompt")
+    await sleep(20)
+
+    expect(rotateWarpCalls).toBe(2)
+    expect(compactCalls).toHaveLength(1)
+  })
+
+  test("Direct mode never compacts or switches models on a free-pool refusal", async () => {
+    process.env.LARPCODE_EGRESS = "direct"
+    state.setEgressSnapshot({ mode: "direct", phase: "off" })
+    sessions.set("ses_chat", {})
+    seedSessionContext("ses_chat")
+    plugin._resetAutoRotateForTests({ timing: { ...FAST_RESET, autoCompactBarrenThreshold: 1 } })
+    await registerPlugin()
+
+    await runResponse("https://opencode.ai/v1/messages", 429, QUOTA, "ses_chat")
+    await waitFor(() => promptCalls.length === 1, "Direct prompt")
+    await sleep(20)
+
+    expect(compactCalls).toHaveLength(0)
+    expect(rotateWarpCalls).toBe(0)
+    expect(switchModelCalls).toBe(0)
+    expect(switchAgentCalls).toBe(0)
+    expect(
+      sessionMessages.get("ses_chat")?.some((message) => message.type === "compaction"),
+    ).toBe(false)
   })
 })

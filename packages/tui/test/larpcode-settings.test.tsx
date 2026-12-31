@@ -503,19 +503,19 @@ test("auto reset toggles through the settings route", async () => {
   )
 }, 30_000)
 
-test("resume after rotation toggles through the settings route", async () => {
+test("continue chats after automatic recovery toggles through the settings route", async () => {
   await using state = await tmpdir()
   const rendered = await render(state.path)
   await using setup = rendered.setup
 
   await openMenu(setup)
-  await setup.mockInput.typeText("Resume after rotation")
-  await setup.waitForFrame((frame) => frame.includes("Resume after rotation"))
+  await setup.mockInput.typeText("Continue chats after automatic recovery")
+  await setup.waitForFrame((frame) => frame.includes("Continue chats after automatic recovery"))
   setup.mockInput.pressEnter()
   await setup.waitFor(() => rendered.settingsSaved.length === 1)
-  expect(rendered.settingsSaved[0]).toEqual({ resumeAfterRotation: false })
+  expect(rendered.settingsSaved[0]).toEqual({ autoContinue: false })
   await setup.waitForFrame((frame) =>
-    frame.split("\n").some((line) => /Resume after rotation\s+off$/.test(line.trimEnd())),
+    frame.split("\n").some((line) => /Continue chats after automatic recovery\s+off$/.test(line.trimEnd())),
   )
 }, 30_000)
 

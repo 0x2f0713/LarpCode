@@ -33,6 +33,7 @@ import {
   rotationHistory,
 } from "@opencode/util/larpcode-egress-history"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
+import { rotateFingerprint } from "@opencode/util/larpcode-fingerprint"
 import {
   decideRoute,
   installGlobalEgressFetch,
@@ -44,6 +45,7 @@ import { inspect } from "@opencode/util/larpcode-dependencies"
 import { reserveRotation } from "@opencode/util/larpcode-rotation-limit"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import {
+  ROTATION_ENDPOINT_ATTEMPTS,
   probeWarpTrace,
   rotateWarp,
   setupWarp,
@@ -54,7 +56,10 @@ import {
 } from "@opencode/util/larpcode-warp"
 import { rotateMasque, setupMasque, stopMasque } from "@opencode/util/larpcode-masque"
 import type { WarpProtocol } from "@opencode/util/larpcode-settings"
-import { registrationBackoffRemaining } from "@opencode/util/larpcode-warp-pool"
+import {
+  readRegistrationBackoff,
+  registrationBackoffRemaining,
+} from "@opencode/util/larpcode-warp-pool"
 import {
   probeTorExit,
   rotateTor,
@@ -143,8 +148,11 @@ let activeRun: Promise<unknown> | undefined
 const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
+/** Registration-cooldown window already bypassed by an automatic recovery turn. */
+const recoveryBackoffBypass = new Map<string, string>()
 let watchdogMode: EgressMode | undefined
 let watchdogKey: string | undefined
+let watchdogKeySince = 0
 let watchdogRunning = false
 let watchdogRouteCheckedAt = 0
 const WATCHDOG_ROUTE_INTERVAL_MS = 60_000
@@ -193,7 +201,10 @@ type EgressOperations = typeof defaultOperations
 
 let operations: EgressOperations = { ...defaultOperations }
 
-export type EgressTestOverrides = Partial<EgressOperations>
+export type EgressTestOverrides = Partial<EgressOperations> & {
+  readonly recoveryBaseMs?: number
+  readonly recoveryMaxMs?: number
+}
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -201,12 +212,110 @@ function errorMessage(error: unknown): string {
 
 export const WATCHDOG_INTERVAL_MS = 15_000
 export const WATCHDOG_FAILURE_THRESHOLD = 3
+export const WARP_RECOVERY_BASE_MS = 5_000
+export const WARP_RECOVERY_MAX_MS = 60_000
+export const WARP_RECOVERY_MAX_ATTEMPTS = 10
+
+let warpRecoveryTimer: ReturnType<typeof setTimeout> | undefined
+let warpRecoveryAttempt = 0
+let warpRecoveryBaseMs = WARP_RECOVERY_BASE_MS
+let warpRecoveryMaxMs = WARP_RECOVERY_MAX_MS
+// A freshly observed tunnel does not count watchdog misses for this long.
+export const WATCHDOG_GRACE_MS = 60_000
+// Mirrors TRACE_ATTEMPT_TIMEOUT_MS in @opencode/util/larpcode-warp (not exported there).
+const WATCHDOG_WARP_PROBE_TIMEOUT_MS = 8_000
 
 function resetWatchdogProgress(): void {
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
+  watchdogKeySince = 0
   watchdogRouteCheckedAt = 0
+}
+
+function clearWarpRecovery(resetAttempts = false): void {
+  if (warpRecoveryTimer !== undefined) {
+    clearTimeout(warpRecoveryTimer)
+    warpRecoveryTimer = undefined
+  }
+  if (resetAttempts) warpRecoveryAttempt = 0
+}
+
+function warpRecoveryEligible(snapshot: EgressSnapshot = getEgressSnapshot()): boolean {
+  const settings = LarpcodeSettings.resolved()
+  return (
+    settings.egress === "warp" &&
+    snapshot.mode === "warp" &&
+    snapshot.phase === "failed" &&
+    snapshot.step !== "Stopped" &&
+    snapshot.step !== "stop"
+  )
+}
+
+function scheduleWarpRecovery(reason: string): void {
+  if (!warpRecoveryEligible()) return
+  if (warpRecoveryTimer !== undefined) return
+  if (warpRecoveryAttempt >= WARP_RECOVERY_MAX_ATTEMPTS) {
+    writeDiag(`[egress] warp recovery exhausted attempts=${WARP_RECOVERY_MAX_ATTEMPTS} reason=${reason}`)
+    return
+  }
+  const attempt = warpRecoveryAttempt
+  warpRecoveryAttempt += 1
+  const exp = Math.min(attempt, 10)
+  const delay = Math.max(1, Math.min(warpRecoveryMaxMs, warpRecoveryBaseMs * 2 ** exp))
+  const gen = preemptGeneration
+  warpRecoveryTimer = setTimeout(() => {
+    warpRecoveryTimer = undefined
+    if (gen !== preemptGeneration) return
+    void recoverWarp(reason)
+  }, delay)
+  ;(warpRecoveryTimer as unknown as { unref?: () => void }).unref?.()
+  writeDiag(`[egress] warp recovery scheduled reason=${reason} attempt=${attempt + 1}/${WARP_RECOVERY_MAX_ATTEMPTS} delay_ms=${delay}`)
+}
+
+async function recoverWarp(reason: string): Promise<void> {
+  if (!warpRecoveryEligible()) return
+  const gen = preemptGeneration
+  await enqueue(
+    async (token) => {
+      if (isCancelled(token) || gen !== preemptGeneration) return
+      const snapshot = getEgressSnapshot()
+      const settings = LarpcodeSettings.resolved()
+      if (settings.egress !== "warp" || !warpRecoveryEligible(snapshot)) return
+      const carried = historyFields(snapshot)
+      markTunnelOperation(token)
+      updateEgressSnapshot((current) => ({
+        ...current,
+        mode: "warp",
+        phase: "starting",
+        step: "Recovering WARP",
+        error: `Recovering WARP after ${reason}`,
+        retryable: true,
+        installing: undefined,
+        ...carried,
+      }))
+      writeDiag(`[egress] warp recovery start reason=${reason} attempt=${warpRecoveryAttempt}`)
+      try {
+        const result = await enqueueFreeSetupWarp(carried, token, settings.warpProtocol)
+        if (!result.ok && !isCancelled(token) && gen === preemptGeneration) scheduleWarpRecovery(reason)
+      } catch (error) {
+        if (isCancelled(token) || gen !== preemptGeneration) return
+        activeWarp = undefined
+        activeWarpProtocol = undefined
+        setEgressSnapshot({
+          mode: "warp",
+          phase: "failed",
+          step: "recovery",
+          error: errorMessage(error),
+          retryable: true,
+          installing: undefined,
+          ...carried,
+        })
+        scheduleWarpRecovery(reason)
+      }
+    },
+    () => undefined,
+  )
 }
 
 export function egressOwner(): string {
@@ -284,6 +393,7 @@ function enqueue<T>(task: (token: OperationToken) => Promise<T>, skipped: () => 
  * guarded by its token so it cannot overwrite the Direct snapshot.
  */
 function enqueuePreempting<T>(task: (token: OperationToken) => Promise<T>, skipped: () => T): Promise<T> {
+  clearWarpRecovery(true)
   preemptGeneration += 1
   cancelOperationTokens()
   const previous = activeRun
@@ -434,7 +544,7 @@ export function readinessEgress(): EgressReadiness {
   const relevant = report.dependencies.filter((dependency) => needed.includes(dependency.id))
   const missing = relevant.filter((dependency) => !dependency.installed)
   const tunnelReady = current.phase === "ready" || current.phase === "active"
-  const verified = Boolean(current.exitIp && current.verifiedAt)
+  const verified = tunnelReady && Boolean(current.exitIp && current.verifiedAt)
   const items: ReadinessItem[] = [
     {
       id: "mode",
@@ -479,7 +589,7 @@ export function readinessEgress(): EgressReadiness {
         ok: true,
         label: "Auto-rotate",
         detail: settings.autoRotate
-          ? `On · ${settings.autoRotateMaxPerHour}/hour cap${settings.resumeAfterRotation ? " · retries once after rotation" : ""}`
+          ? `On · ${settings.autoRotateMaxPerHour}/hour cap${settings.autoContinue ? " · continues after recovery" : ""}`
           : "Off",
       },
     )
@@ -630,11 +740,11 @@ export async function waitEgressReady(timeoutMs = 35_000, rotationTimeoutMs = 40
   throw new EgressNotReadyError(snapshot, snapshot.phase === "starting" ? "timed out waiting for readiness" : undefined)
 }
 
-async function stopActive(): Promise<void> {
+async function stopActive(options: { keepTor?: boolean } = {}): Promise<void> {
   const owner = egressOwner()
   activeWarp = undefined
   activeWarpProtocol = undefined
-  activeTor = undefined
+  if (!options.keepTor) activeTor = undefined
   const errors: string[] = []
   try {
     await operations.stopWarp(owner)
@@ -646,10 +756,12 @@ async function stopActive(): Promise<void> {
   } catch (error) {
     errors.push(`WARP MASQUE stop failed: ${errorMessage(error)}`)
   }
-  try {
-    await operations.stopTor(owner)
-  } catch (error) {
-    errors.push(`Tor stop failed: ${errorMessage(error)}`)
+  if (!options.keepTor) {
+    try {
+      await operations.stopTor(owner)
+    } catch (error) {
+      errors.push(`Tor stop failed: ${errorMessage(error)}`)
+    }
   }
   if (errors.length > 0) throw new Error(errors.join("; "))
 }
@@ -670,6 +782,7 @@ function failedOperation(
     ...carried,
   })
   writeDiag(`[egress] ${mode} ${step} failed: ${error}`)
+  if (mode === "warp") scheduleWarpRecovery(step)
   return { ok: false, state: getEgressState(), error: `${step}: ${error}` }
 }
 
@@ -680,9 +793,14 @@ async function applyModeLocked(
 ): Promise<EgressOperationResult> {
   const previous = getEgressSnapshot()
   const carried = historyFields(previous)
+  clearWarpRecovery(true)
   if (isCancelled(token)) return cancelledOperation(mode)
+  // Keep the supervised Tor daemon (and its HTTP bridge) warm across Tor and
+  // WARP switches so switching back does not pay bootstrap again. Direct,
+  // explicit stop, and shutdown still tear it down.
+  const keepTor = mode !== "direct" && (previous.mode === "tor" || activeTor !== undefined)
   try {
-    await stopActive()
+    await stopActive({ keepTor })
   } catch (error) {
     if (isCancelled(token)) return cancelledOperation(mode)
     return failedOperation(mode, "stop", errorMessage(error), carried)
@@ -853,8 +971,11 @@ async function enqueueFreeSetupWarp(
       installing: undefined,
       ...carried,
     })
+    writeDiag(`[egress] warp setup failed step=${outcome.step} error=${error}`)
+    scheduleWarpRecovery("setup")
     return { ok: false, state: getEgressState(), error: `${outcome.step}: ${error}` }
   }
+  clearWarpRecovery(true)
   activeWarp = outcome.tunnel
   activeWarpProtocol = protocol
   setEgressSnapshot({
@@ -888,6 +1009,7 @@ export function startEgressWatchdog(intervalMs = WATCHDOG_INTERVAL_MS): void {
 
 export function stopEgressWatchdog(): void {
   resetWatchdogProgress()
+  clearWarpRecovery(true)
   if (!watchdogTimer) return
   clearInterval(watchdogTimer)
   watchdogTimer = undefined
@@ -997,6 +1119,7 @@ function scheduleWatchdogFailure(captured: WatchdogTunnel, error: string, detail
         activeWarp = undefined
         activeWarpProtocol = undefined
         writeDiag(`[egress] watchdog warp failed: ${detail}`)
+        scheduleWarpRecovery("watchdog")
       } else {
         activeTor = undefined
         writeDiag(`[egress] watchdog tor failed: ${detail}`)
@@ -1024,13 +1147,18 @@ export async function watchdogTick(): Promise<void> {
     if (watchdogMode !== snapshot.mode || watchdogKey !== key) {
       watchdogMode = snapshot.mode
       watchdogKey = key
+      watchdogKeySince = Date.now()
       watchdogFailures = 0
     }
     if (captured.mode === "warp") {
-      const trace = await probeWarpTrace(captured.httpUrl!, 5_000)
+      const trace = await probeWarpTrace(captured.httpUrl!, WATCHDOG_WARP_PROBE_TIMEOUT_MS)
       const current = getEgressSnapshot()
       if (!matchesWatchdogTunnel(captured, current)) return
       if (!trace.ok) {
+        if (Date.now() - watchdogKeySince < WATCHDOG_GRACE_MS) {
+          writeDiag(`[egress] watchdog warp probe failed during grace window (not counted): ${trace.error}`)
+          return
+        }
         watchdogFailures += 1
         writeDiag(
           `[egress] watchdog warp probe failed (${watchdogFailures}/${WATCHDOG_FAILURE_THRESHOLD}): ${trace.error}`,
@@ -1041,6 +1169,7 @@ export async function watchdogTick(): Promise<void> {
         return
       }
       watchdogFailures = 0
+      clearWarpRecovery(true)
       if (trace.ip !== current.exitIp) {
         let applied = false
         updateEgressSnapshot((snap) => {
@@ -1074,6 +1203,9 @@ export async function watchdogTick(): Promise<void> {
             step: "route",
             error: route.problem.error,
             retryable: true,
+            exitIp: undefined,
+            verifiedAt: undefined,
+            warp: undefined,
           }))
           writeDiag(`[egress] watchdog wrong route: ${route.problem.error}`)
           return
@@ -1125,6 +1257,7 @@ export async function startEgressService(): Promise<PublicEgressState> {
   startEgressWatchdog()
   const mode = LarpcodeSettings.resolved().egress
   if (mode === "direct") {
+    clearWarpRecovery(true)
     setEgressSnapshot({ mode: "direct", phase: "off" })
     return getEgressState()
   }
@@ -1289,6 +1422,7 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
               retryable: true,
               ...historyFields(current),
             })
+            scheduleWarpRecovery("test")
             return { ok: false, state: getEgressState(), error: trace.error }
           }
           const route = await operations.checkWarpRoute(trace.ip, { log: (line) => writeDiag(line) })
@@ -1315,6 +1449,7 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
             })
             return { ok: false, state: getEgressState(), error: route.problem.error }
           }
+          clearWarpRecovery(true)
           const updated = updateEgressSnapshot({
             ...current,
             phase: current.phase === "active" ? "active" : "ready",
@@ -1387,6 +1522,7 @@ export async function testEgress(target?: string): Promise<EgressOperationResult
           installing: undefined,
           ...historyFields(initial.mode === mode ? initial : latest),
         })
+        if (mode === "warp") scheduleWarpRecovery("test")
         return { ok: false, state: getEgressState(), error: message }
       }
     },
@@ -1452,6 +1588,32 @@ function rotationFailure(
 export type RotateEgressOptions = {
   /** Manual rotations (Rotate now, reset) bypass the auto-rotate hourly cap. */
   readonly manual?: boolean
+  /**
+   * Automatic recovery after a verified provider limit. May bypass the WARP
+   * registration backoff once per cooldown window to try in-place key rotation
+   * and endpoint candidates without registering a fresh identity.
+   */
+  readonly recovery?: boolean
+}
+
+/**
+ * Rotate the local device fingerprint when a verified rotation lands on a
+ * new exit-IP epoch. Same-IP rotations keep the current fingerprint stable so
+ * prompt/session identity does not churn without a new address.
+ */
+function rotateFingerprintForNewExit(previousIp: string | undefined, nextIp: string | undefined): void {
+  if (!LarpcodeSettings.resolved().fingerprintRotation) return
+  const before = canonicalEgressIdentity(previousIp ?? "")
+  const after = canonicalEgressIdentity(nextIp ?? "")
+  if (!after || before === after) return
+  const result = rotateFingerprint()
+  if ("error" in result) {
+    writeDiag(`[egress] fingerprint rotate failed: ${result.error}`)
+    return
+  }
+  writeDiag(
+    `[egress] fingerprint rotated nonce=${result.nonce.slice(0, 12)} client=${result.clientLabel} exit=${after}`,
+  )
 }
 
 export async function rotateEgress(
@@ -1512,35 +1674,58 @@ export async function rotateEgress(
           steps,
         )
       }
+      if (mode === "warp") clearWarpRecovery(true)
+      let skipFreshRegistration = false
+      let recoveryBypassKey: string | undefined
+      let recoveryBypassBackoff = 0
       if (mode === "warp") {
-        const backoff = registrationBackoffRemaining(warpStateDir(egressOwner()))
+        const warpDir = warpStateDir(egressOwner())
+        const backoff = registrationBackoffRemaining(warpDir)
         if (backoff > 0) {
-          const minutes = Math.max(1, Math.ceil(backoff / 60_000))
-          const registrar = warpProtocol === "masque" ? "usque register" : "wgcf register"
-          const guidance =
-            warpProtocol === "masque"
-              ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
-              : "You can use Tor or Direct."
-          const outcome = rotationFailure(
-            "warp",
-            "register",
-            `${registrar} is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. ${guidance}`,
-            current,
-            [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
-            { retryAfterMs: backoff },
-          )
-          const at = Date.now()
-          logRotation({
-            at,
-            mode: "warp",
-            status: "failed",
-            ipBefore: current.exitIp ?? null,
-            ipAfter: null,
-            step: "register",
-            error: outcome.error,
-            retryAfterMs: backoff,
-          })
-          return outcome
+          const record = readRegistrationBackoff(warpDir)
+          const bypassKey = `${record?.at ?? 0}:${record?.until ?? Date.now() + backoff}`
+          const canBypass =
+            options.recovery === true && !manual && recoveryBackoffBypass.get(warpProtocol) !== bypassKey
+          if (canBypass) {
+            // Automatic recovery may try in-place key rotation and endpoint
+            // candidates during the registration cooldown, but never fresh
+            // registration. The bypass is consumed only once the hourly cap
+            // and cancellation checks allow the attempt, and at most once per
+            // cooldown window.
+            skipFreshRegistration = true
+            recoveryBypassKey = bypassKey
+            recoveryBypassBackoff = backoff
+          } else {
+            writeDiag(
+              `[egress] registration-backoff honored protocol=${warpProtocol} remaining_ms=${backoff} recovery=${options.recovery === true} already_bypassed=${recoveryBackoffBypass.get(warpProtocol) === bypassKey}`,
+            )
+            const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+            const registrar = warpProtocol === "masque" ? "usque register" : "wgcf register"
+            const guidance =
+              warpProtocol === "masque"
+                ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
+                : "You can use Tor or Direct."
+            const outcome = rotationFailure(
+              "warp",
+              "register",
+              `${registrar} is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. ${guidance}`,
+              current,
+              [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
+              { retryAfterMs: backoff },
+            )
+            const at = Date.now()
+            logRotation({
+              at,
+              mode: "warp",
+              status: "failed",
+              ipBefore: current.exitIp ?? null,
+              ipAfter: null,
+              step: "register",
+              error: outcome.error,
+              retryAfterMs: backoff,
+            })
+            return outcome
+          }
         }
       }
       if (!manual) {
@@ -1574,6 +1759,13 @@ export async function rotateEgress(
         steps.push(`cap used=${reservation.used}/${reservation.limit}`)
       }
     if (isCancelled(token)) return skipped(steps)
+    if (recoveryBypassKey !== undefined) {
+      recoveryBackoffBypass.set(warpProtocol, recoveryBypassKey)
+      steps.push(`registration_cooldown bypass=recovery remaining=${Math.ceil(recoveryBypassBackoff / 1000)}s`)
+      writeDiag(
+        `[egress] recovery bypass registration-backoff protocol=${warpProtocol} remaining_ms=${recoveryBypassBackoff}`,
+      )
+    }
     markTunnelOperation(token)
     const label = badge(mode)
     updateEgressSnapshot((snap) => ({
@@ -1601,7 +1793,8 @@ export async function rotateEgress(
           }))
         },
         cancelled: () => isCancelled(token),
-        maxEndpointAttempts: WARP_ENDPOINT_ATTEMPTS,
+        maxEndpointAttempts: ROTATION_ENDPOINT_ATTEMPTS,
+        skipFreshRegistration,
       })
       if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
         if (!supersededTunnelCleanup(token)) {
@@ -1630,6 +1823,7 @@ export async function rotateEgress(
         if (kept) {
           // The previous WARP connection survived a failed rotation; keep WARP
           // ready and report the rotation failure instead of dropping the tunnel.
+          clearWarpRecovery(true)
           activeWarp = kept
           activeWarpProtocol = warpProtocol
           setEgressSnapshot({
@@ -1655,6 +1849,7 @@ export async function rotateEgress(
             installing: undefined,
             ...historyFields(current),
           })
+          scheduleWarpRecovery(outcome.step)
         }
         logRotation({
           at: now,
@@ -1677,6 +1872,7 @@ export async function rotateEgress(
           ...(outcome.retryAfterMs !== undefined ? { retryAfterMs: outcome.retryAfterMs } : {}),
         }
       }
+      clearWarpRecovery(true)
       activeWarp = outcome.tunnel
       activeWarpProtocol = warpProtocol
       const endpoint = outcome.tunnel ? warpSnapshotEndpoint(outcome.tunnel) : current.warp
@@ -1694,6 +1890,7 @@ export async function rotateEgress(
         installing: undefined,
         ...historyFields(current),
       })
+      rotateFingerprintForNewExit(current.exitIp, ipAfter ?? undefined)
       logRotation({
         at: now,
         mode: "warp",
@@ -1789,6 +1986,7 @@ export async function rotateEgress(
       ...historyFields(current),
     })
     logRotation({ at: now, mode: "tor", status: outcome.status, ipBefore: outcome.ip_before, ipAfter })
+    rotateFingerprintForNewExit(current.exitIp, ipAfter ?? undefined)
     return {
       status: outcome.status,
       mode: "tor",
@@ -1816,6 +2014,7 @@ export async function rotateEgress(
           installing: undefined,
           ...historyFields(current),
         })
+        scheduleWarpRecovery("rotate")
         logRotation({
           at,
           mode: "warp",
@@ -1870,6 +2069,11 @@ export async function shutdownEgressService(): Promise<void> {
 }
 
 /** Test seam: reset internal lifecycle state without touching processes. */
+/** Test-only: pretend the watched tunnel has been up longer than the grace window. */
+export function _ageWatchdogTunnelForTests(): void {
+  watchdogKeySince -= WATCHDOG_GRACE_MS + 1
+}
+
 export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {}): void {
   stopEgressWatchdog()
   ownerValue = undefined
@@ -1884,10 +2088,14 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   activeRun = undefined
   cancelOperationTokens()
   operationTokens.clear()
+  recoveryBackoffBypass.clear()
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
+  watchdogKeySince = 0
   watchdogRunning = false
   watchdogRouteCheckedAt = 0
-  operations = { ...defaultOperations, ...overrides }
+  warpRecoveryBaseMs = Math.max(1, overrides.recoveryBaseMs ?? WARP_RECOVERY_BASE_MS)
+  warpRecoveryMaxMs = Math.max(warpRecoveryBaseMs, overrides.recoveryMaxMs ?? WARP_RECOVERY_MAX_MS)
+  operations = { ...defaultOperations, ...overrides } as EgressOperations
 }

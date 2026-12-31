@@ -128,9 +128,10 @@ let egress: PublicEgressState | undefined = EGRESS.direct
 let rotationSettings = {
   autoRotate: true,
   autoReset: true,
+  autoContinue: true,
   autoRotateMaxPerHour: 30,
-  resumeAfterRotation: true,
-  egressIdentity: false,
+  egressIdentity: true,
+  fingerprintRotation: true,
   warpProtocol: "masque" as "masque" | "wireguard",
   torBridges: [] as string[],
 }
@@ -151,9 +152,10 @@ globalThis.fetch = Object.assign(
           typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {}
         if (typeof body.autoRotate === "boolean") rotationSettings.autoRotate = body.autoRotate
         if (typeof body.autoReset === "boolean") rotationSettings.autoReset = body.autoReset
+        if (typeof body.autoContinue === "boolean") rotationSettings.autoContinue = body.autoContinue
         if (typeof body.autoRotateMaxPerHour === "number") rotationSettings.autoRotateMaxPerHour = body.autoRotateMaxPerHour
-        if (typeof body.resumeAfterRotation === "boolean") rotationSettings.resumeAfterRotation = body.resumeAfterRotation
         if (typeof body.egressIdentity === "boolean") rotationSettings.egressIdentity = body.egressIdentity
+        if (typeof body.fingerprintRotation === "boolean") rotationSettings.fingerprintRotation = body.fingerprintRotation
         if (body.warpProtocol === "masque" || body.warpProtocol === "wireguard")
           rotationSettings.warpProtocol = body.warpProtocol
         if (body.egress === "direct" || body.egress === "warp" || body.egress === "tor") egress = EGRESS[body.egress]

@@ -217,7 +217,6 @@ export function routeReasonView(reason: string): string {
   switch (reason) {
     case "loopback":
     case "private":
-    case "no_proxy":
     case "tor-host":
     case "not-tor-host":
     case "not-ready":

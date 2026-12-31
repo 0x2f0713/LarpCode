@@ -1,6 +1,7 @@
 import { Bus } from "@opencode/core/bus"
 import {
   clearBurnedEgressIps,
+  egressOwner,
   getBurnedIps,
   getClientDescriptor,
   getEgressState,
@@ -27,6 +28,7 @@ import {
   type EgressSnapshot,
 } from "@opencode/util/larpcode-egress-state"
 import { inspect, torTransportBinaryStatus } from "@opencode/util/larpcode-dependencies"
+import { egressDiagnosticsExtra } from "@opencode/util/larpcode-diagnostics"
 import * as LarpcodeSettings from "@opencode/util/larpcode-settings"
 import { Effect, Option, Queue, Schema } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
@@ -315,7 +317,11 @@ export const LarpcodeEgressLayer = HttpRouter.use((router) =>
           burned: getBurnedIps(),
           requestLog: snapshot.requestLog ?? [],
           ipUsage: snapshot.ipUsage ?? [],
-          extra: { logPath: diagLogPath(), settingsPath: LarpcodeSettings.filePath() },
+          extra: {
+            logPath: diagLogPath(),
+            settingsPath: LarpcodeSettings.filePath(),
+            ...egressDiagnosticsExtra({ owner: egressOwner() }),
+          },
         })
         if (url.searchParams.get("format") === "json") {
           return json({

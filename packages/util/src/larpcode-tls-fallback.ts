@@ -12,6 +12,8 @@
 // flight and the ones after it. Certificate verification and the cipher are
 // unchanged.
 
+import { withNoProxyCleared } from "./larpcode-egress-env.js"
+
 /** Bun's default key exchange groups without the post-quantum one. */
 export const CLASSICAL_GROUPS = "X25519:P-256:P-384"
 
@@ -57,11 +59,22 @@ export function tlsFallbackFetch(options: TlsFallbackOptions = {}): Fetch {
   const retry = options.retry ?? 60 * 60_000
   const hosts = new Map<string, Host>()
 
+  // Mask ambient NO_PROXY around every call that carries an explicit tunnel
+  // proxy. Probes and replays run later from timers/promises, so the mask must
+  // wrap each base() call individually.
+  const call = (input: Parameters<Fetch>[0], init?: BunRequestInit) => {
+    const invoke = () => base(input, init)
+    if (typeof init?.proxy === "string" && init.proxy.length > 0) {
+      return withNoProxyCleared(invoke)
+    }
+    return invoke()
+  }
+
   // Any response proves the handshake completed. `keepalive: false` forces a new
   // connection, and the probe takes the request's own route: its proxy, CA and
   // client certificate.
   const handshakes = (origin: string, init: BunRequestInit | undefined, tls: BunRequestInit["tls"]) =>
-    (base as (input: string, init?: BunRequestInit) => Promise<Response>)(origin, {
+    call(origin, {
       method: "HEAD",
       redirect: "manual",
       keepalive: false,
@@ -105,13 +118,13 @@ export function tlsFallbackFetch(options: TlsFallbackOptions = {}): Fetch {
   return (input, init) => {
     const url = input instanceof Request ? input.url : String(input)
     const request = init as BunRequestInit | undefined
-    if (!url.startsWith("https:") || request?.tls?.ecdhCurve) return base(input, init)
+    if (!url.startsWith("https:") || request?.tls?.ecdhCurve) return call(input, init)
     const origin = new URL(url).origin
     const host = hosts.get(origin)
     if (host?.classical) {
       // Runs beside the request, so a host that is still filtered costs nothing.
       if (!host.check && Date.now() - host.checked >= retry) void check(origin, request)
-      return base(input, classical(request) as RequestInit)
+      return call(input, classical(request) as RequestInit)
     }
     // The first attempt may have consumed a streamed body, so only later
     // requests can be replayed with the classical handshake.
@@ -130,10 +143,10 @@ export function tlsFallbackFetch(options: TlsFallbackOptions = {}): Fetch {
         void blocked(origin, request).then((yes) => {
           if (!yes || !replayable || !settle()) return
           first.abort()
-          resolve(base(input, classical(request) as RequestInit))
+          resolve(call(input, classical(request) as RequestInit))
         })
       }, stall)
-      base(input, {
+      call(input, {
         ...init,
         signal: AbortSignal.any(
           [first.signal, init?.signal, input instanceof Request ? input.signal : undefined].filter(
@@ -153,7 +166,7 @@ export function tlsFallbackFetch(options: TlsFallbackOptions = {}): Fetch {
           }
           void blocked(origin, request).then((yes) => {
             if (!settle()) return
-            if (yes && replayable) return resolve(base(input, classical(request) as RequestInit))
+            if (yes && replayable) return resolve(call(input, classical(request) as RequestInit))
             reject(error)
           })
         },

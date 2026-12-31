@@ -160,6 +160,57 @@ describe("classical TLS fallback fetch", () => {
     expect(calls.length).toBe(before)
   })
 
+  test("masks ambient NO_PROXY around every explicit-proxy call and leaves direct calls untouched", async () => {
+    const beforeUpper = process.env.NO_PROXY
+    const beforeLower = process.env.no_proxy
+    const observed: Array<{ method: string; proxy: unknown; noProxy: string | undefined }> = []
+    const base = (async (input: Request | string | URL, init?: RequestInit) => {
+      const method = methodOf(input, init)
+      const tls = (init as { tls?: { ecdhCurve?: string }; proxy?: string | false } | undefined)?.tls
+      observed.push({
+        method,
+        proxy: (init as { proxy?: string | false } | undefined)?.proxy,
+        noProxy: process.env.NO_PROXY,
+      })
+      if (method === "HEAD") {
+        if (tls?.ecdhCurve === CLASSICAL_GROUPS) return new Response(null, { status: 204 })
+        throw new Error("standard probe failed")
+      }
+      if (tls?.ecdhCurve === CLASSICAL_GROUPS) return new Response("classical")
+      return await new Promise<Response>((_, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true })
+      })
+    }) as unknown as typeof fetch
+    try {
+      process.env.NO_PROXY = "blocked.example"
+      process.env.no_proxy = "blocked.example"
+      const wrapped = tlsFallbackFetch({ fetch: base, stall: 10, probe: 50 })
+      const proxied = await wrapped("https://blocked.example/path", {
+        method: "POST",
+        proxy: "http://127.0.0.1:41001",
+        body: "x",
+      } as RequestInit)
+      expect(await proxied.text()).toBe("classical")
+      expect(process.env.NO_PROXY).toBe("blocked.example")
+      expect(process.env.no_proxy).toBe("blocked.example")
+
+      // Remembered host path and direct/no-proxy calls.
+      await (await wrapped("https://blocked.example/again", { proxy: "http://127.0.0.1:41001" } as RequestInit)).text()
+      await (await wrapped("https://direct.example/", {} as RequestInit)).text()
+      for (const call of observed) {
+        if (typeof call.proxy === "string") expect(call.noProxy, `${call.method} ${call.proxy}`).toBeUndefined()
+      }
+      const directCall = observed.at(-1)
+      expect(directCall?.proxy).toBeUndefined()
+      expect(directCall?.noProxy).toBe("blocked.example")
+    } finally {
+      if (beforeUpper === undefined) delete process.env.NO_PROXY
+      else process.env.NO_PROXY = beforeUpper
+      if (beforeLower === undefined) delete process.env.no_proxy
+      else process.env.no_proxy = beforeLower
+    }
+  })
+
   test("rechecks a host after the retry window while staying on the classical handshake", async () => {
     let standardWorks = false
     const base = (async (input: Request | string | URL, init?: RequestInit) => {
