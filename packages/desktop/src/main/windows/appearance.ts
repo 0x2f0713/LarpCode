@@ -12,15 +12,7 @@ import { emitIpcEvent } from "../ipc-events"
 import type { DesktopPaths } from "../paths"
 import { BACKGROUND_COLOR_KEY, PINCH_ZOOM_ENABLED_KEY, ZOOM_LEVEL_KEY } from "../storage/keys"
 import { getStore } from "../storage/store"
-import {
-  platformFrame,
-  savedBackgroundColor,
-  storedBackgroundColor,
-  storedZoomLevel,
-  titlebarOverlay,
-  tone,
-} from "./defaults"
-import { devToolsEnabled } from "../service/shield"
+import { platformFrame, savedBackgroundColor, storedBackgroundColor, storedZoomLevel, titlebarOverlay, tone } from "./defaults"
 
 const titlebarThemes = new WeakMap<BrowserWindow, Partial<TitlebarTheme>>()
 
@@ -32,27 +24,17 @@ const minZoomLevel = 0.2
 
 let backgroundColor: string | undefined
 
-// The one background value that means "let the desktop through". Every other
-// value is an opaque colour painted over the webview.
-const TRANSPARENT_BACKGROUND = "#00000000"
-
 export function windowAppearance(path: Path.Path, paths: DesktopPaths.Resolved) {
   return {
-    title: "LarpCode",
+    title: "OpenCode",
     icon: iconPath(path, paths),
-    // Every curated kit paints an opaque base. The window is never per-pixel
-    // transparent, so the compositor can keep it on the fast path.
-    transparent: false,
-    backgroundColor: storedBackgroundColor(),
+    backgroundColor: backgroundColor ?? storedBackgroundColor(),
     ...platformFrame(tone(), storedZoomLevel()),
     webPreferences: {
       preload: paths.preloadPath,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      // Packaged builds have no DevTools: the renderer holds the preload
-      // bridge, so an inspector there is a live handle on every IPC call.
-      devTools: devToolsEnabled(),
     },
   }
 }
@@ -65,15 +47,12 @@ export function setDockIcon(path: Path.Path, paths: DesktopPaths.Resolved) {
 }
 
 export function setBackgroundColor(color: string) {
-  // The window is opaque now; ignore a stale transparent report from the
-  // removed Clear kit.
-  const opaque = color && color !== TRANSPARENT_BACKGROUND && color !== "transparent" ? color : storedBackgroundColor()
   // The renderer reports its theme background on every boot; electron-store rewrites and fsyncs the
   // settings file on each set, so only persist a change.
-  if (getBackgroundColor() !== opaque) getStore().set(BACKGROUND_COLOR_KEY, opaque)
-  backgroundColor = opaque
+  if (getBackgroundColor() !== color) getStore().set(BACKGROUND_COLOR_KEY, color)
+  backgroundColor = color
   BrowserWindow.getAllWindows().forEach((win) => {
-    win.setBackgroundColor(opaque)
+    win.setBackgroundColor(color)
 
     if (process.platform === "darwin") win.invalidateShadow()
   })
@@ -154,47 +133,8 @@ export function wireFullscreen(win: BrowserWindow) {
     emitIpcEvent(win.webContents, new WindowFullscreenChanged({ fullscreen }))
   }
 
-  win.on("enter-full-screen", () => {
-    send(true)
-    reassertTransparency(win)
-  })
-  win.on("leave-full-screen", () => {
-    send(false)
-    reassertTransparency(win)
-  })
-  // Releasing the top spot on blur keeps alt-tab behaving normally; the window
-  // takes it back when it is focused again while still fullscreen.
-  win.on("blur", () => {
-    if (process.platform === "win32" && win.isFullScreen()) win.setAlwaysOnTop(false)
-  })
-  win.on("focus", () => {
-    if (process.platform === "win32" && win.isFullScreen()) win.setAlwaysOnTop(true, "screen-saver")
-  })
-}
-
-// Windows can hand a transparent window back to the compositor as an opaque
-// surface across a fullscreen transition, and the frame after it flickers
-// while the surface is reallocated. Re-declaring the transparent backing
-// colour and forcing a frame at the transition and just after it puts the
-// alpha surface back without touching the window state.
-//
-// A transparent window also never gets the shell's exclusive-fullscreen
-// treatment, so the taskbar keeps drawing over it. Raising the window into the
-// topmost band while it is fullscreen covers the taskbar and restores the
-// fullscreen look.
-function reassertTransparency(win: BrowserWindow) {
-  if (process.platform !== "win32") return
-  const fullscreen = win.isFullScreen()
-  win.setAlwaysOnTop(fullscreen, "screen-saver")
-  if (getBackgroundColor() !== TRANSPARENT_BACKGROUND) return
-  const apply = () => {
-    if (win.isDestroyed() || win.webContents.isDestroyed()) return
-    win.setBackgroundColor(TRANSPARENT_BACKGROUND)
-    win.webContents.invalidate()
-  }
-  apply()
-  setTimeout(apply, 80)
-  setTimeout(apply, 300)
+  win.on("enter-full-screen", () => send(true))
+  win.on("leave-full-screen", () => send(false))
 }
 
 export function wireFocus(win: BrowserWindow) {

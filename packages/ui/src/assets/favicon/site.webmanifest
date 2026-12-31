@@ -1,6 +1,6 @@
 {
-  "name": "LarpCode",
-  "short_name": "LarpCode",
+  "name": "OpenCode",
+  "short_name": "OpenCode",
   "id": "/",
   "start_url": "/",
   "scope": "/",
@@ -18,7 +18,7 @@
       "purpose": "maskable"
     }
   ],
-  "theme_color": "#17181C",
-  "background_color": "#17181C",
+  "theme_color": "#080808",
+  "background_color": "#080808",
   "display": "standalone"
 }

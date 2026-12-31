@@ -141,30 +141,24 @@ export default bench({
   // that holds its registration.
   async teardown() {
     if (!devHome) return
-    // configureApplication puts the test root's service registration under its
-    // XDG_STATE_HOME, not under userData.
-    await Service.stop({ file: join(devHome, "state", "opencode", "service-local.json") })
+    await Service.stop({ file: join(devHome, "desktop", "opencode", "service-local.json") })
     devHome = undefined
   },
 })
 
 let devHome: string | undefined
 
-// The channel's app id, used for both the Electron userData folder and the
-// private XDG roots beneath it.
-function appId(ctx: LaunchContext<unknown>) {
-  const name = basename(ctx.exe!, ".exe")
-
-  return /beta/i.test(name)
-    ? "ai.larpcode.desktop.beta"
-    : /dev/i.test(name)
-      ? "ai.larpcode.desktop.dev"
-      : "ai.larpcode.desktop"
-}
-
 // The app's settings file, under its channel's data folder in the launch's home.
 function skipOnboarding(ctx: LaunchContext<unknown>) {
-  const file = join(ctx.home!, "AppData", "Roaming", appId(ctx), "opencode.settings")
+  const name = basename(ctx.exe!, ".exe")
+
+  const id = /beta/i.test(name)
+    ? "ai.opencode.desktop.beta"
+    : /dev/i.test(name)
+      ? "ai.opencode.desktop.dev"
+      : "ai.opencode.desktop"
+
+  const file = join(ctx.home!, "AppData", "Roaming", id, "opencode.settings")
   const settings = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}
 
   if (settings.firstLaunchOnboardingComplete) return
@@ -178,8 +172,7 @@ function skipOnboarding(ctx: LaunchContext<unknown>) {
 const services = new Map<string, number>()
 
 async function warmService(ctx: LaunchContext<unknown>) {
-  const xdg = join(ctx.home!, "AppData", "Roaming", appId(ctx), "xdg")
-  const registration = join(xdg, "state", "opencode", "service.json")
+  const registration = join(ctx.home!, ".local", "state", "opencode", "service.json")
 
   if (await answers(registration)) return
 
@@ -187,17 +180,7 @@ async function warmService(ctx: LaunchContext<unknown>) {
     process.platform === "darwin" ? join(dirname(ctx.exe!), "..", "Resources") : join(dirname(ctx.exe!), "resources")
 
   const cli = join(resources, process.platform === "win32" ? "opencode-cli.exe" : "opencode-cli")
-  const child = spawn(cli, ["serve", "--service"], {
-    env: {
-      ...ctx.env!,
-      XDG_DATA_HOME: join(xdg, "data"),
-      XDG_CONFIG_HOME: join(xdg, "config"),
-      XDG_CACHE_HOME: join(xdg, "cache"),
-      XDG_STATE_HOME: join(xdg, "state"),
-    },
-    detached: true,
-    stdio: "ignore",
-  })
+  const child = spawn(cli, ["serve", "--service"], { env: ctx.env!, detached: true, stdio: "ignore" })
   child.unref()
 
   if (child.pid) services.set(ctx.home!, child.pid)

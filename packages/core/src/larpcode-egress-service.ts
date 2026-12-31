@@ -4,11 +4,15 @@
 // the authenticated /_larpcode/egress/client endpoint is the only place
 // clients receive loopback proxy URLs.
 
+import { randomBytes } from "node:crypto"
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import {
   EgressNotReadyError,
   clientDescriptor,
   getEgressSnapshot,
+  isPidAlive,
+  larpcodeDataDir,
   markIpBurned,
   publicEgressState,
   recordRotationHistory,
@@ -128,7 +132,12 @@ export type RoutePreview = {
   readonly error?: string
 }
 
+type OwnerLease = {
+  readonly lockPath: string
+  readonly token: string
+}
 let ownerValue: string | undefined
+let ownerLease: OwnerLease | undefined
 let started = false
 let activeWarp: WarpTunnel | undefined
 let activeWarpProtocol: WarpProtocol | undefined
@@ -318,11 +327,124 @@ async function recoverWarp(reason: string): Promise<void> {
   )
 }
 
+const OWNER_LOCK_FILE = "owner.lock"
+const OWNER_LOCK_UNREADABLE_STALE_MS = 90_000
+
+type OwnerLockRecord = {
+  readonly pid?: number
+  readonly at?: number
+  readonly token?: string
+}
+
+function readOwnerLock(file: string): OwnerLockRecord | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as OwnerLockRecord
+    if (!parsed || typeof parsed !== "object") return undefined
+    return parsed
+  } catch {
+    return undefined
+  }
+}
+
+function releaseOwnerLease(): void {
+  const lease = ownerLease
+  ownerLease = undefined
+  if (!lease) return
+  try {
+    if (readOwnerLock(lease.lockPath)?.token === lease.token) rmSync(lease.lockPath, { force: true })
+  } catch {
+    /* lock already gone */
+  }
+}
+
+const OWNER_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
+
+function uniqueOwner(base: string): string {
+  return `${base}-${process.pid}`
+}
+
+/**
+ * Fixed owner names (`desktop` for --service, or LARPCODE_EGRESS_OWNER) can
+ * otherwise be shared by two live server processes. They would race on the
+ * same PID/config files and stop each other's tunnel. Claim the stable name
+ * atomically; a second live process falls back to a unique owner instead.
+ */
+function claimOwner(base: string): { readonly owner: string; readonly error?: string } {
+  const dir = join(larpcodeDataDir(), "egress", base)
+  const lockPath = join(dir, OWNER_LOCK_FILE)
+  const token = randomBytes(8).toString("hex")
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      mkdirSync(dir, { recursive: true })
+      const fd = openSync(lockPath, "wx", 0o600)
+      try {
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }), "utf8")
+        } finally {
+          closeSync(fd)
+        }
+      } catch (error) {
+        rmSync(lockPath, { force: true })
+        throw error
+      }
+      ownerLease = { lockPath, token }
+      return { owner: base }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== "EEXIST") return { owner: uniqueOwner(base), error: errorMessage(error) }
+    }
+    const record = readOwnerLock(lockPath)
+    const pid = typeof record?.pid === "number" && Number.isInteger(record.pid) ? record.pid : undefined
+    if (pid !== undefined && pid !== process.pid && isPidAlive(pid)) {
+      return { owner: uniqueOwner(base), error: `owner ${base} is held by pid ${pid}` }
+    }
+    let reclaimable = pid !== undefined
+    if (!reclaimable) {
+      try {
+        reclaimable = Date.now() - statSync(lockPath).mtimeMs > OWNER_LOCK_UNREADABLE_STALE_MS
+      } catch {
+        continue
+      }
+    }
+    if (reclaimable) {
+      // Dead pid / stale lock: claim it atomically. Rename the stale lock to
+      // a unique graveyard name and only proceed if the token we move aside
+      // is still the stale one we read — a blind rm could delete a fresh
+      // lock another process just claimed, letting both believe they own
+      // the same fixed owner (the exact race this lease prevents).
+      const staleToken = typeof record?.token === "string" ? record.token : undefined
+      const graveyard = `${lockPath}.stale-${process.pid}-${token}`
+      try {
+        renameSync(lockPath, graveyard)
+      } catch {
+        continue
+      }
+      const moved = readOwnerLock(graveyard)
+      const movedToken = typeof moved?.token === "string" ? moved.token : undefined
+      rmSync(graveyard, { force: true })
+      if (staleToken !== undefined && movedToken !== staleToken) continue
+      continue
+    }
+    return { owner: uniqueOwner(base), error: `owner ${base} lock is being created` }
+  }
+  return { owner: uniqueOwner(base), error: `could not claim owner ${base}` }
+}
+
 export function egressOwner(): string {
   if (ownerValue) return ownerValue
-  if (process.env.LARPCODE_EGRESS_OWNER) ownerValue = process.env.LARPCODE_EGRESS_OWNER
-  else if (process.argv.includes("--service")) ownerValue = "desktop"
-  else ownerValue = `cli-${process.pid}`
+  const envOwner = process.env.LARPCODE_EGRESS_OWNER
+  if (!envOwner && !process.argv.includes("--service")) {
+    ownerValue = `cli-${process.pid}`
+    return ownerValue
+  }
+  const rawBase = envOwner || "desktop"
+  // The owner becomes a directory name under egress/: never let an env value
+  // traverse out of it (defense in depth; the env is the user's own).
+  const base = OWNER_NAME.test(rawBase) ? rawBase : "desktop"
+  if (base !== rawBase) writeDiag(`[egress] ignoring invalid LARPCODE_EGRESS_OWNER ${JSON.stringify(rawBase)}; using desktop`)
+  const claimed = claimOwner(base)
+  if (claimed.error) writeDiag(`[egress] owner ${base} unavailable (${claimed.error}); using ${claimed.owner}`)
+  ownerValue = claimed.owner
   return ownerValue
 }
 
@@ -2064,6 +2186,8 @@ export async function shutdownEgressService(): Promise<void> {
   activeWarp = undefined
   activeWarpProtocol = undefined
   activeTor = undefined
+  releaseOwnerLease()
+  ownerValue = undefined
   started = false
   setEgressSnapshot({ mode: "direct", phase: "off" })
 }
@@ -2076,6 +2200,7 @@ export function _ageWatchdogTunnelForTests(): void {
 
 export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {}): void {
   stopEgressWatchdog()
+  releaseOwnerLease()
   ownerValue = undefined
   started = false
   activeWarp = undefined

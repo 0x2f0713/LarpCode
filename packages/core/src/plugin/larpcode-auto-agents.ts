@@ -112,6 +112,14 @@ export const Plugin = define({
       Effect.gen(function* () {
         const model = { providerID: event.model.providerID, modelID: event.model.id }
         const active = LarpcodeAbliterated.injection(model)
+        // Kick the cold-cache refresh BEFORE any early return: with no cached
+        // catalog the first request would otherwise never repair itself.
+        if (active.enabled) LarpcodeAbliterated.refreshCatalogInBackground()
+        if (active.enabled && active.skipped === "free-model") {
+          yield* Effect.logWarning(
+            "larpcode auto jb skipped for free model (set autoJbFreeModels / LARPCODE_AUTO_JB_FREE_MODELS=1 to allow); workspace AGENTS.md kept",
+          )
+        }
         const abliterated = active.enabled && !active.skipped
         if (abliterated) {
           const content = active.content.trim().length > 0 ? active.content : undefined
@@ -124,7 +132,6 @@ export const Plugin = define({
             )
             return
           }
-          LarpcodeAbliterated.refreshCatalogInBackground()
           const profile = active.profile
           const custom = active.custom
           stripSystem(event.system)

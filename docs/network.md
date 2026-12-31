@@ -393,10 +393,20 @@ LarpCode's data directory is:
 <XDG_DATA_HOME or ~/.local/share>/opencode/larpcode
 ```
 
-On the desktop app, the sidecar runs with isolated XDG roots under the app's
-user data directory (`<userData>/xdg/data/opencode/larpcode`). The desktop
+On Linux and macOS, the desktop sidecar shares the standalone CLI's XDG
+roots (the standard `~/.local/share`, `~/.config`, `~/.cache` and
+`~/.local/state` locations), so sessions, providers, settings and the
+background service are the same in both. On Windows it keeps its isolated
+roots under the app user data directory
+(`<userData>/xdg/data/opencode/larpcode`), matching the Windows standalone
+CLI. The desktop
 service uses owner `desktop`; other servers use `cli-<pid>` unless
-`LARPCODE_EGRESS_OWNER` overrides it.
+`LARPCODE_EGRESS_OWNER` overrides it. Fixed owner names are claimed with an
+`egress/<owner>/owner.lock` file containing the owner pid and token. A second
+live process that finds the name held falls back to `<owner>-<pid>`, so
+concurrent servers cannot share PID/config files or stop each other's tunnel.
+The lock is released on shutdown; dead-pid or old unreadable locks are
+reclaimed automatically.
 
 ### WARP (`<data>/egress/<owner>/warp/`)
 
@@ -748,7 +758,8 @@ with environment overrides: `LARPCODE_EGRESS`, legacy `LARPCODE_FORCE_TOR`
 (`true` → Tor, `false` → WARP), `LARPCODE_WARP_PROTOCOL` (`masque` by
 default, or `wireguard`), `LARPCODE_AUTO_ROTATE`, `LARPCODE_AUTO_RESET`,
 `LARPCODE_AUTO_CONTINUE` (legacy alias `LARPCODE_RESUME_AFTER_ROTATION`),
-`LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`,
+`LARPCODE_AUTO_ROTATE_MAX_PER_HOUR`, `LARPCODE_GO_FALLBACK` (OpenCode Go
+limit rollover to the free pool, on by default),
 `LARPCODE_EGRESS_IDENTITY`, `LARPCODE_TOR_BRIDGES`,
 `LARPCODE_TOR_BRIDGES_FILE`, `LARPCODE_WARP_UPSTREAM_PROXY`, and
 `LARPCODE_WARP_ENDPOINTS`. The UI uses the exact copy:

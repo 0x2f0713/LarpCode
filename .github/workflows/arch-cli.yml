@@ -1,8 +1,8 @@
 name: arch-cli
 
 # Builds the CLI natively on Arch Linux (makepkg + pacman install) and as a
-# standalone Linux binary. The desktop app is Windows-only and is not built
-# here.
+# standalone Linux binary. Desktop builds live in desktop.yml; this
+# workflow stays CLI-only.
 
 on:
   pull_request:

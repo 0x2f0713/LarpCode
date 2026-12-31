@@ -6,11 +6,12 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/util/effect/app-node-platform"
 import {
   installGlobalEgressFetch,
+  routeFetch,
   uninstallGlobalEgressFetch,
 } from "@opencode/util/larpcode-egress-router"
 import { resetEgressSnapshot, setEgressSnapshot } from "@opencode/util/larpcode-egress-state"
-import { ai } from "@opencode/ai/effect"
-import { LLMClient, RequestExecutor } from "@opencode/ai/route"
+import { ai, AI as AIEffect } from "@opencode/ai/effect"
+import { RequestExecutor as RequestExecutorFetch } from "@opencode/ai/route"
 import { afterEach, beforeEach, describe, expect } from "bun:test"
 import { createServer, type Server, type Socket } from "node:net"
 import { Effect, Layer } from "effect"
@@ -28,16 +29,7 @@ const model = (packageName: string, settings: Provider.Settings = {}): Model.Run
   settings,
 })
 
-const client = LLMClient.layer.pipe(
-  Layer.provide(
-    Layer.succeed(
-      RequestExecutor.Service,
-      RequestExecutor.Service.of({
-        execute: () => Effect.die("Unexpected HTTP request"),
-      }),
-    ),
-  ),
-)
+
 
 type FakeProxy = {
   readonly url: string
@@ -114,8 +106,14 @@ const sendModelRequest = (baseURL: string, baseFetch: typeof fetch) =>
       })
     })
     const resolved = yield* aisdk.model(model("@ai-sdk/openai-compatible", { baseURL, apiKey: "test" }))
-    return yield* LLMClient.generate(ai.request({ model: resolved, prompt: "Hello" }))
+    return yield* ai.generate({ model: resolved, prompt: "Hello" })
   }).pipe(
+    Effect.provide(
+      AIEffect.layerWith(
+        RequestExecutorFetch.fetchHttpWith(((input, init) =>
+          routeFetch(input, init as RequestInit, { baseFetch: baseFetch as typeof fetch })) as typeof fetch),
+      ),
+    ),
     Effect.provide(
       AppNodeBuilder.build(AISDK.node, [
         LayerNodePlatform.httpFetch.replace(
@@ -123,7 +121,6 @@ const sendModelRequest = (baseURL: string, baseFetch: typeof fetch) =>
         ),
       ]),
     ),
-    Effect.provide(client),
   )
 
 describe("provider model traffic uses the verified egress snapshot", () => {

@@ -1,4 +1,5 @@
-import { DialogConnectProvider, ServerConnection, useGlobal, useLanguage, type Platform } from "@opencode/app/desktop"
+import { ServerConnection, useGlobal, useLanguage, type Platform } from "@opencode/app/desktop"
+import { DialogConnectProvider } from "@opencode/app/providers/connect/dialog"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { showToast } from "@opencode/ui/toast"
 import { createEffect, createSignal, onCleanup, onMount, untrack } from "solid-js"

@@ -111,4 +111,10 @@ If you are working on a project that's related to OpenCode and is using "opencod
 
 ---
 
+<<<<<<< HEAD:README.upstream.md
 **Join our community** [Discord](https://discord.gg/opencode) | [X.com](https://x.com/opencode)
+||||||| parent of 70c7f452a5 (fix: update Feishu community link (#65711)):README.zh.md
+**加入我们的社区** [飞书](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=52ao9352-5623-4fa0-b7dd-3407c392c1af&qr_code=true) | [X.com](https://x.com/opencode)
+=======
+**加入我们的社区** [飞书](https://applink.feishu.cn/client/chat/chatter/add_by_link?link_token=a53kb082-3aff-41fb-b412-b3e669334f16&qr_code=true) | [X.com](https://x.com/opencode)
+>>>>>>> 70c7f452a5 (fix: update Feishu community link (#65711)):README.zh.md

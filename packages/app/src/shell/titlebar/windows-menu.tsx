@@ -1,5 +1,5 @@
 import { makeEventListener } from "@solid-primitives/event-listener"
-import { createSignal, For, onMount, type JSX } from "solid-js"
+import { For, onMount, type JSX } from "solid-js"
 import { Menu } from "@opencode/ui/menu"
 import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
@@ -38,9 +38,6 @@ export function WindowsAppMenu(props: {
   let lastFocused: HTMLElement | undefined
   const language = useLanguage()
   const menubar = useMenubarItems()
-  // Kobalte keeps each Sub's open state independently, so hovering down the
-  // menu opened every submenu and left them stacked. Own the open submenu here.
-  const [openMenu, setOpenMenu] = createSignal<string>()
 
   const entries = (menu: DesktopMenu) =>
     desktopMenuWithPlugins(
@@ -109,15 +106,7 @@ export function WindowsAppMenu(props: {
   })
 
   return (
-    <Menu
-      appearance="standard"
-      gutter={4}
-      modal={false}
-      placement="bottom-start"
-      onOpenChange={(open) => {
-        if (!open) setOpenMenu(undefined)
-      }}
-    >
+    <Menu appearance="standard" gutter={4} modal={false} placement="bottom-start">
       <div
         data-component="desktop-icon-button"
         class="flex h-7 w-9 shrink-0 items-center justify-center rounded-[6px] px-1"
@@ -135,16 +124,10 @@ export function WindowsAppMenu(props: {
       <Menu.Portal>
         <Menu.Content class="desktop-app-menu">
           <Menu.Group>
-            <Menu.GroupLabel class="desktop-app-menu-heading">LarpCode</Menu.GroupLabel>
+            <Menu.GroupLabel class="desktop-app-menu-heading">OpenCode</Menu.GroupLabel>
             <For each={DESKTOP_MENU.filter((menu) => desktopMenuVisible(menu, "windows"))}>
               {(menu) => (
-                <DesktopMenuSubmenu
-                  label={language.t(menu.labelKey)}
-                  open={openMenu() === menu.id}
-                  onOpenChange={(open) =>
-                    setOpenMenu((current) => (open ? menu.id : current === menu.id ? undefined : current))
-                  }
-                >
+                <DesktopMenuSubmenu label={language.t(menu.labelKey)}>
                   <For each={entries(menu)}>
                     {(item) => {
                       const entry = item.entry
@@ -190,14 +173,9 @@ export function WindowsAppMenu(props: {
   )
 }
 
-function DesktopMenuSubmenu(props: {
-  label: string
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  children: JSX.Element
-}) {
+function DesktopMenuSubmenu(props: { label: string; children: JSX.Element }) {
   return (
-    <Menu.Sub open={props.open} onOpenChange={props.onOpenChange}>
+    <Menu.Sub>
       <Menu.SubTrigger>{props.label}</Menu.SubTrigger>
       <Menu.Portal>
         <Menu.SubContent class="desktop-app-menu desktop-app-menu-sub">{props.children}</Menu.SubContent>

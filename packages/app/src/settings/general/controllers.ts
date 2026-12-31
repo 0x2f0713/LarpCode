@@ -1,9 +1,7 @@
-import { createEffect, createMemo, createSignal, onCleanup, onMount, untrack, type Accessor } from "solid-js"
-import type { ConfigShellOption } from "@opencode/client/promise"
+import { createEffect, createMemo, createSignal, onMount, untrack, type Accessor } from "solid-js"
+import type { ConfigEntry, ConfigShellOption } from "@opencode/client/promise"
 import type { ColorScheme } from "@opencode/ui/theme/context"
-import { KITS, readSchemePreference, themeKit } from "@/larpcode-themes"
-import { LARPCODE_COPY } from "@/larpcode-copy"
-import { applyScheme, applyThemeSelection, readTheme } from "@/larpcode-theme-runtime"
+import { useTheme } from "@opencode/ui/theme/context"
 import {
   monoDefault,
   monoFontFamily,
@@ -100,6 +98,24 @@ export function createOptimisticSetting<T, M, S>(options: {
   }
 }
 
+export function globalConfigDocuments(entries: readonly ConfigEntry[]) {
+  const boundary = entries.findIndex((entry) => entry.type === "directory")
+  const global = boundary === -1 ? entries : entries.slice(0, boundary)
+
+  return global.filter((entry): entry is Extract<ConfigEntry, { type: "document" }> => entry.type === "document")
+}
+
+export function notifyServerSettingError(language: ReturnType<typeof useLanguage>, failure: SettingWriteFailure) {
+  showToast({
+    variant: "error",
+    title: language.t("common.requestFailed"),
+    description:
+      failure.kind === "timeout"
+        ? language.t("home.sessions.load.timeout")
+        : failure.message || language.t("common.requestFailed"),
+  })
+}
+
 export function createServerShellController(server: Accessor<ServerConnection.Any>) {
   const language = useLanguage()
 
@@ -114,29 +130,18 @@ export function createServerShellController(server: Accessor<ServerConnection.An
         context.sdk.api.config.shells().catch(() => []),
       ])
 
-      const boundary = entries.findIndex((entry) => entry.type === "directory")
-      const global = boundary === -1 ? entries : entries.slice(0, boundary)
-
       return {
         meta: shells,
         value:
-          global
-            .flatMap((entry) => (entry.type === "document" && entry.info.shell !== undefined ? [entry.info.shell] : []))
+          globalConfigDocuments(entries)
+            .flatMap((entry) => (entry.info.shell !== undefined ? [entry.info.shell] : []))
             .at(-1) ?? "",
       }
     },
     write: async (value, context) => {
       await context.sdk.api.experimental.config.update({ shell: value || null })
     },
-    onError: (failure) =>
-      showToast({
-        variant: "error",
-        title: language.t("common.requestFailed"),
-        description:
-          failure.kind === "timeout"
-            ? language.t("home.sessions.load.timeout")
-            : failure.message || language.t("common.requestFailed"),
-      }),
+    onError: (failure) => notifyServerSettingError(language, failure),
   })
 
   return {
@@ -150,53 +155,28 @@ export function createAppearanceSettingsController() {
   const settings = useSettings()
   const platform = usePlatform()
   const language = useLanguage()
-  const [tick, setTick] = createSignal(0)
-  const bump = () => setTick((value) => value + 1)
+  const theme = useTheme()
+  const themes = createMemo(() => theme.ids().map((id) => ({ id, name: theme.name(id) })))
 
-  onMount(() => {
-    window.addEventListener("larpcode:theme-changed", bump)
-    window.addEventListener("larpcode:scheme-changed", bump)
-    onCleanup(() => {
-      window.removeEventListener("larpcode:theme-changed", bump)
-      window.removeEventListener("larpcode:scheme-changed", bump)
-    })
-  })
-
-  const themes = createMemo(() => {
-    tick()
-    return KITS.map((kit) => ({
-      id: kit.id,
-      name: language.t(
-        `user.theme.${kit.id}.label` as Extract<
-          keyof typeof LARPCODE_COPY,
-          `user.theme.${string}.label` | `user.theme.${string}.tagline`
-        >,
-      ),
-      tagline: language.t(
-        `user.theme.${kit.id}.tagline` as Extract<
-          keyof typeof LARPCODE_COPY,
-          `user.theme.${string}.label` | `user.theme.${string}.tagline`
-        >,
-      ),
-    }))
-  })
+  onMount(() => void theme.loadThemes())
 
   return {
     scheme: {
-      current: createMemo<ColorScheme>(() => {
-        tick()
-        return readSchemePreference()
-      }),
-      select: (value: ColorScheme) => applyScheme(value),
+      current: theme.colorScheme,
+      select: (value: ColorScheme) => theme.setColorScheme(value),
     },
     theme: {
       options: themes,
-      current: createMemo(() => {
-        tick()
-        const kit = themeKit(document.documentElement.dataset.larpTheme ?? readTheme())
-        return themes().find((option) => option.id === kit.id)
-      }),
-      select: (option: { id: string } | null) => option && applyThemeSelection(option.id),
+      ids: theme.ids,
+      name: theme.name,
+      current: createMemo(() => themes().find((option) => option.id === theme.committedThemeId())),
+      committedId: theme.committedThemeId,
+      mode: theme.mode,
+      swatch: theme.swatch,
+      select: (option: { id: string } | null) => option && theme.setTheme(option.id),
+      selectId: (id: string) => theme.setTheme(id),
+      preview: (id: string) => theme.previewTheme(id),
+      cancelPreview: () => theme.cancelPreview(),
     },
     zoom: {
       available: () => platform.zoomLevel !== undefined,

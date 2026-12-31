@@ -1,7 +1,7 @@
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { DateTime, Effect, Layer, Logger } from "effect"
+import { DateTime, Effect, Logger } from "effect"
 import { FetchHttpClient } from "effect/http"
 
 // Request-parity harness: drives the real core request path for one fixed
@@ -258,7 +258,7 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
       { makePluginTestLayer },
       { Money },
       { SystemPart, Message },
-      { LLMClient, RequestExecutor },
+      { ai },
       { OpenAICompatible },
     ] = await Promise.all([
       import("@opencode/core/agent"),
@@ -276,7 +276,7 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
       import("./plugin/fixture"),
       import("@opencode/schema/money"),
       import("@opencode/ai/effect"),
-      import("@opencode/ai/route"),
+      import("@opencode/ai"),
       import("@opencode/ai/providers/openai-compatible"),
     ])
 
@@ -308,7 +308,7 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
     const baseURL = `http://127.0.0.1:${serverInstance.port}/v1`
 
     const transport = SessionModelTransport.Service.of({
-      bind: () => ({ execute: () => Effect.die("unused WebSocket execution") }),
+      context: () => Effect.die("unused WebSocket execution") as never,
       close: () => Effect.void,
       closeAll: Effect.void,
     })
@@ -339,7 +339,7 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
       ) as typeof fetch
 
       const model = SessionRunnerModel.resolved(
-        OpenAICompatible.configure({ provider: PARITY_MODEL.providerID, baseURL, apiKey: false }).model(
+        OpenAICompatible.openaiCompatible({ provider: PARITY_MODEL.providerID, baseURL, apiKey: false }).model(
           PARITY_MODEL.id,
         ),
         {
@@ -349,10 +349,6 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
         },
       )
 
-      const clientLayer = LLMClient.layer.pipe(
-        Layer.provide(RequestExecutor.layer),
-        Layer.provide(FetchHttpClient.layer),
-      )
 
       let autoJb: InjectionSnapshot | null = null
       if (side === "larpcode") {
@@ -389,9 +385,10 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
           system: [SystemPart.make(PARITY_SYSTEM)],
           messages: [Message.user(PARITY_PROMPT)],
         })
-        const response = yield* LLMClient.generate(prepared.request, prepared.options)
+        const { http: _parityHttp, ...parityRequest } = prepared.request as typeof prepared.request & { http?: unknown }
+        const response = yield* Effect.promise(() => ai.generate(parityRequest as never))
         return {
-          text: response.text,
+          text: response.message.content.map((part) => (part.type === "text" ? part.text : "")).join(""),
           system: prepared.request.system.map((part) => part.text),
         }
       })
@@ -399,8 +396,7 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
       const result = await Effect.runPromise(
         program.pipe(
           Effect.scoped,
-          Effect.provide(makePluginTestLayer(undefined, undefined, appInfo)),
-          Effect.provide(clientLayer),
+          Effect.provide(makePluginTestLayer()),
           Effect.provideService(SessionModelTransport.Service, transport),
           Effect.provideService(FetchHttpClient.Fetch, guardedFetch),
           Effect.provideService(Logger.CurrentLoggers, new Set()),

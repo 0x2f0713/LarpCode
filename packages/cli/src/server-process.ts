@@ -7,7 +7,6 @@ import { Global } from "@opencode/util/global"
 import { OPENCODE_ARTIFACT, OPENCODE_CHANNEL, OPENCODE_VERSION } from "./version"
 import { AppProcess } from "@opencode/util/process"
 import { randomBytes, randomUUID } from "node:crypto"
-import net from "node:net"
 import { Effect, Option, Redacted, Schema } from "effect"
 import { PersistentPty } from "@opencode/schema/persistent-pty"
 import { HttpServer } from "effect/http"
@@ -68,43 +67,17 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
   return yield* Effect.scoped(
     Effect.gen(function* () {
       const foreground = options.mode === "default"
-      const serviceOptions = options.mode === "service" ? yield* ServiceConfig.options() : undefined
+      const registrationFile = options.mode === "service" ? yield* ServiceConfig.registrationFile() : undefined
       const config = options.mode === "service" ? yield* ServiceConfig.read() : {}
       const hostname = options.hostname ?? config.hostname ?? "127.0.0.1"
-      let port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
-      let findIncumbent =
-        serviceOptions !== undefined && port !== undefined
-          ? Service.incumbent({ ...serviceOptions, url: serviceURL(hostname, port) })
+      const port = options.port ?? config.port ?? (options.mode === "service" ? ServiceConfig.defaultPort() : undefined)
+      const findIncumbent =
+        registrationFile !== undefined && port !== undefined
+          ? Service.incumbent({ file: registrationFile, url: serviceURL(hostname, port) })
           : undefined
       if (findIncumbent !== undefined && (yield* findIncumbent) !== undefined) return
-      // A previous install can leave a sidecar holding the fixed port after
-      // its registration file disappears. Give a concurrent contender a short
-      // window to register, then move to a free port instead of failing boot.
-      // The registration file carries the real address to the client.
-      const requestedPort = port
-      if (
-        serviceOptions !== undefined &&
-        requestedPort !== undefined &&
-        !(yield* Effect.promise(() => portFree(requestedPort, hostname)))
-      ) {
-        const deadline = Date.now() + 3000
-        while (Date.now() < deadline) {
-          const found =
-            findIncumbent === undefined ? Option.none() : yield* findIncumbent.pipe(Effect.timeoutOption(500))
-          if (Option.isSome(found) && found.value !== undefined) return
-          yield* Effect.sleep("200 millis")
-        }
-        if (!(yield* Effect.promise(() => portFree(requestedPort, hostname)))) {
-          const fallback = yield* Effect.promise(() => ephemeralPort(hostname))
-          yield* Effect.logWarning("background service port is occupied; using a fallback port", {
-            requested: requestedPort,
-            fallback,
-          })
-          port = fallback
-          findIncumbent = undefined
-        }
-      }
-      // Desktop can launch the service directly without injecting its saved environment.
+      // Older Desktop builds launch the service without its saved environment. This covers variables read at runtime;
+      // startup-only ones such as NODE_EXTRA_CA_CERTS must already be in the spawn environment.
       Object.assign(process.env, ServiceConfig.processEnv(config.env))
       // Keep a package-manager or curl install replaceable while the service runs; Desktop updates its own copy.
       if (options.mode === "service" && process.platform === "win32" && RetainedImage.installed(global.home))
@@ -152,13 +125,19 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             project: !truthy(
               process.env.OPENCODE_CONFIG_PROJECT_DISABLE ?? process.env.OPENCODE_DISABLE_PROJECT_CONFIG,
             ),
-            // .claude is only read for skills, so both flags gate the same roots.
+            // Config reads .claude only for skills; CLAUDE.md is gated under instructions.
             claude: !(
               truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE) ||
               truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE_SKILLS)
             ),
             file: process.env.OPENCODE_CONFIG,
             content: process.env.OPENCODE_CONFIG_CONTENT,
+          },
+          instructions: {
+            claude: !(
+              truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE) ||
+              truthy(process.env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT)
+            ),
           },
           windows: {
             gitbash: process.env.OPENCODE_GIT_BASH_PATH,
@@ -171,18 +150,25 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
                 : !truthy(process.env.OPENCODE_DISABLE_FFF),
           },
         },
-        serviceOptions === undefined
+        registrationFile === undefined
           ? undefined
           : {
               onListen: (address, shutdown) =>
                 Effect.gen(function* () {
                   if (!config.password) yield* ServiceConfig.password(password)
+                  const registrationInterval = process.env.OPENCODE_TEST_HOME
+                    ? Number(process.env.OPENCODE_SERVICE_REGISTRATION_INTERVAL_MS)
+                    : Number.NaN
                   return yield* ServiceRegistration.register({
                     address,
                     password,
                     id: instanceID,
-                    file: serviceOptions.file,
+                    file: registrationFile,
                     shutdown,
+                    checkInterval:
+                      Number.isFinite(registrationInterval) && registrationInterval > 0
+                        ? registrationInterval
+                        : undefined,
                   })
                 }),
             },
@@ -193,7 +179,10 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         Effect.catch((error) => {
           if (findIncumbent === undefined || !addressInUse(error)) return Effect.fail(error)
           return Effect.gen(function* () {
-            const deadline = Date.now() + 15_000
+            const bindTimeout = process.env.OPENCODE_TEST_HOME
+              ? Number(process.env.OPENCODE_SERVICE_BIND_TIMEOUT_MS)
+              : Number.NaN
+            const deadline = Date.now() + (Number.isFinite(bindTimeout) && bindTimeout > 0 ? bindTimeout : 15_000)
             while (Date.now() < deadline) {
               const found = yield* findIncumbent.pipe(Effect.timeoutOption(deadline - Date.now()))
               if (Option.isSome(found) && found.value !== undefined) return
@@ -207,7 +196,7 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
             return yield* Effect.fail(
               new Error(
                 `Managed service port ${port} on ${hostname} is already in use by ${owner ?? "another process"}. ` +
-                  "Configure another port with `larpcode service set port <port>` and start the service again.",
+                  "Configure another port with `opencode service set port <port>` and start the service again.",
                 { cause: error },
               ),
             )
@@ -215,22 +204,25 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
         }),
       )
       if (server === undefined) return
-      if (serviceOptions !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
+      if (registrationFile !== undefined && config.remote !== undefined && NetAddress.isInetAddress(server.address)) {
         const bound = NetAddress.formatIp(server.address.address)
         // A wildcard bind also listens on loopback, which is all the tunnel needs to reach.
         const target =
           bound === "0.0.0.0" || bound === "::"
             ? `127.0.0.1:${server.address.port}`
             : NetAddress.formatInet(server.address)
-        yield* Effect.forkScoped(
-          RemoteTunnel.run({
-            route: config.remote.route,
-            target,
-            onURL: (url) => {
-              remote.urls = url === undefined ? [] : [url]
-            },
-          }),
-        )
+        const denied = yield* server.remoteAccessDenied
+        yield* denied !== undefined
+          ? Effect.logError(`${denied}; not starting the remote access tunnel`)
+          : Effect.forkScoped(
+              RemoteTunnel.run({
+                route: config.remote.route,
+                target,
+                onURL: (url) => {
+                  remote.urls = url === undefined ? [] : [url]
+                },
+              }),
+            )
       }
       const url = HttpServer.formatAddress(server.address)
       console.log(options.mode === "stdio" ? JSON.stringify({ url }) : `server listening on ${url}`)
@@ -246,28 +238,6 @@ const processEffect = Effect.fnUntraced(function* (options: Options) {
 
 function serviceURL(hostname: string, port: number) {
   return `http://${hostname.includes(":") ? `[${hostname}]` : hostname}:${port}`
-}
-
-function portFree(port: number, hostname: string) {
-  return new Promise<boolean>((resolve) => {
-    const server = net.createServer()
-    server.once("error", () => resolve(false))
-    server.listen(port, hostname, () => server.close(() => resolve(true)))
-  })
-}
-
-function ephemeralPort(hostname: string) {
-  return new Promise<number>((resolve, reject) => {
-    const server = net.createServer()
-    server.once("error", reject)
-    server.listen(0, hostname, () => {
-      const address = server.address()
-      const port = typeof address === "object" && address !== null ? address.port : undefined
-      server.close(() =>
-        port === undefined ? reject(new Error("failed to allocate a service port")) : resolve(port),
-      )
-    })
-  })
 }
 
 function truthy(value?: string) {

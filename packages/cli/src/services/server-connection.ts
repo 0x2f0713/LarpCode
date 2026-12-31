@@ -2,10 +2,10 @@ import { Service, type Endpoint, type EnsureOptions } from "@opencode/client/eff
 import { ClientError, isUnauthorizedError, OpenCode } from "@opencode/client/promise"
 import { OPENCODE_VERSION } from "../version"
 import { Effect, Option, Redacted } from "effect"
-import { Server as ServerFlag, Standalone as StandaloneFlag } from "../commands/commands"
+import { Server, Standalone } from "../commands/commands"
 import { Env } from "../env"
 import { ServiceConfig } from "./service-config"
-import { Standalone } from "./standalone"
+import { start } from "./standalone"
 import { errorMessage } from "../util/error"
 
 export type Args = {
@@ -25,29 +25,8 @@ export type Resolved = {
 }
 
 export const resolve = Effect.fn("cli.server-connection.resolve")(function* (args: Args = {}) {
-  const resolved = yield* resolveInner(args)
-  yield* refreshClientEgressEndpoint(resolved.endpoint)
-  return resolved
-})
-
-/** Refresh this process's egress router from the reachable server before external fetches (upgrade, auth). */
-export const refreshClientEgress = Effect.fn("cli.server-connection.refresh-client-egress")(function* () {
-  const options = yield* ServiceConfig.options({ checkVersion: false })
-  const endpoint = yield* Service.discover(options)
-  if (!endpoint) return
-  yield* refreshClientEgressEndpoint(endpoint)
-})
-
-const refreshClientEgressEndpoint = (endpoint: Endpoint) =>
-  Effect.promise(async () => {
-    const { refreshEgressClient } = await import("@opencode/util/larpcode-egress-client")
-    await refreshEgressClient({ baseUrl: endpoint.url, headers: Service.headers(endpoint) })
-  }).pipe(Effect.ignore)
-
-const resolveInner = Effect.fnUntraced(function* (args: Args = {}) {
-  const serverFlag = yield* Effect.serviceOption(ServerFlag).pipe(Effect.map(Option.flatten))
-  const standaloneFlag = yield* Effect.serviceOption(StandaloneFlag)
-  const server = args.server ?? Option.getOrUndefined(serverFlag)
+  const serverFlag = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
+  const standaloneFlag = yield* Effect.serviceOption(Standalone)  const server = args.server ?? Option.getOrUndefined(serverFlag)
   const standalone = args.standalone ?? Option.getOrElse(standaloneFlag, () => false)
   if (server !== undefined && standalone)
     return yield* Effect.fail(new Error("--server and --standalone cannot be combined"))
@@ -69,14 +48,14 @@ const resolveInner = Effect.fnUntraced(function* (args: Args = {}) {
     return { endpoint } satisfies Resolved
   }
   if (standalone || (yield* ServiceConfig.read()).disabled === true) {
-    return { endpoint: yield* Standalone.start(), standalone: true } satisfies Resolved
+    return { endpoint: yield* start(), standalone: true } satisfies Resolved
   }
 
   const mismatch = args.mismatch ?? "ignore"
   const options = yield* ServiceConfig.options({ checkVersion: mismatch !== "ignore" })
   if (args.autostart === false) {
     const endpoint = yield* Service.discover({ ...options, version: undefined })
-    if (!endpoint) return { endpoint: yield* Standalone.start(), standalone: true } satisfies Resolved
+    if (!endpoint) return { endpoint: yield* start(), standalone: true } satisfies Resolved
     return { endpoint, service: managedService(options) } satisfies Resolved
   }
   return {

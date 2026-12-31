@@ -1,60 +1,28 @@
-import { Badge } from "@opencode/ui/badge"
 import { Icon } from "@opencode/ui/icon"
 import { IconButton } from "@opencode/ui/icon-button"
-import { iconNames, type IconName } from "@opencode/ui/icons/provider"
 import { Menu } from "@opencode/ui/menu"
 import { ProviderIcon } from "@opencode/ui/provider-icon"
 import type { JSX } from "solid-js"
 import { createMemo, For, Match, Show, Switch } from "solid-js"
-import { consoleProviderGroup, consoleProviderName } from "@/providers/catalog/console"
 import { OpenCodeLogo } from "@/providers/opencode-logo"
+import { providerIconID } from "@/providers/provider-icon"
 import { useLanguage } from "@/runtime/i18n/language"
-import { ExternalLink } from "@/runtime/platform/external-link"
+import { splitFreeModels } from "@/providers/models/picker-sections"
 import customManagedProvider from "@/providers/custom-managed-provider.svg"
 import "@/settings/settings.css"
 
 type ModelProvider = { id: string; canonical?: string; name: string }
 
-type ModelItem = { provider: ModelProvider & { integrationID?: string }; cost?: { input: number } }
+type ModelItem = { provider: ModelProvider; cost?: { input: number } }
 
 type ModelGroup<T> = { category: string; items: T[] }
-
-export const CONSOLE_GROUP_KEY = "console:opencode"
-export const LARPCODE_DETAILS_URL = "https://kilocode.ai/docs/gateway"
-
-/** Keyless built-in provider copy: no account, backed by Kilo Free, and the upstream logging caveat. */
-export function LarpcodeDisclosure(props: { class?: string; privacy?: boolean }) {
-  const language = useLanguage()
-
-  return (
-    <span class={props.class} data-slot="larpcode-disclosure">
-      <span>{language.t("dialog.provider.larpcode.note")}</span>
-      <span aria-hidden="true"> · </span>
-      <ExternalLink
-        href={LARPCODE_DETAILS_URL}
-        class="text-v2-text-text-muted no-underline hover:text-v2-text-text-base focus-visible:outline focus-visible:outline-2"
-        onClick={(event) => event.stopPropagation()}
-      >
-        {language.t("dialog.provider.larpcode.details")}
-      </ExternalLink>
-      <Show when={props.privacy}>
-        <span class="block text-v2-text-text-muted">{language.t("dialog.provider.larpcode.privacy")}</span>
-      </Show>
-    </span>
-  )
-}
 
 function CustomManagedProviderIcon(props: { class?: string }) {
   return <img data-component="custom-managed-provider-icon" src={customManagedProvider} alt="" class={props.class} />
 }
 
 export function ProviderModelIcon(props: { provider: ModelProvider; class?: string }) {
-  const icon = () =>
-    [
-      props.provider.canonical,
-      props.provider.canonical?.replace(/-token-plan$/, ""),
-      props.provider.id.replace(/^console-/, ""),
-    ].find((id): id is IconName => !!id && id !== "synthetic" && iconNames.includes(id as IconName))
+  const icon = () => providerIconID(props.provider)
 
   return (
     <Switch>
@@ -71,87 +39,54 @@ export function ProviderModelIcon(props: { provider: ModelProvider; class?: stri
   )
 }
 
-/** Detects the Console workspace from every listed model, so a search that hides some providers keeps the group. */
-export function consoleModelGroup<T extends ModelItem>(items: readonly T[]) {
-  return consoleProviderGroup([...new Map(items.map((item) => [item.provider.id, item.provider])).values()])
-}
-
-/** Provider sections for a model list, with Console workspace providers nested under one OpenCode Console section. */
+/** Provider sections for a model list, one per provider, with free models in a section of their own, last. */
 export function ProviderModelSections<T extends ModelItem>(props: {
   groups: ModelGroup<T>[]
-  managed: ReturnType<typeof consoleModelGroup<T>>
   expanded: (key: string) => boolean
   disabled: boolean
   onExpandedChange: (key: string, expanded: boolean) => void
   rows: (items: T[]) => JSX.Element
   /** Trailing control in a direct provider's header. */
   action?: (group: ModelGroup<T>) => JSX.Element
-  onSetVisibility?: (providerID: string, visible: boolean) => void
+  /** Shows direct providers as cards like the Console's providers, instead of section headers. */
+  cards?: boolean
+  /** `free`: the free models' section, which holds the provider's free models and only them. */
+  onSetVisibility?: (providerID: string, visible: boolean, free: boolean) => void
   ref?: (providerID: string, element: HTMLElement) => void
 }) {
-  type Section = {
-    group?: ModelGroup<T>
-    managed?: { group: NonNullable<ReturnType<typeof consoleModelGroup<T>>>; providers: ModelGroup<T>[] }
-  }
+  type Section = { group: ModelGroup<T>; free?: boolean }
 
   const language = useLanguage()
 
   const sections = createMemo<Section[]>(() => {
-    const managed = props.managed
-    const ids = new Set(managed?.providers.map((provider) => provider.id))
-    const nested = props.groups.filter((group) => ids.has(group.category))
+    const split = splitFreeModels(props.groups)
 
-    if (!managed || nested.length === 0) return props.groups.map((group) => ({ group }))
-    const first = props.groups.findIndex((group) => ids.has(group.category))
-
-    return props.groups.flatMap<Section>((group, index) => {
-      if (!ids.has(group.category)) return [{ group }]
-
-      if (index !== first) return []
-
-      return [{ managed: { group: managed, providers: nested } }]
-    })
+    return [...split.groups.map((group) => ({ group })), ...(split.free ? [{ group: split.free, free: true }] : [])]
   })
 
-  // Only the keyless catalog is free; a Zen key or Console account keeps the provider's own name.
-  const name = (group: ModelGroup<T>) =>
-    group.category === "opencode" && group.items.every((item) => !item.cost?.input)
-      ? language.t("provider.connect.opencode.freeName")
-      : group.items[0].provider.name
+  const name = (section: Section, group: ModelGroup<T>) =>
+    section.free ? language.t("provider.connect.opencode.freeName") : group.items[0].provider.name
 
-  function Header(input: {
-    id: string
-    icon: JSX.Element
-    title: JSX.Element
-    badge?: string
-    action?: JSX.Element
-    description?: JSX.Element
-  }) {
+  function Header(input: { id: string; icon: JSX.Element; title: JSX.Element; action?: JSX.Element }) {
     return (
-      <div class="settings-models-group-heading">
-        <h3 class="settings-models-group-header" classList={{ "justify-between": !!input.action }}>
-          <button
-            type="button"
-            class="settings-models-group-trigger"
-            aria-expanded={props.expanded(input.id)}
-            disabled={props.disabled}
-            onClick={() => props.onExpandedChange(input.id, !props.expanded(input.id))}
-          >
-            <span class="settings-models-group-chevron">
-              <Icon name="chevron-down" size="small" classList={{ collapsed: !props.expanded(input.id) }} />
-            </span>
-            <span class="settings-models-group-label">
-              {input.icon}
-              <bdi class="settings-models-group-title">{input.title}</bdi>
-              <Show when={input.badge}>{(badge) => <Badge>{badge()}</Badge>}</Show>
-            </span>
-          </button>
-          {input.action}
-        </h3>
-        <Show when={input.description}>
-          {(description) => <div class="settings-models-group-description">{description()}</div>}
-        </Show>
-      </div>
+      <h3 class="settings-models-group-header justify-between">
+        <button
+          type="button"
+          class="settings-models-group-trigger"
+          aria-expanded={props.expanded(input.id)}
+          disabled={props.disabled}
+          onClick={() => props.onExpandedChange(input.id, !props.expanded(input.id))}
+        >
+          <span class="settings-models-group-chevron">
+            <Icon name="chevron-down" classList={{ collapsed: !props.expanded(input.id) }} />
+          </span>
+          <span class="settings-models-group-label">
+            {input.icon}
+            <bdi class="settings-models-group-title">{input.title}</bdi>
+          </span>
+        </button>
+        {input.action}
+      </h3>
     )
   }
 
@@ -159,78 +94,82 @@ export function ProviderModelSections<T extends ModelItem>(props: {
     <For each={sections()}>
       {(section) => (
         <Show
-          when={section.managed}
+          when={props.cards}
           fallback={
-            <Show when={section.group}>
-              {(group) => (
-                <section
-                  ref={(element) => props.ref?.(group().category, element)}
-                  class="settings-section"
-                  data-component="settings-models-provider"
-                  data-expanded={props.expanded(group().category) ? "" : undefined}
-                >
-                  <Header
-                    id={group().category}
-                    icon={<ProviderModelIcon provider={group().items[0].provider} class="shrink-0" />}
-                    title={name(group())}
-                    badge={
-                      group().items[0].provider.id === "larpcode"
-                        ? language.t("dialog.provider.larpcode.badge")
-                        : undefined
-                    }
-                    description={
-                      group().items[0].provider.id === "larpcode" ? (
-                        <LarpcodeDisclosure class="flex flex-wrap items-center gap-1" privacy />
-                      ) : undefined
-                    }
-                    action={props.action?.(group())}
-                  />
-                  <Show when={props.expanded(group().category)}>{props.rows(group().items)}</Show>
-                </section>
-              )}
-            </Show>
-          }
-        >
-          {(managed) => (
             <section
+              ref={(element) => props.ref?.(section.group.category, element)}
               class="settings-section"
-              data-component="settings-models-console"
-              data-expanded={props.expanded(CONSOLE_GROUP_KEY) ? "" : undefined}
+              data-component="settings-models-provider"
+              data-expanded={props.expanded(section.group.category) ? "" : undefined}
             >
               <Header
-                id={CONSOLE_GROUP_KEY}
-                icon={<OpenCodeLogo class="size-4 shrink-0" />}
-                title={language.t("provider.connect.opencode.name")}
-                badge={managed().group.workspace}
+                id={section.group.category}
+                icon={<ProviderModelIcon provider={section.group.items[0].provider} class="shrink-0" />}
+                title={name(section, section.group)}
+                action={
+                  <Show
+                    when={props.action}
+                    fallback={
+                      <Show when={props.onSetVisibility} keyed>
+                        {(setVisibility) => (
+                          <ProviderVisibilityMenu
+                            onSelect={(visible) =>
+                              setVisibility(section.group.items[0].provider.id, visible, !!section.free)
+                            }
+                          />
+                        )}
+                      </Show>
+                    }
+                  >
+                    {(action) => action()(section.group)}
+                  </Show>
+                }
               />
-              <Show when={props.expanded(CONSOLE_GROUP_KEY)}>
-                <div class="provider-model-groups settings-models-console-groups">
-                  <For each={managed().providers}>
-                    {(group) => (
-                      <ProviderModelGroup
-                        ref={(element) => props.ref?.(group.category, element)}
-                        provider={group.items[0].provider}
-                        name={consoleProviderName(managed().group, group.items[0].provider.name)}
-                        expanded={props.expanded(group.category)}
-                        disabled={props.disabled}
-                        onSetVisibility={
-                          props.onSetVisibility
-                            ? (visible) => props.onSetVisibility?.(group.category, visible)
-                            : undefined
-                        }
-                        onExpandedChange={(value) => props.onExpandedChange(group.category, value)}
-                      >
-                        {props.rows(group.items)}
-                      </ProviderModelGroup>
-                    )}
-                  </For>
-                </div>
-              </Show>
+              <Show when={props.expanded(section.group.category)}>{props.rows(section.group.items)}</Show>
             </section>
-          )}
+          }
+        >
+          <ProviderModelGroup
+            ref={(element) => props.ref?.(section.group.category, element)}
+            provider={section.group.items[0].provider}
+            name={name(section, section.group)}
+            expanded={props.expanded(section.group.category)}
+            disabled={props.disabled}
+            onSetVisibility={
+              props.onSetVisibility
+                ? (visible) => props.onSetVisibility?.(section.group.items[0].provider.id, visible, !!section.free)
+                : undefined
+            }
+            onExpandedChange={(value) => props.onExpandedChange(section.group.category, value)}
+          >
+            {props.rows(section.group.items)}
+          </ProviderModelGroup>
         </Show>
       )}
     </For>
+  )
+}
+
+function ProviderVisibilityMenu(props: { onSelect: (visible: boolean) => void }) {
+  const language = useLanguage()
+
+  return (
+    <Menu gutter={4} modal={false} placement="bottom-end">
+      <Menu.Trigger
+        as={IconButton}
+        variant="ghost-muted"
+        size="small"
+        class="shrink-0"
+        icon={<Icon name="outline-dots" />}
+        aria-label={language.t("common.moreOptions")}
+      />
+      <Menu.Portal>
+        <Menu.Content>
+          <Menu.Item onSelect={() => props.onSelect(true)}>{language.t("settings.models.enableAll")}</Menu.Item>
+          <Menu.Item onSelect={() => props.onSelect(false)}>{language.t("settings.models.disableAll")}</Menu.Item>
+        </Menu.Content>
+      </Menu.Portal>
+    </Menu>
   )
 }
 
@@ -244,8 +183,6 @@ export function ProviderModelGroup(props: {
   ref?: (element: HTMLElement) => void
   onExpandedChange: (expanded: boolean) => void
 }) {
-  const language = useLanguage()
-
   return (
     <section
       ref={props.ref}
@@ -265,12 +202,8 @@ export function ProviderModelGroup(props: {
           <span class="provider-model-group-label">
             <ProviderModelIcon provider={props.provider} class="shrink-0" />
             <bdi class="provider-model-group-title">{props.name ?? props.provider.name}</bdi>
-            <Show when={props.provider.id === "larpcode"}>
-              <Badge>{language.t("dialog.provider.larpcode.badge")}</Badge>
-            </Show>
             <Icon
               name="chevron-down"
-              size="small"
               classList={{ "provider-model-group-chevron": true, collapsed: !props.expanded }}
             />
           </span>
@@ -278,32 +211,11 @@ export function ProviderModelGroup(props: {
         <Show when={props.onSetVisibility} keyed>
           {(setVisibility) => (
             <div class="provider-model-group-actions">
-              <Menu gutter={4} modal={false} placement="bottom-end">
-                <Menu.Trigger
-                  as={IconButton}
-                  variant="ghost-muted"
-                  size="small"
-                  icon={<Icon name="outline-dots" />}
-                  aria-label={language.t("common.moreOptions")}
-                />
-                <Menu.Portal>
-                  <Menu.Content>
-                    <Menu.Item onSelect={() => setVisibility(true)}>
-                      {language.t("settings.models.enableAll")}
-                    </Menu.Item>
-                    <Menu.Item onSelect={() => setVisibility(false)}>
-                      {language.t("settings.models.disableAll")}
-                    </Menu.Item>
-                  </Menu.Content>
-                </Menu.Portal>
-              </Menu>
+              <ProviderVisibilityMenu onSelect={setVisibility} />
             </div>
           )}
         </Show>
       </h3>
-      <Show when={props.provider.id === "larpcode"}>
-        <LarpcodeDisclosure class="provider-model-group-description" privacy />
-      </Show>
       <Show when={props.expanded}>
         <div class="provider-model-group-models">{props.children}</div>
       </Show>

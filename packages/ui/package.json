@@ -1,6 +1,6 @@
 {
   "name": "@opencode/ui",
-  "version": "2.3.0",
+  "version": "2.5.1",
   "type": "module",
   "license": "MIT",
   "repository": {
@@ -20,8 +20,7 @@
     "src/**/*.tsx",
     "!src/**/*.test.ts",
     "!src/**/*.test.tsx",
-    "!src/**/*.stories.ts",
-    "!src/**/*.stories.tsx",
+    "!src/**/*.lab.tsx",
     "src/**/*.css",
     "src/data-display/line-comment/*.svg",
     "src/theme/themes/*.json",
@@ -50,6 +49,7 @@
     "./file-tree.css": "./src/styles/file-tree.css",
     "./icon": "./src/icons/icon/icon.tsx",
     "./icons/catalog": "./src/icons/catalog.ts",
+    "./icons/registry": "./src/icons/registry.ts",
     "./icon-button": "./src/actions/icon-button/icon-button.tsx",
     "./inline-input": "./src/forms/inline-input/inline-input.tsx",
     "./keybind": "./src/data-display/keybind/keybind.tsx",
@@ -85,14 +85,12 @@
     "./toast": "./src/feedback/toast/toast.tsx",
     "./tooltip": "./src/overlays/tooltip/tooltip.tsx",
     "./wordmark": "./src/typography/wordmark/wordmark.tsx",
-    "./wordmark/letters": "./src/typography/wordmark/letters.ts",
     "./*": "./src/components/*.tsx",
     "./i18n/*": "./src/i18n/*.ts",
     "./hooks": "./src/hooks/index.ts",
     "./context": "./src/context/index.ts",
     "./context/*": "./src/context/*.tsx",
-    "./storybook/scaffold": "./src/storybook/scaffold.tsx",
-    "./storybook/fixtures": "./src/storybook/fixtures.ts",
+    "./lab/fixtures": "./src/lab/fixtures.ts",
     "./styles": "./src/styles/index.css",
     "./styles/tokens": "./src/styles/tokens/index.css",
     "./styles/tokens/*": "./src/styles/tokens/*",
@@ -105,7 +103,8 @@
     "./icons/file-type-name": "./src/components/file-icons/choose-icon-name.ts",
     "./icons/app": "./src/components/app-icons/types.ts",
     "./fonts/*": "./src/assets/fonts/*",
-    "./audio/*": "./src/assets/audio/*"
+    "./audio/*": "./src/assets/audio/*",
+    "./wordmark/letters": "./src/typography/wordmark/letters.ts"
   },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json",
@@ -115,6 +114,8 @@
     "test": "bun test src --only-failures",
     "dev": "vite",
     "generate:tailwind": "bun run script/tailwind.ts",
+    "generate:icon-usage": "bun run script/generate-icon-usage.ts",
+    "generate:spinner": "bun run script/generate-spinner.ts",
     "generate:v2-oc2": "bun run script/build-oc2-v2-overrides.ts"
   },
   "devDependencies": {

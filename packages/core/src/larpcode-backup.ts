@@ -130,6 +130,20 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
   // Legacy backups stored the same recovery toggle under resumeAfterRotation.
   if (raw.autoContinue === undefined && typeof raw.resumeAfterRotation === "boolean")
     out.autoContinue = raw.resumeAfterRotation
+  if (typeof raw.autoReset === "boolean") out.autoReset = raw.autoReset
+  if (raw.warpProtocol === "masque" || raw.warpProtocol === "wireguard") out.warpProtocol = raw.warpProtocol
+  if (Array.isArray(raw.warpEndpoints)) {
+    const { endpoints, errors } = LarpcodeSettings.normalizeWarpEndpoints(
+      raw.warpEndpoints.filter((item): item is string => typeof item === "string"),
+    )
+    if (errors.length === 0 && endpoints.length > 0) out.warpEndpoints = endpoints
+  }
+  if (typeof raw.goFallback === "boolean") out.goFallback = raw.goFallback
+  for (const key of ["streamFirstByteTimeoutMs", "streamIdleTimeoutMs", "toolWaitTimeoutMs"] as const) {
+    const value = raw[key]
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 3_600_000)
+      out[key] = Math.floor(value)
+  }
   if (typeof raw.egressIdentity === "boolean") out.egressIdentity = raw.egressIdentity
   if (typeof raw.fingerprintRotation === "boolean") out.fingerprintRotation = raw.fingerprintRotation
   if (typeof raw.autoJbCatalogUrl === "string" && raw.autoJbCatalogUrl.length <= 500) {

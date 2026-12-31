@@ -1,11 +1,19 @@
-import { AIError, ToolFailure, type FinishReasonDetails } from "@opencode/ai/effect"
+import { AIError, ToolFailure, type FinishReason } from "@opencode/ai/effect"
 import { Tool } from "@opencode/schema/tool"
+import { GoRefusal } from "@opencode/schema/go-refusal"
 import { SessionError } from "@opencode/schema/session-error"
+import { PlatformError } from "effect"
+import { AppProcess } from "@opencode/util/process"
+import { Environment } from "../environment/index.js"
+import { EnvironmentPath } from "../environment/path.js"
+import { Machine } from "../machine/index.js"
+import { Machines } from "../machine/machines.js"
 import { Permission } from "../permission.js"
 import { Integration } from "../integration.js"
 import { AgentNotFoundError, StepFailedError } from "./error.js"
 import { ModelResolver } from "../model-resolver.js"
 import { ModelRetry } from "../model-retry.js"
+import { Workspace } from "../workspace.js"
 import { SessionRunnerModel } from "./runner/model.js"
 
 const tokenSharingMessages = {
@@ -27,70 +35,59 @@ const tokenSharingMessages = {
     "This ChatGPT connection isn't authorized for this request. Reconnect to ChatGPT or choose another connection.",
 }
 
-export type SharedPoolKind = "shared-anonymous" | "account" | "kilo-free"
-
-export interface SessionErrorContext {
-  readonly providerID?: string
-  readonly modelID?: string
-}
-
-const SHARED_POOL_MESSAGE_NOT_LOCAL = "Not a local LarpCode cap. Switch model/provider or wait."
 const PAYLOAD_TOO_LARGE_MESSAGE =
   "Request too large (HTTP 413): The provider rejected this before the model saw it. Remove large images or attachments, shorten the prompt, or compact the session and retry. Some providers report an exceeded context window as 413."
 const KILO_FREE_BUSY_MESSAGE = "Kilo Free is busy. Try again or choose another provider."
+const FREE_USAGE_LIMIT_MESSAGE =
+  "Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."
 const BUDGET_LIMIT_MESSAGE = "Workspace usage limit reached. Model use is paused until the limit resets."
 const MODEL_BUDGET_LIMIT_MESSAGE = "You've reached the spend limit for this model. Switch models to keep going."
+const CERTIFICATE_HINT =
+  "\n\nIf this certificate is trusted elsewhere, the OpenCode background service may have started before it changed. " +
+  "Set the CA with `opencode service set env NODE_EXTRA_CA_CERTS <pem>`, then run `opencode service restart`."
 
-export function toSessionError(cause: unknown, context?: SessionErrorContext): SessionError.Error {
+export function toSessionError(cause: unknown): SessionError.Error {
   if (cause instanceof AIError) {
     // ChatGPT's usage limit arrives in HTTP and stream errors alike, whatever their reason, so its code decides the type.
     if (cause.reason.body?.includes("subscription_sharing_usage_limit_exceeded"))
       return providerError("provider.chatgpt-limit", cause.reason)
-    switch (cause.reason._tag) {
-      case "RateLimit":
-        return providerError("provider.rate-limit", cause.reason)
-      case "Authentication":
-        return providerError("provider.auth", cause.reason)
-      case "QuotaExceeded":
-        if (cause.reason.body?.includes("FreeUsageLimitError")) {
-          const kind = sharedPoolKind(cause.reason)
-          return {
-            ...providerError("provider.shared-pool-limit", cause.reason),
-            message: sharedPoolMessage(kind, cause.reason, context),
-          }
-        }
-        if (cause.reason.body?.includes("BudgetLimitError")) return budgetLimit(cause.reason)
-        if (cause.reason.body?.includes("GoUsageLimitError")) return goLimit(cause.reason)
-        return providerError("provider.quota", cause.reason)
-      case "ContentPolicy":
-        return providerError("provider.content-filter", cause.reason)
-      case "Transport":
-        if (ModelRetry.isUnreachable(cause)) return unreachable(cause.reason)
-        return providerError("provider.transport", cause.reason)
-      case "ProviderInternal":
-        return providerError("provider.internal", cause.reason)
-      case "InvalidProviderOutput":
-        return providerError("provider.invalid-output", cause.reason)
-      case "InvalidRequest":
-        if (cause.reason.classification === "payload-too-large")
-          return { ...providerError("provider.invalid-request", cause.reason), message: PAYLOAD_TOO_LARGE_MESSAGE }
-        return providerError("provider.invalid-request", cause.reason)
-      case "UnsupportedOperation":
-        return providerError("provider.unsupported-operation", cause.reason)
-      case "UnknownProvider":
-        return providerError("provider.unknown", cause.reason)
-      case "Timeout":
-        return providerError("provider.timeout", cause.reason)
-      default: {
-        const exhaustive: never = cause.reason
-        return exhaustive
-      }
+    if (cause.reason.body?.includes("subscription_sharing_workplace_individual_usage_limit_exceeded"))
+      return providerError("provider.chatgpt-workspace-limit", cause.reason)
+    const reason = cause.reason
+    // OpenCode Console refuses a lapsed, paused or ended Go subscription with 403 and says why in its metadata, so it
+    // reads as Go's standing, not as a credential to replace.
+    if (reason._tag === "Authentication" && reason.http?.status === 403) {
+      const refusal = GoRefusal.decode(reason.body)
+      if (refusal?.reason !== undefined && refusal.workspace !== undefined)
+        return providerError("provider.go-access", reason)
     }
+    if (reason._tag === "QuotaExceeded") {
+      // Console says the workspace has Go when its free limit refuses a client still on a free model. The refusal is
+      // about which model is selected, not Go's standing, so it gets its own type and a step the client can offer.
+      if (reason.body?.includes("FreeLimitGoActiveError"))
+        return {
+          ...providerError("provider.go-active", reason),
+          message: "OpenCode Go is active. Switch to an OpenCode Go model to keep going.",
+        }
+      if (reason.body?.includes("FreeUsageLimitError"))
+        return { ...providerError("provider.free-limit", reason), message: FREE_USAGE_LIMIT_MESSAGE }
+      if (reason.body?.includes("BudgetLimitError")) return budgetLimit(reason)
+      if (reason.body?.includes("GoUsageLimitError")) return goLimit(reason)
+    }
+    if (reason._tag === "PayloadTooLarge")
+      return { ...providerError("provider.invalid-request", reason), message: PAYLOAD_TOO_LARGE_MESSAGE }
+    if (reason._tag === "RateLimit" && reason.http?.url.includes("kilo"))
+      return { ...providerError("provider.rate-limit", reason), message: KILO_FREE_BUSY_MESSAGE }
+    if (reason._tag === "Network" && ModelRetry.isUnreachable(cause)) return unreachable(reason)
+    return providerError(legacyNames(reason).type, reason)
   }
   if (cause instanceof Permission.BlockedError) return { type: "permission.rejected", message: cause.message }
   if (cause instanceof Permission.CorrectedError) return { type: "permission.rejected", message: cause.feedback }
   if (cause instanceof ToolFailure || cause instanceof Tool.Error) {
     if (cause.error === undefined) return { type: "tool.execution", message: cause.message }
+    // A machine failure says why, however the tool wrapped it; every other cause keeps the tool's curated message.
+    const machine = machineMessage(cause.error)
+    if (machine !== undefined) return { type: "tool.execution", message: machine }
     // The canonical error is the sole model-visible representation, so a cause
     // with no message must not erase the tool's curated failure message.
     const unwrapped = toSessionError(cause.error)
@@ -114,54 +111,72 @@ export function toSessionError(cause: unknown, context?: SessionErrorContext): S
   return { type: "unknown", message: cause instanceof Error ? cause.message : String(cause) }
 }
 
-export function sharedPoolKind(reason: AIError["reason"]): SharedPoolKind {
-  if (isKiloFreeRequest(reason)) return "kilo-free"
-  const body = reason.body ?? ""
-  if (/subscription_sharing|account/i.test(body)) return "account"
-  return "shared-anonymous"
-}
-
-function sharedPoolLabel(kind: SharedPoolKind): string {
-  if (kind === "kilo-free") return "Kilo Free"
-  if (kind === "account") return "account pool"
-  return "shared anonymous pool"
-}
-
-function formatRetryAfter(ms: number): string {
-  const minutes = Math.max(1, Math.ceil(ms / 60_000))
-  if (minutes < 60) return `${minutes}m`
-  const hours = Math.floor(minutes / 60)
-  const rest = minutes % 60
-  if (hours < 48) return rest === 0 ? `${hours}h` : `${hours}h ${rest}m`
-  const days = Math.floor(hours / 24)
-  const leftover = hours % 24
-  return leftover === 0 ? `${days}d` : `${days}d ${leftover}h`
-}
-
-function sharedPoolMessage(
-  kind: SharedPoolKind,
-  reason: AIError["reason"],
-  context?: SessionErrorContext,
-): string {
-  const model =
-    context?.providerID && context?.modelID
-      ? `${context.providerID}/${context.modelID}`
-      : context?.modelID ?? context?.providerID ?? "this model"
-  const retryAfter = "retryAfterMs" in reason ? reason.retryAfterMs : undefined
-  const reset =
-    typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0
-      ? ` Resets in ${formatRetryAfter(retryAfter)}.`
-      : ""
-  return `Free pool for ${model} refused this request (${sharedPoolLabel(kind)}). ${SHARED_POOL_MESSAGE_NOT_LOCAL}${reset}`
-}
-
-export function contentFilterError(summary: string, reason: FinishReasonDetails): SessionError.Error {
-  return {
-    type: "provider.content-filter",
-    message: [reason.category === undefined ? summary : `${summary} (${reason.category})`, reason.explanation]
-      .filter(Boolean)
-      .join(": "),
+/**
+ * The names an `AIError` reason had before each failure kind got its own tag: its reason tag (span `error.type`), its
+ * kind (logs) and its session error type. Session events, spans and logs keep them, since dashboards and alerts query
+ * those values.
+ */
+export function legacyNames(reason: AIError["reason"]): { tag: string; kind: string; type: string } {
+  switch (reason._tag) {
+    case "RateLimit":
+      return { tag: "RateLimit", kind: "rate-limit", type: "provider.rate-limit" }
+    case "QuotaExceeded":
+      return { tag: "QuotaExceeded", kind: "quota-exceeded", type: "provider.quota" }
+    case "ContextOverflow":
+      return { tag: "InvalidRequest", kind: "context-overflow", type: "provider.invalid-request" }
+    case "PayloadTooLarge":
+      return { tag: "InvalidRequest", kind: "payload-too-large", type: "provider.invalid-request" }
+    case "MediaLimit":
+      return { tag: "InvalidRequest", kind: "media-limit", type: "provider.invalid-request" }
+    case "InvalidReasoning":
+      return { tag: "InvalidRequest", kind: "invalid-reasoning", type: "provider.invalid-request" }
+    case "InvalidRequest":
+      return { tag: "InvalidRequest", kind: "invalid-request", type: "provider.invalid-request" }
+    case "Authentication":
+      return { tag: "Authentication", kind: "auth", type: "provider.auth" }
+    case "ContentFilter":
+      return { tag: "ContentPolicy", kind: "content-filter", type: "provider.content-filter" }
+    case "Provider":
+      if (reason.problem === "internal") return { tag: "ProviderInternal", kind: "provider", type: "provider.internal" }
+      if (reason.problem === "unknown") return { tag: "UnknownProvider", kind: "provider", type: "provider.unknown" }
+      return { tag: "InvalidProviderOutput", kind: "provider", type: "provider.invalid-output" }
+    case "InvalidOutput":
+      return { tag: "InvalidProviderOutput", kind: "invalid-output", type: "provider.invalid-output" }
+    // Only a job's poll deadline was a timeout of its own; an HTTP timeout was a transport failure.
+    case "Timeout":
+      if (reason.scope === "poll") return { tag: "Timeout", kind: "timeout", type: "provider.timeout" }
+      return { tag: "Transport", kind: "timeout", type: "provider.transport" }
+    case "Network":
+      return { tag: "Transport", kind: "network", type: "provider.transport" }
+    case "Unsupported":
+      return { tag: "UnsupportedOperation", kind: "unsupported", type: "provider.unsupported-operation" }
+    // Raised while a model is made, before any request, so it reads like any other failure to start.
+    case "ProviderConfiguration":
+      return { tag: "ProviderConfiguration", kind: "provider-configuration", type: "unknown" }
+    // Only calls that need a complete answer (`ai.text`, media) fail this way; sessions use `generate`.
+    case "Incomplete":
+      return { tag: "Incomplete", kind: "incomplete", type: incompleteType[reason.finish.reason] }
+    // Only media job results fail this way, and sessions don't read them.
+    case "JobIncomplete":
+      return { tag: "JobIncomplete", kind: "job-incomplete", type: "provider.invalid-request" }
+    default: {
+      const exhaustive: never = reason
+      return exhaustive
+    }
   }
+}
+
+const incompleteType = {
+  length: "output-limit",
+  "content-filter": "provider.content-filter",
+  "tool-calls": "provider.invalid-output",
+  error: "provider.unknown",
+  unknown: "provider.invalid-output",
+  stop: "provider.invalid-output",
+} satisfies Record<FinishReason, string>
+
+export function contentFilterError(summary: string, detail: string | undefined): SessionError.Error {
+  return { type: "provider.content-filter", message: detail ? `${summary}: ${detail}` : summary }
 }
 
 // OpenCode Console names what a refusing budget covers, in its envelope's metadata or, for Google clients, ErrorInfo.
@@ -189,32 +204,36 @@ function unreachable(reason: AIError["reason"]): SessionError.Error {
   }
 }
 
-function isKiloFreeRequest(reason: AIError["reason"]) {
-  const url = reason.http?.url
-  if (!url) return false
-  try {
-    const host = new URL(url).hostname.toLowerCase()
-    return host === "api.kilo.ai" || host.endsWith(".api.kilo.ai")
-  } catch {
-    return false
-  }
-}
-
 function providerError(type: string, reason: AIError["reason"]): SessionError.Error {
   const status = reason.http?.status
   const retryAfterMs = "retryAfterMs" in reason ? reason.retryAfterMs : undefined
-  const base = Object.entries(tokenSharingMessages).find(([code]) => reason.body?.includes(code))?.[1] ?? reason.message
-  const message =
-    isKiloFreeRequest(reason) &&
-    (type === "provider.rate-limit" || type === "provider.quota") &&
-    !base.includes(KILO_FREE_BUSY_MESSAGE)
-      ? `${base} ${KILO_FREE_BUSY_MESSAGE}`
-      : base
+  const message = Object.entries(tokenSharingMessages).find(([code]) => reason.body?.includes(code))?.[1] ?? reason.message
   return {
     type,
-    message,
+    message: ModelRetry.isCertificateFailure(reason) ? message + CERTIFICATE_HINT : message,
     ...(status === undefined ? {} : { status }),
     ...(reason.body === undefined ? {} : { response: { body: reason.body } }),
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   }
+}
+
+/**
+ * The message of a machine failure, through the wrappers a tool may have put around it. A local failure has no
+ * machine error anywhere in its cause, so its text is untouched.
+ */
+const machineMessage = (error: unknown): string | undefined => {
+  if (error instanceof Machine.NotSent || error instanceof Machine.Unknown || error instanceof Machine.ProcessLost)
+    return error.message
+  if (
+    error instanceof Machines.NotFound ||
+    error instanceof Workspace.NotFound ||
+    error instanceof EnvironmentPath.NotAbsolute
+  )
+    return error.message
+  if (
+    error instanceof Environment.Failed ||
+    error instanceof AppProcess.AppProcessError ||
+    error instanceof PlatformError.PlatformError
+  )
+    return machineMessage(error.cause)
 }

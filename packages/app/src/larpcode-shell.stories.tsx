@@ -5,16 +5,11 @@ import "@/settings/settings.css"
 import "@/settings/general/larpcode-egress.css"
 import "./larpcode-shell.stories.css"
 import type { PublicEgressState } from "@opencode/util/larpcode-egress-state"
-import { editThenTestDocument } from "@opencode/session-ui/storybook"
+import { editThenTestDocument } from "@opencode/session-ui/lab"
 import { createMemoryHistory, MemoryRouter } from "@solidjs/router"
 import { Show, createSignal, onCleanup, onMount, untrack } from "solid-js"
 import type { EgressProxyState, Platform } from "@/runtime/platform/platform"
-import {
-  createStoryFetch,
-  DialogStoryRuntime,
-  STORY_DIRECTORY,
-  STORY_SERVER,
-} from "@/components-lab/dialog-story-runtime"
+import { createLabFetch, DialogLabRuntime, LAB_DIRECTORY, LAB_SERVER } from "@/lab/dialog-runtime"
 import { ServerConnection } from "@/runtime/server/registry"
 import { LayoutProvider } from "@/shell/state/layout"
 import { SettingsSurfaceProvider, useSettingsSurface } from "@/settings/surface"
@@ -31,11 +26,11 @@ import {
   transitionWordmark,
   type WordmarkEvent,
 } from "@/new-session/wordmark-machine"
-import { createPromptController, SessionPreview } from "@/session/story-model"
+import { createPromptController, SessionPreview } from "@/session/lab-model"
 import Layout from "@/shell/shell"
 import { SettingsScreen } from "@/settings/shell"
 
-const baseStoryFetch = createStoryFetch()
+const baseStoryFetch = createLabFetch()
 const STORY_SESSION = {
   id: "session_story",
   projectID: "prj_opencode",
@@ -43,7 +38,7 @@ const STORY_SESSION = {
   tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
   time: { created: 1, updated: 1 },
   title: "Refine the LarpCode shell",
-  location: { directory: STORY_DIRECTORY },
+  location: { directory: LAB_DIRECTORY },
 }
 const storyFetch: typeof fetch = Object.assign(
   async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -61,10 +56,18 @@ const storyFetch: typeof fetch = Object.assign(
   { preconnect: baseStoryFetch.preconnect },
 )
 
-const platform = (input: { updateReady?: boolean; egress?: string }): Partial<Platform> => ({
+const platform = (input: { updateReady?: boolean; egress?: string }): Platform => ({
   platform: "desktop",
   os: "windows",
   windowID: "story",
+  openExternal: () => {},
+  restart: async () => {},
+  notify: async () => {},
+  storage: {
+    get: () => null,
+    set: () => {},
+    remove: () => {},
+  } as unknown as Platform["storage"],
   openDirectoryPickerDialog: async () => null,
   version: "1.0.2",
   fetch: storyFetch,
@@ -288,14 +291,14 @@ function ShellContent(props: { content: string }) {
 
   onMount(() => {
     if (surface.active()) return
-    const server = ServerConnection.key(STORY_SERVER)
+    const server = ServerConnection.key(LAB_SERVER)
     if (props.content === "session") {
       tabs.addSessionTab({ server, sessionId: "session_story" })
       navigate(sessionHref(server, "session_story"), { replace: true })
       return
     }
     void tabs
-      .newDraft({ server, directory: STORY_DIRECTORY, draftID: "story-draft" })
+      .newDraft({ server, directory: LAB_DIRECTORY, draftID: "story-draft" })
       .catch((error) => console.error("[story] newDraft failed", error))
   })
 
@@ -332,9 +335,9 @@ function ShellStory(props: {
 
   return (
     <MemoryRouter history={history}>
-      <DialogStoryRuntime platform={platform({ updateReady: props.updateReady, egress: props.egress })}>
+      <DialogLabRuntime platform={platform({ updateReady: props.updateReady, egress: props.egress })}>
         <LarpcodeThemeProvider />
-        <LayoutProvider>
+        <LayoutProvider open={() => undefined}>
           <SettingsSurfaceProvider>
             <div id="root" class="flex h-screen w-screen flex-col overflow-hidden">
               <Layout>
@@ -343,7 +346,7 @@ function ShellStory(props: {
             </div>
           </SettingsSurfaceProvider>
         </LayoutProvider>
-      </DialogStoryRuntime>
+      </DialogLabRuntime>
     </MemoryRouter>
   )
 }

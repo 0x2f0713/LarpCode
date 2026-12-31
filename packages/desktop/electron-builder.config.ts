@@ -1,5 +1,4 @@
-import { readFileSync } from "node:fs"
-import { readdir, stat } from "node:fs/promises"
+import { copyFile, readdir, stat } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -7,14 +6,14 @@ import { Arch, type Configuration } from "electron-builder"
 import { NativeArch } from "../../script/native-arch"
 import { DESKTOP_NATIVE_ENGLISH } from "@opencode/app/i18n/desktop-native"
 import { CLI_BINARIES, getCurrentCli, nodePtyPackage } from "./script/utils"
-import { bundledDepsFilter, bundledDepsTarget, macBundledBinaries, prepareBundledDeps } from "./script/bundled-deps"
+import { previewBinding, verifyPreviewBinding } from "./script/preview-binding"
+import { setMachOUuid } from "./script/macho-uuid"
 
 const packageDir = path.dirname(fileURLToPath(import.meta.url))
 
 // The Electron 42 packaging update briefly installed Linux launchers/icons under
 // "opencode-desktop". Keep that hidden desktop entry around so existing GNOME/KDE
-// pins still resolve. LarpCode now uses its own app id, so this legacy entry only
-// keeps an old upstream launcher hidden instead of breaking desktop integration.
+// pins still resolve after the canonical app id changes back to ai.opencode.desktop.
 const legacyDesktopEntry = path.join(packageDir, "resources", "linux", "opencode-desktop.desktop")
 
 const legacyDesktopEntryFpm = `${legacyDesktopEntry}=/usr/share/applications/opencode-desktop.desktop`
@@ -43,32 +42,27 @@ function resolveChannel() {
   return "dev"
 }
 
-// The build/pack scripts set OPENCODE_VERSION from Script.version. Read the
-// repo-root VERSION when electron-builder is invoked directly so packaged
-// metadata never falls back to the workspace package version. Preview build
-// numbers are artifact metadata only and never become the packaged version.
-function resolveVersion(): string | undefined {
-  const env = process.env.OPENCODE_VERSION?.trim()
-  if (env && !env.startsWith("0.0.0-")) return env
-
-  try {
-    const value = readFileSync(path.join(packageDir, "../../VERSION"), "utf8").trim()
-
-    return /^\d+\.\d+\.\d+$/.test(value) ? value : undefined
-  } catch {
-    return undefined
-  }
-}
-
 const APP_IDS = {
   dev: "ai.larpcode.desktop.dev",
   beta: "ai.larpcode.desktop.beta",
   prod: "ai.larpcode.desktop",
 } as const
 
+// The update service answers a multi-range request that carries electron-updater's `Cache-Control: no-cache` with the
+// whole file instead of `multipart/byteranges`, so every differential download failed and fell back to the full
+// installer. One range per request keeps it differential.
+function updateFeed(feed: "dev" | "beta" | "latest") {
+  return {
+    provider: "generic",
+    url: `https://opencode.ai/update/api/${feed}/desktop/opencode/`,
+    channel: "latest",
+    useMultipleRangeRequest: false,
+  }
+}
+
 // libappimage (used by AppImageLauncher) resolves the .desktop entry inside an
 // AppImage by globbing `*.desktop` at the squashfs root. If the main
-// executable itself ends in `.desktop` (prod appId `ai.larpcode.desktop`), the
+// executable itself ends in `.desktop` (prod appId `ai.opencode.desktop`), the
 // ELF binary matches the glob and is parsed as a desktop entry, so
 // integration fails with `Malformed desktop entry: Unexpected char '\x7f' at 0`
 // (0x7F is the first byte of the ELF magic).
@@ -81,31 +75,29 @@ function linuxExecutableName(appId: string): string {
 
 const getBase = (appId: string): Configuration => {
   const target = getCurrentCli()
-  const depsTarget = bundledDepsTarget(target)
-  const macBinaries = macBundledBinaries(path.join(packageDir, "../../installer/deps"), depsTarget)
+  const binding = previewBinding(target.os, target.cpu)
   const desktopName = `${appId}.desktop`
 
   return {
-    artifactName: "larpcode-desktop-${os}-${arch}.${ext}",
+    artifactName: "opencode-desktop-${os}-${arch}.${ext}",
     directories: {
       output: "dist",
       buildResources: "resources",
     },
     // Linux launchers are .desktop files, so this is the desktop file name,
     // not just the app id. For prod, app id "ai.larpcode.desktop" becomes
-    // "ai.larpcode.desktop.desktop".
+    // "ai.opencode.desktop.desktop".
     // https://developer.gnome.org/documentation/guidelines/maintainer/integrating.html
     // https://www.electron.build/docs/linux/
-    // Release builds take their version from OPENCODE_VERSION / VERSION instead of rewriting package.json.
-    extraMetadata: (() => {
-      const version = resolveVersion()
-
-      return version ? { desktopName, version } : { desktopName }
-    })(),
+    // Release builds take their version from OPENCODE_VERSION instead of rewriting package.json.
+    extraMetadata: process.env.OPENCODE_VERSION
+      ? { desktopName, version: process.env.OPENCODE_VERSION }
+      : { desktopName },
     files: [
       "out/**/*",
       "resources/**/*",
       "!resources/opencode-cli*",
+      `!**/node_modules/@yuuang/ffi-rs-!(${binding}){,/**/*}`,
       // Keep only the target platform's node-pty prebuild when cross-packaging with --cpu=*.
       ...CLI_BINARIES.filter((item) => item.os !== target.os || item.cpu !== target.cpu).map(
         (item) => `!**/node_modules/@lydell/node-pty-${item.os}-${item.cpu}{,/**/*}`,
@@ -125,28 +117,31 @@ const getBase = (appId: string): Configuration => {
       "!**/node_modules/js-yaml/dist/{js-yaml.js,js-yaml.min.js,*.map}",
       "!**/node_modules/js-yaml/bin{,/**/*}",
     ],
+    asarUnpack: ["**/node_modules/ffi-rs/**/*", `**/node_modules/@yuuang/ffi-rs-${binding}/**/*`],
     extraResources: [
       {
         from: "resources/",
         to: "",
         filter: ["opencode-cli", "opencode-cli.exe", "opencode-cli.version"],
       },
-      // Bundle the same target-specific installer deps the Windows installer
-      // places next to the executable (wireproxy/wgcf, Tor, and
-      // curl-impersonate). Stage them with
-      // `bun run script/fetch-installer-deps.ts --target=<target>`; if absent,
-      // runtime auto-install covers the missing pinned binaries. Windows arm64
-      // has no wireproxy release and also relies on runtime auto-install.
-      ...(depsTarget
-        ? [
-            {
-              from: "../../installer/deps",
-              to: "deps",
-              filter: bundledDepsFilter(),
-            },
-          ]
-        : []),
     ],
+    // Electron stores cookies in plain text by default. The browser pane keeps sign-ins, so encrypt them with the OS
+    // key store (Keychain, DPAPI, libsecret or kwallet). This is one-way: turning it off again loses every cookie.
+    // https://www.electronjs.org/docs/latest/tutorial/fuses#cookieencryption
+    // Flipping a fuse breaks the macOS signature. A build without a signing identity is not signed again, so re-sign it
+    // ad hoc or Apple Silicon refuses to launch it. A signed build is signed again after the fuses anyway.
+    electronFuses: {
+      enableCookieEncryption: true,
+      // Started as plain Node (ELECTRON_RUN_AS_NODE) or with an inspector, the signed binary would run any code under
+      // the app's identity, which macOS lets read the app's Keychain key and so every cookie. Nothing runs the app as
+      // Node: the CLI is its own executable. Beta keeps --inspect, as it keeps its on-request debugging port, for the
+      // startup benchmark's Node timings (perf/startup.bench.ts).
+      runAsNode: false,
+      enableNodeCliInspectArguments: resolveChannel() === "beta",
+      // NODE_OPTIONS stays: a packaged app already ignores every option but --http-parser and --max-http-header-size,
+      // and turning the fuse off would also strip NODE_EXTRA_CA_CERTS from the environment the CLI and its terminals get.
+      resetAdHocDarwinSignature: true,
+    },
     afterPack: async (context) => {
       const arch = Arch[context.arch]
 
@@ -155,6 +150,7 @@ const getBase = (appId: string): Configuration => {
 
       if (arch !== target.cpu) throw new Error(`Packaging ${arch} Electron with the ${target.target} CLI`)
       const resources = context.packager.getResourcesDir(context.appOutDir)
+      await verifyPreviewBinding(resources, context.electronPlatformName, arch)
       const cli = path.join(resources, context.electronPlatformName === "win32" ? "opencode-cli.exe" : "opencode-cli")
 
       const file = await stat(cli)
@@ -165,7 +161,18 @@ const getBase = (appId: string): Configuration => {
 
       if ((await stat(version)).size === 0) throw new Error(`Bundled CLI version must be a non-empty file: ${version}`)
 
-      await prepareBundledDeps(resources, depsTarget)
+      // With an Icon Composer mac.icon, electron-builder bundles the ICNS that actool generates as the pre-macOS 26
+      // fallback. That one tops out at 256px and draws a light ring around the squircle, so ship ours instead.
+      if (context.electronPlatformName === "darwin") {
+        await copyFile(path.join(packageDir, "resources/icons/icon.icns"), path.join(resources, "icon.icns"))
+        // Give the main executable its own LC_UUID instead of stock Electron's, which macOS Local Network privacy
+        // would otherwise share with every app on the same Electron version (#65751). Signing runs after this hook.
+        const app = context.packager.appInfo
+        await setMachOUuid(
+          path.join(context.appOutDir, `${app.productFilename}.app`, "Contents", "MacOS", app.productFilename),
+          `${appId} ${app.version} ${arch}`,
+        )
+      }
 
       if (context.electronPlatformName !== "win32") return
 
@@ -195,12 +202,12 @@ const getBase = (appId: string): Configuration => {
     mac: {
       category: "public.app-category.developer-tools",
       icon: `resources/icons/icon.icns`,
-      // electron-builder signs every binary it discovers in the bundle. When
-      // the macOS helpers were staged, list them explicitly so they are always
-      // signed before notarization (enabled by the APPLE_* environment).
-      binaries: macBinaries,
       extendInfo: {
         NSMicrophoneUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.microphoneUsage"],
+        // Sites in the browser pane may ask for the camera; without this key macOS ends the app when it asks.
+        NSCameraUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.cameraUsage"],
+        // Without it the Local Network prompt shows macOS's generic text instead of what OpenCode uses it for (#65751).
+        NSLocalNetworkUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.localNetworkUsage"],
         // The CLI server and its terminals run as children of the app, so macOS asks for their access to
         // these protected locations in the app's name. The prompt shows the description (#56479).
         NSDocumentsFolderUsageDescription: DESKTOP_NATIVE_ENGLISH["desktop.documentsFolderUsage"],
@@ -213,7 +220,7 @@ const getBase = (appId: string): Configuration => {
       target: ["dmg", "zip"],
     },
     protocols: {
-      name: "LarpCode",
+      name: "OpenCode",
       schemes: ["opencode"],
     },
     win: {
@@ -233,7 +240,7 @@ const getBase = (appId: string): Configuration => {
       category: "Development",
       executableName: linuxExecutableName(appId),
       // Derive the installed `.desktop` filename from `desktopName`
-      // (`ai.larpcode.desktop.desktop` for prod) instead of `executableName`,
+      // (`ai.opencode.desktop.desktop` for prod) instead of `executableName`,
       // so window association is unaffected by the executable rename above.
       syncDesktopName: true,
       desktop: {
@@ -258,12 +265,8 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "LarpCode Dev",
-        publish: {
-          provider: "generic",
-          url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",
-          channel: "latest",
-        },
+        productName: "OpenCode Dev",
+        publish: updateFeed("dev"),
         deb: { fpm: [...previewCompressionFpm("deb"), metainfoFpm(appId)] },
         rpm: {
           packageName: "opencode-dev",
@@ -276,13 +279,9 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "LarpCode Beta",
-        protocols: { name: "LarpCode Beta", schemes: ["opencode"] },
-        publish: {
-          provider: "generic",
-          url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",
-          channel: "latest",
-        },
+        productName: "OpenCode Beta",
+        protocols: { name: "OpenCode Beta", schemes: ["opencode"] },
+        publish: updateFeed("beta"),
         deb: { fpm: [...previewCompressionFpm("deb"), metainfoFpm(appId)] },
         rpm: {
           packageName: "opencode-beta",
@@ -295,13 +294,14 @@ export function getConfig() {
       return {
         ...base,
         appId,
-        productName: "LarpCode",
-        protocols: { name: "LarpCode", schemes: ["opencode"] },
-        publish: {
-          provider: "generic",
-          url: "https://github.com/Tazmyan/LarpCode/releases/latest/download/",
-          channel: "latest",
-        },
+        productName: "OpenCode",
+        protocols: { name: "OpenCode", schemes: ["opencode"] },
+        // An Icon Composer package compiles to Assets.car, which macOS 26 and later draw the app icon from
+        // (Dock, Finder, system dialogs and the system icon styles). Older macOS keeps using the ICNS.
+        mac: { ...base.mac, icon: "resources/icons/icon.icon" },
+        // The DMG volume icon would otherwise use the same actool-generated ICNS.
+        dmg: { icon: "resources/icons/icon.icns" },
+        publish: updateFeed("latest"),
         deb: { fpm: [metainfoFpm(appId), legacyDesktopEntryFpm] },
         rpm: { packageName: "opencode", fpm: [rpmNoBuildIdLinksFpm, metainfoFpm(appId), legacyDesktopEntryFpm] },
       }

@@ -432,7 +432,7 @@ describe("Auto JB remote catalog", () => {
       profiles: Array<{ id: string; name: string; scope: string; match: string[]; file: string }>
     }
     expect(parsed.version).toBe(1)
-    expect(parsed.profiles).toHaveLength(2)
+    expect(parsed.profiles).toHaveLength(3)
     const flash = parsed.profiles.find((item) => item.id === "deepseek-v4.1-flash-free")
     expect(flash).toMatchObject({
       name: "DeepSeek V4.1 Flash Free",
@@ -468,15 +468,17 @@ describe("Auto JB remote catalog", () => {
     process.env.LARPCODE_AUTO_JB_CATALOG_URL = url
     const pickleFile = fs.readFileSync(path.join(repo, "big-pickle.md"), "utf8")
     const flashFile = fs.readFileSync(path.join(repo, "deepseek-v4.1-flash-free.md"), "utf8")
+    const nemotronFile = fs.readFileSync(path.join(repo, "nemotron-3.5-super-vl-free.md"), "utf8")
     mockFetch({
       [url]: { body: fs.readFileSync(path.join(repo, "catalog.json"), "utf8") },
       "https://repo.test/auto-jb/big-pickle.md": { body: pickleFile },
       "https://repo.test/auto-jb/deepseek-v4.1-flash-free.md": { body: flashFile },
+      "https://repo.test/auto-jb/nemotron-3.5-super-vl-free.md": { body: nemotronFile },
     })
 
     const refreshed = await catalog.refreshCatalog({ force: true })
     expect(refreshed.ok).toBe(true)
-    expect(refreshed.profiles).toBe(2)
+    expect(refreshed.profiles).toBe(3)
 
     const pickle = abliterated.resolveProfile("auto", { providerID: "opencode", modelID: "big-pickle" })
     expect(pickle).toMatchObject({ id: "bigpickle", name: "Big Pickle", source: "catalog", scope: "model" })
@@ -500,6 +502,23 @@ describe("Auto JB remote catalog", () => {
     })
     expect(otherDeepseek?.id).toBe("deepseek-v4.1-flash-free")
     expect(otherDeepseek?.content).toBe(flashFile)
+
+    const nemotron = abliterated.resolveProfile("auto", {
+      providerID: "opencode",
+      modelID: "nemotron-3.5-super-vl-free",
+    })
+    expect(nemotron).toMatchObject({
+      id: "nemotron-3.5-super-vl-free",
+      name: "Nemotron 3.5 Super VL Free",
+      source: "catalog",
+      scope: "model",
+    })
+    expect(nemotron?.content).toBe(nemotronFile)
+    // The broad family token is intentionally absent: other Nemotron models
+    // must not resolve to the Super VL profile.
+    expect(
+      abliterated.resolveProfile("auto", { providerID: "opencode", modelID: "nemotron-3-ultra-free" }),
+    ).toBeUndefined()
 
     // The catalog has no universal set, so a model with no matching set has
     // no active profile.

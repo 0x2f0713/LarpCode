@@ -46,15 +46,14 @@ export function createComposerProjectControls(props: { draftId: string; worktree
 
   // Servers that are down or still connecting contribute nothing.
   const ready = createMemo(() =>
-    servers.list.filter(
+    servers.visible.filter(
       (connection) =>
-        !!ServerConnection.http(connection) &&
-        !isServerFailed(global.servers.health[ServerConnection.key(connection)]),
+        !!ServerConnection.http(connection) && !isServerFailed(global.servers.health[ServerConnection.key(connection)]),
     ),
   )
 
   const projects = createMemo(() => {
-    if (servers.list.length <= 1) return listed(projectServerCtx)
+    if (servers.visible.length <= 1) return listed(projectServerCtx)
 
     return ready().flatMap((connection) => {
       const ctx = global.serverCtx(ServerConnection.key(connection))
@@ -89,22 +88,22 @@ export function createComposerProjectControls(props: { draftId: string; worktree
       server: connection,
       location: ServerConnection.key(connection) === ServerConnection.key(projectServer()) ? location().ref : undefined,
       title,
-      onSelect: async (result) => {
+      onSelect: (result) => {
         const directory = Array.isArray(result) ? result[0] : result
 
         if (!directory) return
-        const project = await global.serverCtx(ServerConnection.key(connection))?.projects.add(directory)
-        selectProject(project?.worktree ?? directory, serverKey)
+        void global.serverCtx(ServerConnection.key(connection))?.projects.add(directory)
+        selectProject(directory, serverKey)
       },
     })
   }
 
   return createMemo<PromptProjectControls>(() => ({
     available: projects(),
-    servers: servers.list.length > 1 ? ready().map(promptServer) : undefined,
+    servers: servers.visible.length > 1 ? ready().map(promptServer) : undefined,
     directory: location().directory,
     projectID: location().current?.project.id,
-    server: servers.list.length > 1 ? ServerConnection.key(projectServer()) : undefined,
+    server: servers.visible.length > 1 ? ServerConnection.key(projectServer()) : undefined,
     select: selectProject,
     add: addProject,
   }))

@@ -2,10 +2,11 @@ import { useData } from "@/runtime/server/current"
 import { useServerSDK } from "@/runtime/server/client"
 import { normalizeProviderList } from "@/runtime/server/global-sync/utils"
 import { Iterable, pipe } from "effect"
-import { createEffect, createMemo, type Accessor } from "solid-js"
+import { createEffect, createMemo, onCleanup, type Accessor } from "solid-js"
 import type { ProviderListResponse } from "@/runtime/server/types"
 import { useIntegrations } from "./integrations"
 import { popularProviders } from "./order"
+import { retryCatalog } from "./retry"
 
 export { popularProviders } from "./order"
 
@@ -26,11 +27,16 @@ export function useProviders(directory: Accessor<string | undefined>) {
   createEffect(() => {
     if (sdk.connection.status() !== "connected") return
     const ref = location()
-    void (async () => {
-      if (!ref) await data.location.syncInfo()
-      const resolved = ref ?? data.location.default()
-      await Promise.all([data.location.provider.sync(resolved), data.location.model.sync(resolved)])
-    })().catch(() => undefined)
+    onCleanup(
+      retryCatalog({
+        connected: () => sdk.connection.status() === "connected",
+        load: async () => {
+          if (!ref) await data.location.syncInfo()
+          const resolved = ref ?? data.location.default()
+          await Promise.all([data.location.provider.sync(resolved), data.location.model.sync(resolved)])
+        },
+      }),
+    )
   })
   const integrations = useIntegrations(directory)
 
@@ -90,10 +96,7 @@ export function useProviders(directory: Accessor<string | undefined>) {
       if (integrations.list().some((integration) => integration.connections.length > 0)) return true
 
       return providers().connected.some(
-        (id) =>
-          id !== "opencode" &&
-          id !== "larpcode" &&
-          Object.keys(providers().all.get(id)?.models ?? {}).length > 0,
+        (id) => id !== "opencode" && Object.keys(providers().all.get(id)?.models ?? {}).length > 0,
       )
     },
     paid: () => {

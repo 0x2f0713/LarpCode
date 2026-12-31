@@ -19,8 +19,7 @@ import {
 } from "solid-js"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
-import { useData, useServer } from "@/runtime/server/current"
-import { requestResetLimits } from "@/larpcode-reset-request"
+import { useData } from "@/runtime/server/current"
 import { useUsageFormat } from "./format"
 import {
   type BudgetLabel,
@@ -39,13 +38,6 @@ import {
   type UsageDialogEffect,
   type UsageDialogEvent,
 } from "./machine"
-import {
-  selectUsageResetView,
-  startUsageReset,
-  transitionUsageReset,
-  type UsageResetEffect,
-  type UsageResetEvent,
-} from "./reset-machine"
 import "./dialog.css"
 
 /** The Usage dialog: the location's OpenCode Go allowance and Console budgets, refreshed when it opens. */
@@ -136,39 +128,44 @@ export function DialogUsage(props: {
     <Show
       when={ready()}
       fallback={
-        <UsageFrame location={props.location}>
-          <div class="flex min-h-[120px] items-center justify-center px-4 pb-4">
-            <Switch>
-              <Match when={view().status === "loading"}>
-                <Loader />
-              </Match>
-              <Match when={view().status === "failed"}>
-                <div class="flex flex-col items-center gap-3">
-                  <span class="text-[13px] leading-text-compact font-[440] tracking-[-0.04px] text-v2-text-text-muted">
-                    {language.t("usage.error")}
-                  </span>
-                  <Button variant="neutral" onClick={() => dispatch({ type: "retry" })}>
-                    {language.t("usage.retry")}
-                  </Button>
-                </div>
-              </Match>
-              <Match when={view().status === "signed-out"}>
+        <UsageFrame>
+          <Switch>
+            <Match when={view().status === "signed-out"}>
+              <div class="flex flex-col px-3 pb-3">
                 <Panel gap={8}>
-                  <Item>
-                    <Line class="font-[530] text-v2-text-text-base">{language.t("usage.signedOut.title")}</Line>
-                    <Line class="text-v2-text-text-muted">{language.t("usage.signedOut.body")}</Line>
-                  </Item>
+                  <Message
+                    title={language.t("usage.signedOut.title")}
+                    body={language.t("usage.signedOut.body")}
+                  />
                 </Panel>
-              </Match>
-            </Switch>
-          </div>
+              </div>
+            </Match>
+            <Match when={true}>
+              <div class="flex min-h-[120px] items-center justify-center px-4 pb-4">
+                <Switch>
+                  <Match when={view().status === "loading"}>
+                    <Loader />
+                  </Match>
+                  <Match when={view().status === "failed"}>
+                    <div class="flex flex-col items-center gap-3">
+                      <span class="text-[13px] leading-text-compact font-[440] tracking-[-0.04px] text-v2-text-text-muted">
+                        {language.t("usage.error")}
+                      </span>
+                      <Button variant="neutral" onClick={() => dispatch({ type: "retry" })}>
+                        {language.t("usage.retry")}
+                      </Button>
+                    </div>
+                  </Match>
+                </Switch>
+              </div>
+            </Match>
+          </Switch>
         </UsageFrame>
       }
     >
       {(info) => (
         <UsageDialogContent
           info={info()}
-          location={props.location}
           model={props.model}
           credits={props.credits}
           onSwitchModel={props.onSwitchModel}
@@ -181,8 +178,6 @@ export function DialogUsage(props: {
 /** The dialog for usage limits already loaded. */
 export function UsageDialogContent(props: {
   info: UsageLimitsInfo
-  /** The workspace whose cached limits and sessions a successful reset refreshes. */
-  location?: LocationRef
   model?: CurrentModel
   credits?: boolean
   onSwitchModel?: () => void
@@ -196,21 +191,6 @@ export function UsageDialogContent(props: {
 
   const vendors = (list: readonly string[]) =>
     new Intl.ListFormat(language.intl(), { style: "long", type: "conjunction" }).format(list)
-
-  const duration = (until: number) => {
-    const minutes = Math.max(1, Math.floor((until - Date.now()) / 60_000))
-
-    if (minutes >= 1_440)
-      return language.t("usage.duration.days", {
-        days: Math.floor(minutes / 1_440),
-        hours: Math.floor((minutes % 1_440) / 60),
-      })
-
-    if (minutes >= 60)
-      return language.t("usage.duration.hours", { hours: Math.floor(minutes / 60), minutes: minutes % 60 })
-
-    return language.t("usage.duration.minutes", { minutes })
-  }
 
   const label = (value: BudgetLabel): string => {
     if (value.kind === "all") return language.t("usage.budget.all")
@@ -333,7 +313,6 @@ export function UsageDialogContent(props: {
 
   return (
     <UsageFrame
-      location={props.location}
       footer={
         <>
           <span class="flex h-7 min-w-0 flex-1 items-center">
@@ -373,7 +352,7 @@ export function UsageDialogContent(props: {
                       <Divider />
                     </Show>
                     <GoItem row={row} used={language.t("usage.go.used", { percent: Math.round(row.percent) })}>
-                      {language.t("usage.go.resetsIn", { duration: duration(row.resetsAt) })}
+                      {language.t("usage.go.resetsIn", { duration: format.duration(row.resetsAt) })}
                     </GoItem>
                   </>
                 )}
@@ -387,12 +366,10 @@ export function UsageDialogContent(props: {
           when={view().budgets.length > 0}
           fallback={
             <Panel gap={8}>
-              <Item>
-                <Line class="font-[530] text-v2-text-text-base">{language.t("usage.empty.title")}</Line>
-                <Line class="text-v2-text-text-muted">
-                  {language.t("usage.empty.body", { workspace: workspace() })}
-                </Line>
-              </Item>
+              <Message
+                title={language.t("usage.empty.title")}
+                body={language.t("usage.empty.body", { workspace: workspace() })}
+              />
             </Panel>
           }
         >
@@ -454,86 +431,11 @@ export function UsageDialogContent(props: {
   )
 }
 
-function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element; location?: LocationRef }) {
+function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element }) {
   const language = useLanguage()
-  const server = useServer()
-  const data = useData()
-  const [resetState, setResetState] = createSignal(startUsageReset().state)
-  const resetView = createMemo(() => selectUsageResetView(resetState()))
-  let resetTimer: ReturnType<typeof setTimeout> | undefined
-
-  const dispatchReset = (event: UsageResetEvent) => {
-    const previous = untrack(resetState)
-    const next = transitionUsageReset(previous, event)
-
-    if (next.state !== previous) setResetState(next.state)
-    next.effects.forEach(runReset)
-  }
-
-  const runReset = (effect: UsageResetEffect) => {
-    if (effect.type === "failure.timer.stop") {
-      clearTimeout(resetTimer)
-      resetTimer = undefined
-      return
-    }
-
-    if (effect.type === "failure.timer.start") {
-      clearTimeout(resetTimer)
-      resetTimer = setTimeout(
-        () => dispatchReset({ type: "failure.dwelled", attempt: effect.attempt }),
-        effect.timeoutMs,
-      )
-      return
-    }
-
-    if (effect.type === "refresh") {
-      const location = untrack(() => props.location)
-      if (location) {
-        data.location.usage.invalidate(location)
-        void data.location.usage.sync(location).catch(() => undefined)
-      }
-      for (const session of data.session.list()) {
-        data.session.invalidate(session.id)
-        void data.session.sync(session.id).catch(() => undefined)
-      }
-      return
-    }
-
-    // A plugin-contributed server re-resolves its endpoint through the
-    // plugin and carries no http base here, so there is no loopback reset
-    // endpoint to call.
-    const conn = server.conn
-    if (!("http" in conn) || !conn.http?.url) {
-      dispatchReset({ type: "reset.failed", attempt: effect.attempt })
-      return
-    }
-    // No `credentials: "include"`: Electron's main process injects the
-    // sidecar Authorization header for every renderer→loopback request
-    // (see packages/desktop/src/main/windows/security.ts), and adding
-    // credentials here forces a CORS preflight the server does not allow.
-    // requestResetLimits adds the explicit Basic header for other runtimes.
-    const url = conn.http.url
-    const password = conn.http.password
-    requestResetLimits(url, password).then(
-      () => dispatchReset({ type: "reset.succeeded", attempt: effect.attempt }),
-      () => dispatchReset({ type: "reset.failed", attempt: effect.attempt }),
-    )
-  }
-
-  const resetLimits = () => {
-    const conn = server.conn
-    const supported = "http" in conn && Boolean(conn.http?.url)
-    dispatchReset({ type: "reset.requested", supported })
-  }
-
-  onCleanup(() => {
-    dispatchReset({ type: "disposed" })
-    clearTimeout(resetTimer)
-    resetTimer = undefined
-  })
 
   return (
-    <Dialog fit containerClass="w-[min(calc(100vw-32px),512px)]!">
+    <Dialog fit>
       <div data-component="usage-dialog" class="flex flex-col self-stretch">
         <DialogHeader>
           <DialogTitleGroup title={language.t("usage.title")} />
@@ -541,18 +443,9 @@ function UsageFrame(props: { children: JSX.Element; footer?: JSX.Element; locati
         <DialogBody>
           <div class="flex flex-col gap-4">{props.children}</div>
         </DialogBody>
-        <DialogFooter>
-          <Show when={props.footer}>{props.footer}</Show>
-          <Button
-            variant="ghost"
-            class="text-v2-text-text-muted!"
-            onClick={resetLimits}
-            disabled={resetView().disabled}
-            title={language.t("usage.reset.tooltip")}
-          >
-            {language.t(resetView().labelKey)}
-          </Button>
-        </DialogFooter>
+        <Show when={props.footer}>
+          <DialogFooter>{props.footer}</DialogFooter>
+        </Show>
       </div>
     </Dialog>
   )
@@ -589,6 +482,17 @@ function Panel(props: { gap?: 8 | 16; children: JSX.Element }) {
 
 function Item(props: { children: JSX.Element }) {
   return <div class="flex flex-col gap-4 self-stretch px-4">{props.children}</div>
+}
+
+function Message(props: { title: string; body: string }) {
+  return (
+    <div class="flex flex-col gap-1 self-stretch px-4">
+      <Line class="font-[530] text-v2-text-text-base">{props.title}</Line>
+      <p class="m-0 text-[13px] leading-text-base font-[440] tracking-[-0.04px] text-v2-text-text-muted">
+        {props.body}
+      </p>
+    </div>
+  )
 }
 
 function Divider() {
@@ -638,7 +542,7 @@ function Spend(props: { status: string; reached: boolean; children: JSX.Element 
   )
 }
 
-function Track(props: { fill: number; reached: boolean }) {
+export function Track(props: { fill: number; reached: boolean }) {
   return (
     <div class="flex h-2 items-center self-stretch overflow-hidden rounded-[2px] bg-v2-background-bg-layer-03">
       <div
