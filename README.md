@@ -462,7 +462,7 @@ You need [Bun](https://bun.sh) and, for the installer, Inno Setup 6.
 
 ```bash
 bun install
-bun run --cwd packages/cli build
+OPENCODE_VERSION="$(cat VERSION)" LARPCODE_DESKTOP_DISTRIBUTION=1 bun run --cwd packages/cli build
 bun run --cwd packages/desktop build
 bun run script/fetch-installer-deps.ts
 bun run script/fetch-electron.ts
@@ -527,7 +527,7 @@ To build one locally:
 ```bash
 bun install --frozen-lockfile
 bun run script/fetch-installer-deps.ts --target=linux-x64 # linux-arm64, darwin-arm64 or darwin-x64
-OPENCODE_VERSION="$(cat VERSION)" LARPCODE_DESKTOP_DISTRIBUTION=1 LARPCODE_CLI_DISTRIBUTION=1 \
+OPENCODE_VERSION="$(cat VERSION)" LARPCODE_DESKTOP_DISTRIBUTION=1 \
   bun run packages/cli/script/build.ts --single --skip-install
 bun run --cwd packages/desktop build
 bun run --cwd packages/desktop pack # writes dist/desktop/

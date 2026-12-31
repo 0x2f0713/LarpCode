@@ -117,7 +117,6 @@ jobs:
       - name: Build bundled CLI
         env:
           LARPCODE_DESKTOP_DISTRIBUTION: "1"
-          LARPCODE_CLI_DISTRIBUTION: "1"
         run: bun run packages/cli/script/build.ts --single --skip-install
 
       - name: Build desktop app
