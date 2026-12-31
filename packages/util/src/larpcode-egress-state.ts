@@ -16,7 +16,6 @@ export type RouteReason =
   | "selected"
   | "loopback"
   | "private"
-  | "no_proxy"
   | "tor-host"
   | "not-tor-host"
   | "not-ready"

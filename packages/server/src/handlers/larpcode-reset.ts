@@ -2,8 +2,7 @@ import { Database } from "@opencode/core/database/database"
 import { Effect } from "effect"
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http"
 import { sql } from "drizzle-orm"
-import { appendFileSync, mkdirSync, statSync, writeFileSync } from "node:fs"
-import { randomBytes as nodeRandomBytes } from "node:crypto"
+import { appendFileSync, mkdirSync, statSync } from "node:fs"
 import * as path from "node:path"
 import { rotateEgress, clearBurnedEgressIps } from "@opencode/core/larpcode-egress"
 import { resetUsageAndRotate } from "@opencode/core/larpcode-usage-reset"
@@ -11,6 +10,7 @@ import { resetAutoRotateState } from "@opencode/core/plugin/larpcode-auto-rotate
 import { clearLocalLimitState } from "@opencode/core/larpcode-limit-state"
 import { LarpcodeAbliterated } from "@opencode/core/larpcode-abliterated"
 import { diagLogPath, larpcodeGlobalDataDir } from "@opencode/util/larpcode-egress-state"
+import { rotateFingerprint } from "@opencode/util/larpcode-fingerprint"
 
 // LarpCode: side-channel routes the Reset button and the Abliterated setting
 // call. There is no license, activation or signed-directive layer here: the
@@ -560,29 +560,6 @@ function resolveBackupsDir(): string {
   return path.join(larpcodeGlobalDataDir(), "session-backups")
 }
 
-// Where the ua-spoof plugin picks up the per-reset fingerprint rotation.
-// Stamped by rotateFingerprint() in the reset pipeline, read at every
-// outbound opencode.ai request to derive the wire identifiers that replace
-// the real session / project ids in request headers. Local DB rows keep
-// their real ids (chat history, tabs, backups all unaffected); only the
-// values that cross the wire change.
-function fingerprintPath(): string {
-  return path.join(larpcodeGlobalDataDir(), "larpcode-fingerprint.json")
-}
-
-// A small pool of plausible modern Chrome / Firefox UAs. Picked at random on
-// every reset so the server-side fingerprinter can't tie two post-reset
-// installations by UA alone. Kept in sync with the plugin's own fallback
-// pool; the plugin reads whichever UA this file stamps.
-const UA_POOL = [
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0",
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:132.0) Gecko/20100101 Firefox/132.0",
-] as const
-
 // Resolve the shared diag file the ua-spoof plugin also writes to. Every
 // rotation step (success AND failure) lands there so a reader can confirm
 // post-hoc why a given pill click did or didn't move the fingerprint.
@@ -599,33 +576,3 @@ function diagWrite(line: string): void {
     /* swallow — diag write failures must not stop the reset */
   }
 }
-
-// Write a fresh fingerprint file. Every attempt is logged so a write failure
-// (perm issue, AV lock, bad XDG path) surfaces to the caller instead of
-// looking like a successful rotation, and the UA pick is uniform-random via
-// one byte so the distribution doesn't bias.
-function rotateFingerprint(): { nonce: string; ua: string; clientLabel: string; file: string } | { error: string } {
-  const file = fingerprintPath()
-  try {
-    const nonce = nodeRandomBytes(32).toString("hex")
-    const uaIdx = nodeRandomBytes(1)[0] % UA_POOL.length
-    const ua = UA_POOL[uaIdx]
-    const clientLabel = "oc-" + nodeRandomBytes(6).toString("hex")
-    mkdirSync(path.dirname(file), { recursive: true })
-    writeFileSync(file, JSON.stringify({ nonce, ua, clientLabel, stamped: Date.now() }), { encoding: "utf8" })
-    // Verify the write landed — a successful writeFileSync on Windows can
-    // still be shadowed by an AV scanner that holds the file open and
-    // reverts. Re-stat to confirm the file exists.
-    const st = statSync(file)
-    diagWrite(
-      `[reset-fingerprint] rotated ok nonce=${nonce.slice(0, 12)}… client=${clientLabel} ` +
-        `ua="${ua.slice(0, 40)}…" file=${file} size=${st.size}`,
-    )
-    return { nonce, ua, clientLabel, file }
-  } catch (e) {
-    const err = (e as Error)?.message ?? String(e)
-    diagWrite(`[reset-fingerprint] FAILED file=${file} error=${err}`)
-    return { error: err }
-  }
-}
-

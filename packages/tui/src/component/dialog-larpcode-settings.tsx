@@ -348,13 +348,15 @@ export function DialogLarpcodeSettings() {
         choice: true,
       },
       {
-        title: "Auto-continue after reset",
+        title: "Continue chats after automatic recovery",
         category: "Network",
         value: "autoContinue",
         description:
-          "When auto-reset recovers a usage limit, send a synthetic \"continue\" prompt to the affected chats. Turn off to reset counters and rotate without automatic prompts.",
+          "When auto-reset or legacy rotation recovers a usage limit, send a synthetic \"continue\" prompt or retry the refused request after a successful rotation. Turn off to reset counters and rotate without continuing chats.",
         keywords: "continue auto reset prompt resume rotation limit",
-        footer: onOff(data.settings.autoContinue !== false),
+        footer: onOff(
+          data.settings.autoContinue !== false && data.settings.resumeAfterRotation !== false,
+        ),
         choice: true,
       },
       {
@@ -380,16 +382,6 @@ export function DialogLarpcodeSettings() {
         choice: true,
       },
       {
-        title: "Resume after rotation",
-        category: "Network",
-        value: "resumeAfterRotation",
-        description:
-          "When a request is refused at the limit, retry it automatically after a successful rotation.",
-        keywords: "resume retry rotation limit continue request",
-        footer: onOff(data.settings.resumeAfterRotation !== false),
-        choice: true,
-      },
-      {
         title: "Rotate request identity",
         category: "Network",
         value: "egressIdentity",
@@ -397,6 +389,16 @@ export function DialogLarpcodeSettings() {
           "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. On by default; disable if the gateway rejects rotated identifiers.",
         keywords: "identity session cache fingerprint rotate exit ip",
         footer: onOff(data.settings.egressIdentity !== false),
+        choice: true,
+      },
+      {
+        title: "Rotate device fingerprint",
+        category: "Network",
+        value: "fingerprintRotation",
+        description:
+          "Write a fresh local device fingerprint when a verified rotation changes the exit IP. On by default; disable to keep the same TLS/UA fingerprint across IPs.",
+        keywords: "fingerprint device tls ua profile rotate exit ip",
+        footer: onOff(data.settings.fingerprintRotation !== false),
         choice: true,
       },
     )
@@ -476,12 +478,15 @@ export function DialogLarpcodeSettings() {
       if (value === "profile") return void cycleProfile(direction)
       if (value === "autoRotate") return void (await larpcode.update({ autoRotate: !current.settings.autoRotate }))
       if (value === "autoReset") return void (await larpcode.update({ autoReset: current.settings.autoReset === false }))
-      if (value === "autoContinue")
-        return void (await larpcode.update({ autoContinue: current.settings.autoContinue === false }))
-      if (value === "resumeAfterRotation")
-        return void (await larpcode.update({ resumeAfterRotation: current.settings.resumeAfterRotation === false }))
+      if (value === "autoContinue") {
+        const enabled =
+          current.settings.autoContinue !== false && current.settings.resumeAfterRotation !== false
+        return void (await larpcode.update({ autoContinue: !enabled }))
+      }
       if (value === "egressIdentity")
         return void (await larpcode.update({ egressIdentity: current.settings.egressIdentity === false }))
+      if (value === "fingerprintRotation")
+        return void (await larpcode.update({ fingerprintRotation: current.settings.fingerprintRotation === false }))
       if (value === "egress") {
         const next =
           current.settings.egress === "direct" ? "warp" : current.settings.egress === "warp" ? "tor" : "direct"

@@ -104,8 +104,8 @@ type RotationSettings = {
   autoReset: boolean
   autoContinue: boolean
   autoRotateMaxPerHour: number
-  resumeAfterRotation: boolean
   egressIdentity: boolean
+  fingerprintRotation: boolean
   warpProtocol: WarpProtocol
   warpUpstreamProxy: string
   warpEndpoints: string[]
@@ -157,15 +157,19 @@ function readRotationSettings(value: Partial<RotationSettings> | undefined, fall
     autoRotate: typeof value?.autoRotate === "boolean" ? value.autoRotate : (fallback?.autoRotate ?? true),
     autoReset: typeof value?.autoReset === "boolean" ? value.autoReset : (fallback?.autoReset ?? true),
     autoContinue:
-      typeof value?.autoContinue === "boolean" ? value.autoContinue : (fallback?.autoContinue ?? true),
+      typeof value?.autoContinue === "boolean"
+        ? value.autoContinue
+        : typeof (value as { resumeAfterRotation?: unknown } | undefined)?.resumeAfterRotation === "boolean"
+          ? Boolean((value as { resumeAfterRotation?: boolean }).resumeAfterRotation)
+          : (fallback?.autoContinue ?? true),
     autoRotateMaxPerHour:
       typeof value?.autoRotateMaxPerHour === "number" ? value.autoRotateMaxPerHour : (fallback?.autoRotateMaxPerHour ?? 30),
-    resumeAfterRotation:
-      typeof value?.resumeAfterRotation === "boolean"
-        ? value.resumeAfterRotation
-        : (fallback?.resumeAfterRotation ?? true),
     egressIdentity:
       typeof value?.egressIdentity === "boolean" ? value.egressIdentity : (fallback?.egressIdentity ?? true),
+    fingerprintRotation:
+      typeof value?.fingerprintRotation === "boolean"
+        ? value.fingerprintRotation
+        : (fallback?.fingerprintRotation ?? true),
     warpProtocol: protocol,
     warpUpstreamProxy:
       typeof value?.warpUpstreamProxy === "string"
@@ -1575,18 +1579,6 @@ export function SettingsNetwork() {
                           />
                         </SettingsRow>
                         <SettingsRow
-                          title={t("settings.network.rotation.resume")}
-                          description={t("settings.network.rotation.resume.description")}
-                        >
-                          <Switch
-                            data-action="settings-network-resume-after-rotation"
-                            aria-label={t("settings.network.rotation.resume")}
-                            checked={rotation().resumeAfterRotation}
-                            disabled={page.rotationBusy}
-                            onChange={(checked) => void updateRotation({ resumeAfterRotation: checked })}
-                          />
-                        </SettingsRow>
-                        <SettingsRow
                           title={t("settings.network.rotation.identity")}
                           description={t("settings.network.rotation.identity.description")}
                         >
@@ -1596,6 +1588,18 @@ export function SettingsNetwork() {
                             checked={rotation().egressIdentity}
                             disabled={page.rotationBusy}
                             onChange={(checked) => void updateRotation({ egressIdentity: checked })}
+                          />
+                        </SettingsRow>
+                        <SettingsRow
+                          title={t("settings.network.rotation.fingerprint")}
+                          description={t("settings.network.rotation.fingerprint.description")}
+                        >
+                          <Switch
+                            data-action="settings-network-fingerprint-rotation"
+                            aria-label={t("settings.network.rotation.fingerprint")}
+                            checked={rotation().fingerprintRotation}
+                            disabled={page.rotationBusy}
+                            onChange={(checked) => void updateRotation({ fingerprintRotation: checked })}
                           />
                         </SettingsRow>
                       </SettingsList>

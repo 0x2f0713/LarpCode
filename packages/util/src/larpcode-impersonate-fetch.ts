@@ -32,10 +32,11 @@ export * as LarpcodeImpersonateFetch from "./larpcode-impersonate-fetch.js"
 
 import { spawn } from "node:child_process"
 import { appendFileSync, mkdirSync } from "node:fs"
-import { dirname as pathDirname, join as pathJoin } from "node:path"
+import { dirname as pathDirname } from "node:path"
 import { resolveDependency } from "./larpcode-dependencies.js"
 import { withoutProxyEnv } from "./larpcode-egress-env.js"
-import { diagLogPath, larpcodeGlobalDataDir } from "./larpcode-egress-state.js"
+import { diagLogPath } from "./larpcode-egress-state.js"
+import { readFingerprint } from "./larpcode-fingerprint.js"
 
 
 function currentDiagPath(): string {
@@ -144,26 +145,38 @@ function pickProfile(seed: string): Profile {
 // nonce + ua + clientLabel in larpcode-fingerprint.json, we use the nonce
 // as our profile-selection seed so the TLS layer rotates together with the
 // application-level identity.
+let _fallbackNonce: string | undefined
 function activeNonce(): string {
-  try {
-    const fp = pathJoin(larpcodeGlobalDataDir(), "larpcode-fingerprint.json")
-    const raw = require("node:fs").readFileSync(fp, "utf8") as string
-    const parsed = JSON.parse(raw) as { nonce?: string }
-    if (typeof parsed.nonce === "string" && parsed.nonce.length >= 16) return parsed.nonce
-  } catch {
-    /* fall through */
-  }
-  // Fallback: boot timestamp as a weak seed.
-  return String(Date.now())
+  const nonce = readFingerprint()?.nonce
+  if (typeof nonce === "string" && nonce.length >= 16) return nonce
+  // Fallback: one stable in-process seed so a missing file never flips the
+  // TLS profile on every request.
+  _fallbackNonce ??= String(Date.now())
+  return _fallbackNonce
 }
 
 let _activeProfile: Profile | null = null
+let _activeProfileNonce: string | null = null
 function currentProfile(): Profile {
-  if (!_activeProfile) {
-    _activeProfile = pickProfile(activeNonce())
-    diag(`[impersonate] profile selected: ${_activeProfile}`)
+  const nonce = activeNonce()
+  if (!_activeProfile || _activeProfileNonce !== nonce) {
+    _activeProfile = pickProfile(nonce)
+    _activeProfileNonce = nonce
+    diag(`[impersonate] profile selected: ${_activeProfile} nonce=${nonce.slice(0, 12)}`)
   }
   return _activeProfile
+}
+
+/** Current TLS profile derived from the live fingerprint nonce (re-read per request). */
+export function currentImpersonateProfile(): Profile {
+  return currentProfile()
+}
+
+/** Test seam: forget the cached nonce/profile pair. */
+export function _resetImpersonateProfileForTests(): void {
+  _activeProfile = null
+  _activeProfileNonce = null
+  _fallbackNonce = undefined
 }
 
 // v11: bearer token derived from the fingerprint nonce. The bearer rewrite was

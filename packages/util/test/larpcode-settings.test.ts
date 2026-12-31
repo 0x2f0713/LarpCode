@@ -12,7 +12,9 @@ const envKeys = [
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_RESET",
   "LARPCODE_AUTO_CONTINUE",
+  "LARPCODE_RESUME_AFTER_ROTATION",
   "LARPCODE_EGRESS_IDENTITY",
+  "LARPCODE_FINGERPRINT_ROTATION",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
   "LARPCODE_TOR_BRIDGES",
   "LARPCODE_TOR_BRIDGES_FILE",
@@ -68,6 +70,7 @@ describe("LarpCode settings", () => {
       warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: true,
+      fingerprintRotation: true,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
       torBridges: [],
@@ -111,6 +114,20 @@ describe("LarpCode settings", () => {
     expect(settings.resolved().autoContinue).toBe(false)
   })
 
+  test("resumeAfterRotation stays a legacy alias for autoContinue", () => {
+    writeSettings({ resumeAfterRotation: false })
+    expect(settings.resolved()).toMatchObject({ autoContinue: false, resumeAfterRotation: false })
+    // Writing migrates the legacy key to the canonical name.
+    expect(settings.set({ egress: "warp" })).toMatchObject({ autoContinue: false })
+    expect(readSettings()).toEqual({ autoContinue: false, egress: "warp", forceTor: false })
+    expect(settings.set({ resumeAfterRotation: true })).toMatchObject({ autoContinue: true })
+    expect(readSettings()).toEqual({ autoContinue: true, egress: "warp", forceTor: false })
+    delete process.env.LARPCODE_RESUME_AFTER_ROTATION
+    process.env.LARPCODE_AUTO_CONTINUE = "0"
+    process.env.LARPCODE_RESUME_AFTER_ROTATION = "1"
+    expect(settings.resolved().autoContinue).toBe(false)
+  })
+
   test("egressIdentity defaults on and can be disabled by file or environment", () => {
     expect(settings.resolved().egressIdentity).toBe(true)
     expect(settings.set({ egressIdentity: false })).toMatchObject({ egressIdentity: false })
@@ -120,6 +137,17 @@ describe("LarpCode settings", () => {
     expect(settings.resolved().egressIdentity).toBe(true)
     process.env.LARPCODE_EGRESS_IDENTITY = "0"
     expect(settings.resolved().egressIdentity).toBe(false)
+  })
+
+  test("fingerprintRotation defaults on and can be disabled by file or environment", () => {
+    expect(settings.resolved().fingerprintRotation).toBe(true)
+    expect(settings.set({ fingerprintRotation: false })).toMatchObject({ fingerprintRotation: false })
+    expect(readSettings()).toEqual({ fingerprintRotation: false })
+    expect(settings.resolved().fingerprintRotation).toBe(false)
+    process.env.LARPCODE_FINGERPRINT_ROTATION = "1"
+    expect(settings.resolved().fingerprintRotation).toBe(true)
+    process.env.LARPCODE_FINGERPRINT_ROTATION = "0"
+    expect(settings.resolved().fingerprintRotation).toBe(false)
   })
 
   test("ignores a legacy fallback key on read and drops it on the next write", () => {
@@ -197,6 +225,7 @@ describe("LarpCode settings", () => {
       warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: true,
+      fingerprintRotation: true,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
       torBridges: [],
@@ -224,6 +253,7 @@ describe("LarpCode settings", () => {
     process.env.LARPCODE_AUTO_RESET = "sometimes"
     process.env.LARPCODE_AUTO_CONTINUE = "sometimes"
     process.env.LARPCODE_EGRESS_IDENTITY = "sometimes"
+    process.env.LARPCODE_FINGERPRINT_ROTATION = "sometimes"
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "not-a-number"
     expect(settings.resolved()).toEqual({
       autoRotate: true,
@@ -235,6 +265,7 @@ describe("LarpCode settings", () => {
       warpProtocol: "masque",
       resumeAfterRotation: true,
       egressIdentity: true,
+      fingerprintRotation: true,
       autoJbCatalogUrl: "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json",
       autoJbCatalogTtlHours: 6,
       torBridges: [],

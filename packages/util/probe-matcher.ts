@@ -1,9 +1,9 @@
 import { matchesNoProxy } from "./src/larpcode-egress-router.js"
-const net = require("node:net")
+import net from "node:net"
 let connects = 0
 const tcp = net.createServer((socket) => {
   let data = ""
-  socket.on("data", (chunk) => {
+  socket.on("data", (chunk: Buffer) => {
     data += chunk.toString()
     if (data.includes("\r\n\r\n")) { connects++; socket.end("HTTP/1.1 200 Connection Established\r\n\r\n") }
   })
@@ -43,10 +43,8 @@ for (const [url, entry, label] of cases) {
   let bunBypass = false
   try {
     await fetch(url, { proxy: proxyUrl, signal: AbortSignal.timeout(2500) } as any)
-  } catch (e) {
-    const msg = (e as Error).message
+  } catch {
     if (connects === 0) bunBypass = true
-    // console.log(label, msg)
   }
   const host = new URL(url).hostname
   const portStr = new URL(url).port || (new URL(url).protocol === "https:" ? "443" : "80")

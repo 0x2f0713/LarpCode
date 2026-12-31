@@ -20,6 +20,42 @@ export function withoutProxyEnv(env: Record<string, string | undefined> = proces
   return result
 }
 
+function isNoProxyKey(key: string): boolean {
+  return key.toUpperCase() === "NO_PROXY"
+}
+
+/**
+ * Run a synchronous callback with every spelling of `NO_PROXY` / `no_proxy`
+ * removed from the environment, then restore the original definitions
+ * exactly in `finally`.
+ *
+ * Bun's fetch (and WebSocket) consult ambient `NO_PROXY` even when an explicit
+ * `proxy` option is supplied: a matching entry makes the runtime skip the
+ * explicit proxy and attempt a direct connection instead - a tunnel leak.
+ * Tunnel dispatch masks the variable for the synchronous call only so
+ * concurrent direct-mode requests still see the user's environment.
+ */
+export function withNoProxyCleared<T>(
+  fn: () => T,
+  env: Record<string, string | undefined> = process.env,
+): T {
+  const saved: Array<[string, string]> = []
+  for (const key of Object.keys(env)) {
+    if (!isNoProxyKey(key)) continue
+    const value = env[key]
+    if (typeof value === "string") saved.push([key, value])
+    delete env[key]
+  }
+  try {
+    return fn()
+  } finally {
+    for (const key of Object.keys(env)) {
+      if (isNoProxyKey(key)) delete env[key]
+    }
+    for (const [key, value] of saved) env[key] = value
+  }
+}
+
 /**
  * Registration-only environment for `wgcf register` / `usque register`. The
  * tunnel children stay on `withoutProxyEnv`; only the one-shot registration

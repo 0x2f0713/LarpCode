@@ -618,6 +618,36 @@ describe("MASQUE cancellation and registration failure preservation", () => {
     }
   }, 15_000)
 
+  test("rotateMasque skipFreshRegistration avoids registration during a persisted backoff", async () => {
+    const owner = "rotate-skip-fresh-backoff"
+    const dir = warpStateDir(owner)
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.mkdirSync(dir, { recursive: true })
+    const usque = path.join(dir, "usque.exe")
+    fs.writeFileSync(usque, "not an executable")
+    process.env.LARPCODE_USQUE_BIN = usque
+    const backoffPath = path.join(dir, "registration-backoff.json")
+    fs.writeFileSync(
+      backoffPath,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    const outcome = await rotateMasque({
+      owner,
+      skipDependencies: true,
+      ipBefore: "203.0.113.5",
+      skipFreshRegistration: true,
+    })
+    expect(outcome.status).toBe("failed")
+    if (outcome.status !== "failed") throw new Error("expected failed outcome")
+    expect(outcome.step).toBe("register")
+    expect(outcome.retryAfterMs).toBeGreaterThan(0)
+    expect(outcome.error).toContain("cooling down")
+    expect(outcome.steps.some((line) => line.includes("fresh registration skipped"))).toBe(true)
+    expect(outcome.steps).not.toContain("register fresh usque identity")
+    expect(outcome.error).not.toContain("usque register failed")
+  }, 15_000)
+
   test("rotateMasque keeps the live tunnel, pid record, and stable configs when fresh registration fails", async () => {
     const owner = "rotate-register-fail"
     const dir = warpStateDir(owner)

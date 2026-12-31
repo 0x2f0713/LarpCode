@@ -234,18 +234,22 @@ describe("LarpCode auto-rotate plugin", () => {
     expect(history.burnedIps()).toHaveLength(0)
   })
 
-  test("does not rotate or burn when WARP mode routes the request Direct via NO_PROXY", async () => {
+  test("still rotates and burns when NO_PROXY names the host in WARP mode", async () => {
     process.env.LARPCODE_EGRESS = "warp"
     process.env.LARPCODE_AUTO_ROTATE_MAX_PER_HOUR = "1"
     process.env.NO_PROXY = "opencode.ai"
-    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    state.setEgressSnapshot({
+      mode: "warp",
+      phase: "ready",
+      exitIp: "203.0.113.5",
+      warp: { httpUrl: "http://127.0.0.1:41001", exitIp: "203.0.113.5" },
+    })
     writeFullCap()
 
     await runResponse("https://opencode.ai/v1", 429, "FreeUsageLimitError")
     await new Promise((resolve) => setTimeout(resolve, 40))
-    expect(state.getEgressSnapshot().lastRotation).toBeUndefined()
     expect(rotation.rotationTimestamps()).toHaveLength(1)
-    expect(history.burnedIps()).toHaveLength(0)
+    expect(history.isBurnedIp("203.0.113.5")).toBe(true)
   })
 
   test("ignores probe sessions by id prefix", async () => {

@@ -671,6 +671,60 @@ describe("egress startup gate", () => {
 })
 
 describe("egress rotation", () => {
+  test("rotates the device fingerprint only when a verified rotation changes the exit epoch", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    const { fingerprintPath } = await import("@opencode/util/larpcode-fingerprint")
+    fs.rmSync(fingerprintPath(), { force: true })
+    const tunnel = {
+      dir: root,
+      configPath: path.join(root, "wireproxy.conf"),
+      pidFile: path.join(root, "wireproxy.pid"),
+      logPath: path.join(root, "wireproxy.log"),
+      httpPort: 41101,
+      socksPort: 41102,
+      healthPort: 41103,
+      username: "u",
+      password: "p",
+      httpUrl: "http://u:p@127.0.0.1:41101",
+      socksUrl: "socks5://u:p@127.0.0.1:41102",
+      exitIp: "203.0.113.9",
+    }
+    let nextIp = "203.0.113.9"
+    service._resetEgressServiceForTests({
+      rotateWarp: (async () => ({
+        status: "rotated",
+        ip_before: "203.0.113.5",
+        ip_after: nextIp,
+        steps: [],
+        tunnel: { ...tunnel, exitIp: nextIp },
+      })) as never,
+    })
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+
+    const first = await service.rotateEgress(undefined, { manual: true })
+    expect(first.status).toBe("rotated")
+    const written = JSON.parse(fs.readFileSync(fingerprintPath(), "utf8")) as { nonce: string }
+    expect(written.nonce).toHaveLength(64)
+
+    // Same canonical exit keeps the fingerprint stable.
+    const second = await service.rotateEgress(undefined, { manual: true })
+    expect(second.status).toBe("rotated")
+    expect((JSON.parse(fs.readFileSync(fingerprintPath(), "utf8")) as { nonce: string }).nonce).toBe(written.nonce)
+
+    // Opt-out leaves the fingerprint untouched even on a new exit.
+    nextIp = "203.0.113.10"
+    process.env.LARPCODE_FINGERPRINT_ROTATION = "0"
+    try {
+      const third = await service.rotateEgress(undefined, { manual: true })
+      expect(third.status).toBe("rotated")
+      expect((JSON.parse(fs.readFileSync(fingerprintPath(), "utf8")) as { nonce: string }).nonce).toBe(written.nonce)
+    } finally {
+      delete process.env.LARPCODE_FINGERPRINT_ROTATION
+      fs.rmSync(fingerprintPath(), { force: true })
+    }
+  })
+
   test("Direct has no tunnel to rotate and consumes no cap", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     const outcome = await service.rotateEgress()
@@ -804,6 +858,179 @@ describe("egress rotation", () => {
         exitIp: "203.0.113.5",
         lastRotation: { status: "failed", ipBefore: "203.0.113.5", ipAfter: null },
       })
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("automatic recovery bypasses WARP registration backoff once without fresh registration", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    const now = Date.now()
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: now, until: now + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    const calls: any[] = []
+    service._resetEgressServiceForTests({
+      rotateWarp: async (options: any) => {
+        calls.push(options)
+        return {
+          status: "rotated",
+          ip_before: "203.0.113.5",
+          ip_after: "203.0.113.6",
+          steps: ["rotate wgcf device key"],
+          tunnel: {
+            dir: root,
+            configPath: path.join(root, "wireproxy.conf"),
+            pidFile: path.join(root, "wireproxy.pid"),
+            logPath: path.join(root, "wireproxy.log"),
+            httpPort: 41001,
+            socksPort: 41002,
+            healthPort: 41003,
+            username: "u",
+            password: "p",
+            httpUrl: "http://u:p@127.0.0.1:41001",
+            socksUrl: "socks5://u:p@127.0.0.1:41002",
+            exitIp: "203.0.113.6",
+          },
+        }
+      },
+    })
+    try {
+      const outcome = await service.rotateEgress(undefined, { recovery: true })
+      expect(outcome.status).toBe("rotated")
+      expect(outcome.steps.some((step) => step.includes("registration_cooldown bypass=recovery"))).toBe(true)
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject({ skipFreshRegistration: true })
+
+      // The same cooldown window allows only one recovery bypass.
+      const second = await service.rotateEgress(undefined, { recovery: true })
+      expect(second).toMatchObject({
+        status: "failed",
+        mode: "warp",
+        step: "register",
+      })
+      expect(second.retryAfterMs).toBeGreaterThan(0)
+      expect(calls).toHaveLength(1)
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("manual WARP rotation still honors registration backoff during recovery", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    let calls = 0
+    service._resetEgressServiceForTests({
+      rotateWarp: async () => {
+        calls += 1
+        throw new Error("manual rotation must not bypass backoff")
+      },
+    })
+    try {
+      const outcome = await service.rotateEgress(undefined, { manual: true })
+      expect(outcome).toMatchObject({ status: "failed", mode: "warp", step: "register" })
+      expect(outcome.error).toContain("wgcf register is cooling down")
+      expect(calls).toBe(0)
+    } finally {
+      fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
+        recursive: true,
+        force: true,
+      })
+    }
+  })
+
+  test("recovery bypass is not consumed when the hourly cap blocks the attempt", async () => {
+    process.env.LARPCODE_EGRESS = "warp"
+    process.env.LARPCODE_WARP_PROTOCOL = "wireguard"
+    state.setEgressSnapshot({ mode: "warp", phase: "ready", exitIp: "203.0.113.5" })
+    const backoffFile = path.join(
+      root,
+      "opencode",
+      "larpcode",
+      "egress",
+      service.egressOwner(),
+      "warp",
+      "registration-backoff.json",
+    )
+    fs.mkdirSync(path.dirname(backoffFile), { recursive: true })
+    fs.writeFileSync(
+      backoffFile,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    writeFullRotationCap(30)
+    const calls: any[] = []
+    service._resetEgressServiceForTests({
+      rotateWarp: async (options: any) => {
+        calls.push(options)
+        return {
+          status: "rotated",
+          ip_before: "203.0.113.5",
+          ip_after: "203.0.113.6",
+          steps: [],
+          tunnel: {
+            dir: root,
+            configPath: path.join(root, "wireproxy.conf"),
+            pidFile: path.join(root, "wireproxy.pid"),
+            logPath: path.join(root, "wireproxy.log"),
+            httpPort: 41001,
+            socksPort: 41002,
+            healthPort: 41003,
+            username: "u",
+            password: "p",
+            httpUrl: "http://u:p@127.0.0.1:41001",
+            socksUrl: "socks5://u:p@127.0.0.1:41002",
+            exitIp: "203.0.113.6",
+          },
+        }
+      },
+    })
+    try {
+      const capped = await service.rotateEgress(undefined, { recovery: true })
+      expect(capped).toMatchObject({ status: "failed", mode: "warp", step: "rate-limit" })
+      expect(calls).toHaveLength(0)
+
+      rotation.resetRotationLimit()
+      const retried = await service.rotateEgress(undefined, { recovery: true })
+      expect(retried.status).toBe("rotated")
+      expect(calls).toHaveLength(1)
+      expect(calls[0]).toMatchObject({ skipFreshRegistration: true })
     } finally {
       fs.rmSync(path.join(root, "opencode", "larpcode", "egress", service.egressOwner()), {
         recursive: true,
@@ -1331,6 +1558,46 @@ describe("egress watchdog", () => {
       retryable: true,
     })
     expect(state.getEgressSnapshot().error).toContain("Cloudflare One / WARP")
+    expect(stopCalls).toBe(1)
+  })
+
+  test("fails closed when the direct probe is unavailable and does not claim a verified route", async () => {
+    state.setEgressSnapshot({
+      ...warpSnapshot,
+      verifiedAt: Date.now(),
+      warp: { ...warpSnapshot.warp, exitIp: "203.0.113.5" },
+    })
+    let stopCalls = 0
+    service._resetEgressServiceForTests({
+      stopWarp: async () => {
+        stopCalls += 1
+      },
+      stopMasque: async () => {},
+    })
+    state.setRawFetch((async (_url: string, init?: RequestInit) => {
+      if ((init as (RequestInit & { proxy?: boolean }) | undefined)?.proxy === false) {
+        throw new Error("direct probe blocked")
+      }
+      return new Response("ip=203.0.113.5\nwarp=on\n", { status: 200 })
+    }) as unknown as typeof fetch)
+    await service.watchdogTick()
+    const snapshot = state.getEgressSnapshot()
+    expect(snapshot).toMatchObject({
+      mode: "warp",
+      phase: "failed",
+      step: "route",
+      retryable: true,
+    })
+    expect(snapshot.exitIp).toBeUndefined()
+    expect(snapshot.verifiedAt).toBeUndefined()
+    expect(snapshot.warp).toBeUndefined()
+    expect(snapshot.error).toContain("Could not verify the normal system route")
+    expect(snapshot.error).toContain("Cloudflare One / WARP")
+    expect(state.readDiagTail(200).lines.join("\n")).toContain("[route] direct-unverified")
+    expect(service.getClientDescriptor().ready).toBe(false)
+    const readiness = service.readinessEgress()
+    expect(readiness.ready).toBe(false)
+    expect(readiness.items.find((item) => item.id === "verified")?.ok).toBe(false)
     expect(stopCalls).toBe(1)
   })
 })

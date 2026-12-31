@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
+import { withNoProxyCleared } from "./larpcode-egress-env.js"
 import {
   EgressNotReadyError,
   getEgressSnapshot,
@@ -160,18 +161,18 @@ export function decideRoute(
   mode: EgressMode,
   target: RouteTarget,
   snapshot: EgressSnapshot = getEgressSnapshot(),
-  options: { noProxy?: string } = {},
 ): DecidedRoute {
   const parsed = parseTarget(target)
   if (!parsed) return { route: "direct", reason: "selected", host: "", needsTunnel: false }
-  const { host, port } = parsed
+  const { host } = parsed
 
   if (mode === "direct") return { route: "direct", reason: "selected", host, needsTunnel: false }
   if (isLoopbackHost(host)) return { route: "direct", reason: "loopback", host, needsTunnel: false }
   if (isPrivateHost(host)) return { route: "direct", reason: "private", host, needsTunnel: false }
-  if (matchesNoProxy(host, port, options.noProxy ?? process.env.NO_PROXY ?? process.env.no_proxy)) {
-    return { route: "direct", reason: "no_proxy", host, needsTunnel: false }
-  }
+  // Ambient `NO_PROXY` is deliberately ignored in tunnel modes: honoring it
+  // would send provider traffic straight out on the user's own IP while the
+  // UI claims WARP/Tor is active. Only loopback/private destinations stay
+  // direct; users who want host-level proxy bypasses select Direct.
 
   if (mode === "tor") {
     if (!isOpencodeHost(host)) return { route: "direct", reason: "not-tor-host", host, needsTunnel: false }
@@ -260,6 +261,11 @@ async function sendRouted(
   return routing.run(true, async () => {
     const request = withInit(input, init)
     const nextInit = { ...(request.init ?? {}), proxy } as RequestInit & { proxy?: string | false }
+    if (typeof proxy === "string") {
+      // Mask ambient NO_PROXY for the synchronous fetch call so Bun cannot
+      // bypass the explicit tunnel proxy for a matching host.
+      return withNoProxyCleared(() => baseFetch(request.input, nextInit as RequestInit))
+    }
     return baseFetch(request.input, nextInit as RequestInit)
   })
 }
@@ -308,6 +314,46 @@ export function markRoutedFetch<T extends typeof fetch>(fetcher: T): T {
 
 export function isRoutedFetch(fetcher: unknown): boolean {
   return typeof fetcher === "function" && (fetcher as { [ROUTED_FETCH]?: boolean })[ROUTED_FETCH] === true
+}
+
+// Captured before any wrapper or test double replaces globalThis.fetch. Only
+// Bun's native fetch accepts an explicit `proxy` request option; opaque
+// embedder fetches (Service Bindings, undici on Node, test transports) cannot.
+const nativeFetch = typeof globalThis.fetch === "function" ? globalThis.fetch : undefined
+
+export function canCarryTunnelProxy(baseFetch: unknown): boolean {
+  if (isRoutedFetch(baseFetch)) return true
+  return typeof Bun !== "undefined" && baseFetch === nativeFetch
+}
+
+/**
+ * Wrap an outbound fetch (embedder-provided or Effect's FetchHttpClient.Fetch)
+ * with the egress router. Direct mode passes through unchanged. In tunnel
+ * modes an opaque transport that cannot carry the explicit tunnel proxy fails
+ * closed instead of silently sending the request on the user's own IP.
+ */
+export function wrapEgressFetch<T extends typeof fetch>(baseFetch: T): T {
+  const wrapped = (async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ): Promise<Response> => {
+    // Nested dispatch (routeFetch called us, or a routed fetch base) must keep
+    // the explicit proxy init instead of routing a second time.
+    if (routing.getStore()) return baseFetch(input, init)
+    const snapshot = getEgressSnapshot()
+    const parsed = parseTarget(input as RouteTarget)
+    if (!parsed || snapshot.mode === "direct") return baseFetch(input, init)
+    const decision = decideRoute(snapshot.mode, input as RouteTarget, snapshot)
+    if (decision.needsTunnel && !canCarryTunnelProxy(baseFetch)) {
+      if (decision.reason === "not-ready") throw new EgressNotReadyError(snapshot)
+      const label = snapshot.mode === "warp" ? "WARP" : "Tor"
+      throw new Error(
+        `This request transport cannot use ${label}. Switch to Direct or use the runtime's native fetch.`,
+      )
+    }
+    return routeFetch(input as RouteTarget, init, { baseFetch, snapshot, baseTransport: "unknown" })
+  }) as T
+  return markRoutedFetch(wrapped)
 }
 
 export function assertCustomFetchUsable(customFetch: unknown, snapshot: EgressSnapshot = getEgressSnapshot()): void {

@@ -1777,6 +1777,44 @@ describe("WARP blue/green rotation with supervised fake wgcf + wireproxy", () =>
     }
   }, 20_000)
 
+  test("skipFreshRegistration avoids fresh registration during a persisted backoff", async () => {
+    const owner = "warp-blue-green-skip-fresh"
+    const { dir, statePath } = await configureFakeWarp(owner, { plan: "429" })
+    const old = await startOldWarp(owner)
+    const oldRecord = readPidRecord(old.pidFile)
+    if (!oldRecord) throw new Error("missing old pid record")
+    const backoffPath = path.join(dir, "registration-backoff.json")
+    fs.writeFileSync(
+      backoffPath,
+      JSON.stringify({ at: Date.now(), until: Date.now() + 10 * 60_000, reason: "429" }),
+      "utf8",
+    )
+    try {
+      const outcome = await rotateWarp({
+        owner,
+        skipDependencies: true,
+        ipBefore: "203.0.113.5",
+        skipFreshRegistration: true,
+        keyRotateFetch: (async () => new Response("denied", { status: 403 })) as unknown as typeof fetch,
+        endpoint: ROTATE_ENDPOINT,
+        maxEndpointAttempts: 1,
+        readyTimeoutMs: 5_000,
+        traceTimeoutMs: 1_000,
+      })
+      expect(outcome.status).toBe("failed")
+      if (outcome.status !== "failed") throw new Error("expected failed outcome")
+      expect(outcome.step).toBe("register")
+      expect(outcome.retryAfterMs).toBeGreaterThan(0)
+      expect(outcome.error).toContain("cooling down")
+      expect(outcome.keptPrevious).toBe(true)
+      expect(outcome.steps.some((line) => line.includes("fresh registration skipped"))).toBe(true)
+      expect(outcome.steps).not.toContain("register fresh wgcf identity")
+      expect(registerCalls(statePath)).toBe(0)
+    } finally {
+      await stopWarp(owner)
+    }
+  }, 20_000)
+
   test("keeps the live tunnel when registration is rate-limited and persists the 429 backoff", async () => {
     const owner = "warp-blue-green-429"
     const { dir, statePath } = await configureFakeWarp(owner, { plan: "429" })

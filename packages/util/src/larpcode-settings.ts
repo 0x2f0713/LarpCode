@@ -35,6 +35,7 @@ export type Stored = {
   warpProtocol?: WarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
+  fingerprintRotation?: boolean
   autoJbCatalogUrl?: string
   autoJbCatalogTtlHours?: number
   torBridges?: string[]
@@ -55,6 +56,7 @@ export type Resolved = {
   warpProtocol: WarpProtocol
   resumeAfterRotation: boolean
   egressIdentity: boolean
+  fingerprintRotation: boolean
   autoJbCatalogUrl: string
   autoJbCatalogTtlHours: number
   torBridges: string[]
@@ -77,6 +79,7 @@ export const Defaults: Resolved = {
   warpProtocol: "masque",
   resumeAfterRotation: true,
   egressIdentity: true,
+  fingerprintRotation: true,
   autoJbCatalogUrl: DEFAULT_AUTO_JB_CATALOG_URL,
   autoJbCatalogTtlHours: 6,
   torBridges: [],
@@ -322,11 +325,19 @@ export function resolved(): Resolved {
       : storedCatalogUrl !== undefined && validCatalogUrl(storedCatalogUrl)
         ? storedCatalogUrl
         : Defaults.autoJbCatalogUrl
+  // One user-facing recovery switch. `resumeAfterRotation` is the legacy name
+  // and env spelling; it resolves to the same value so older settings/backups
+  // and callers keep working.
+  const autoContinue =
+    envBool("LARPCODE_AUTO_CONTINUE") ??
+    envBool("LARPCODE_RESUME_AFTER_ROTATION") ??
+    storedBool(state.autoContinue) ??
+    storedBool(state.resumeAfterRotation) ??
+    Defaults.autoContinue
   return {
     autoRotate: envBool("LARPCODE_AUTO_ROTATE") ?? storedBool(state.autoRotate) ?? Defaults.autoRotate,
     autoReset: envBool("LARPCODE_AUTO_RESET") ?? storedBool(state.autoReset) ?? Defaults.autoReset,
-    autoContinue:
-      envBool("LARPCODE_AUTO_CONTINUE") ?? storedBool(state.autoContinue) ?? Defaults.autoContinue,
+    autoContinue,
     autoRotateMaxPerHour:
       envNumber("LARPCODE_AUTO_ROTATE_MAX_PER_HOUR") ??
       storedNumber(state.autoRotateMaxPerHour) ??
@@ -336,12 +347,11 @@ export function resolved(): Resolved {
     warpProtocol: resolveWarpProtocol(
       envWarpProtocol("LARPCODE_WARP_PROTOCOL") ?? storedWarpProtocol(state.warpProtocol) ?? Defaults.warpProtocol,
     ),
-    resumeAfterRotation:
-      envBool("LARPCODE_RESUME_AFTER_ROTATION") ??
-      storedBool(state.resumeAfterRotation) ??
-      Defaults.resumeAfterRotation,
+    resumeAfterRotation: autoContinue,
     egressIdentity:
       envBool("LARPCODE_EGRESS_IDENTITY") ?? storedBool(state.egressIdentity) ?? Defaults.egressIdentity,
+    fingerprintRotation:
+      envBool("LARPCODE_FINGERPRINT_ROTATION") ?? storedBool(state.fingerprintRotation) ?? Defaults.fingerprintRotation,
     autoJbCatalogUrl: catalogUrl,
     autoJbCatalogTtlHours:
       envNumber("LARPCODE_AUTO_JB_CATALOG_TTL_HOURS") ??
@@ -398,13 +408,13 @@ export function set(patch: Patch): Resolved {
   const next: Stored = {
     autoRotate: storedBool(current.autoRotate),
     autoReset: storedBool(current.autoReset),
-    autoContinue: storedBool(current.autoContinue),
+    autoContinue: storedBool(current.autoContinue) ?? storedBool(current.resumeAfterRotation),
     autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
     forceTor: storedBool(current.forceTor),
     egress: storedEgress(current.egress),
     warpProtocol: storedWarpProtocol(current.warpProtocol),
-    resumeAfterRotation: storedBool(current.resumeAfterRotation),
     egressIdentity: storedBool(current.egressIdentity),
+    fingerprintRotation: storedBool(current.fingerprintRotation),
     autoJbCatalogUrl: storedString(current.autoJbCatalogUrl),
     autoJbCatalogTtlHours: storedNumber(current.autoJbCatalogTtlHours),
     torBridges: storedTorBridges(current.torBridges),
@@ -417,14 +427,15 @@ export function set(patch: Patch): Resolved {
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
   if (patch.autoReset !== undefined) next.autoReset = Boolean(patch.autoReset)
   if (patch.autoContinue !== undefined) next.autoContinue = Boolean(patch.autoContinue)
+  else if (patch.resumeAfterRotation !== undefined) next.autoContinue = Boolean(patch.resumeAfterRotation)
   if (patch.torBridges !== undefined) {
     if (!Array.isArray(patch.torBridges)) throw new Error("torBridges must be an array of bridge lines")
     const normalized = normalizeTorBridges(patch.torBridges)
     if (normalized.errors.length > 0) throw new Error(`invalid torBridges: ${normalized.errors[0]}`)
     next.torBridges = normalized.bridges
   }
-  if (patch.resumeAfterRotation !== undefined) next.resumeAfterRotation = Boolean(patch.resumeAfterRotation)
   if (patch.egressIdentity !== undefined) next.egressIdentity = Boolean(patch.egressIdentity)
+  if (patch.fingerprintRotation !== undefined) next.fingerprintRotation = Boolean(patch.fingerprintRotation)
   if (patch.autoJbCatalogUrl !== undefined) {
     const value = String(patch.autoJbCatalogUrl).trim()
     if (!validCatalogUrl(value)) throw new Error("autoJbCatalogUrl must be an http(s) URL or empty")

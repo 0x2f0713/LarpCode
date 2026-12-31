@@ -299,9 +299,9 @@ export const LARPCODE_COPY = {
   "settings.network.rotation.autoReset": "Auto-reset on opencode.ai limits",
   "settings.network.rotation.autoReset.description":
     "When opencode.ai returns a free-usage limit error, reset local usage counters, rotate egress when a tunnel is active, and send \"continue\" to the triggering and active root sessions. When off, legacy rotation and resume-after-rotation apply.",
-  "settings.network.rotation.autoContinue": "Send continue prompts after auto-reset",
+  "settings.network.rotation.autoContinue": "Continue chats after automatic recovery",
   "settings.network.rotation.autoContinue.description":
-    "When auto-reset or rotation recovers a limit, send a synthetic \"continue\" prompt to affected chats. Turn off to reset counters and rotate without automatic prompts.",
+    "When auto-reset or legacy rotation recovers a limit, send a synthetic \"continue\" prompt or retry the refused request after a successful rotation. Turn off to reset counters and rotate without continuing chats.",
   "settings.network.rotation.auto": "Rotate on opencode.ai limits",
   "settings.network.rotation.auto.description":
     "When opencode.ai refuses a request because you reached its limit, rotate to a new IP so you can keep coding. Kilo Free requests are never rotated.",
@@ -310,12 +310,12 @@ export const LARPCODE_COPY = {
     "Most automatic rotations allowed in a rolling hour, shared across LarpCode.",
   "settings.network.rotation.direct":
     "Automatic rotation applies when WARP or Tor is selected. Direct mode has no tunnel to rotate.",
-  "settings.network.rotation.resume": "Resume after rotation",
-  "settings.network.rotation.resume.description":
-    "When a request is refused at the limit, retry it automatically after a successful rotation.",
   "settings.network.rotation.identity": "Rotate request identity",
   "settings.network.rotation.identity.description":
     "Rewrite session and cache identifiers per exit IP so a new address looks like a fresh client. On by default; disable if the gateway rejects rotated identifiers.",
+  "settings.network.rotation.fingerprint": "Rotate device fingerprint",
+  "settings.network.rotation.fingerprint.description":
+    "Write a fresh local device fingerprint when a verified rotation changes the exit IP. On by default; disable to keep the same TLS/UA fingerprint across IPs.",
   "settings.network.rotation.loop":
     "At the limit: rotate to a new IP, then keep coding on the new address. Each new limit rotates again.",
   "settings.network.rotation.saveError": "Couldn't save rotation settings: {{error}}",
@@ -361,7 +361,6 @@ export const LARPCODE_COPY = {
   "settings.network.reason.selected": "Selected tunnel",
   "settings.network.reason.loopback": "Local address",
   "settings.network.reason.private": "Private address",
-  "settings.network.reason.no_proxy": "NO_PROXY",
   "settings.network.reason.tor-host": "opencode.ai",
   "settings.network.reason.not-tor-host": "Not opencode.ai",
   "settings.network.reason.not-ready": "Tunnel not ready",

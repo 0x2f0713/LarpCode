@@ -13,7 +13,7 @@ import { generateKeyPairSync, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { ensureDependencies, findWgcf, findWireproxy } from "./larpcode-dependencies.js"
-import { withUpstreamProxyEnv } from "./larpcode-egress-env.js"
+import { withNoProxyCleared, withUpstreamProxyEnv } from "./larpcode-egress-env.js"
 import { runEgressCommand as run } from "./larpcode-egress-run.js"
 import { checkWarpRoute } from "./larpcode-egress-route.js"
 import { larpcodeDataDir, rawFetch, sleep, writeDiag } from "./larpcode-egress-state.js"
@@ -104,6 +104,13 @@ export type WarpSetupOptions = {
   readonly maxEndpointAttempts?: number
   /** Stop trying endpoints and clean up when the caller no longer wants this tunnel. */
   readonly cancelled?: () => boolean
+  /**
+   * Rotation only: skip fresh/backup registrations while Cloudflare's
+   * registration cooldown is active. In-place key rotation and endpoint
+   * candidates still run, so recovery can try for a fresh exit without
+   * hammering registration.
+   */
+  readonly skipFreshRegistration?: boolean
 }
 
 const TRACE_TIMEOUT_MS = 15_000
@@ -273,12 +280,14 @@ export async function probeWarpTrace(
   fetchImpl: typeof fetch = rawFetch(),
 ): Promise<WarpTraceProbe> {
   try {
-    const response = await fetchImpl("https://www.cloudflare.com/cdn-cgi/trace", {
-      proxy: proxyHttpUrl,
-      redirect: "follow",
-      signal: AbortSignal.timeout(timeoutMs),
-      headers: { "cache-control": "no-cache" },
-    } as RequestInit)
+    const response = await withNoProxyCleared(() =>
+      fetchImpl("https://www.cloudflare.com/cdn-cgi/trace", {
+        proxy: proxyHttpUrl,
+        redirect: "follow",
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: { "cache-control": "no-cache" },
+      } as RequestInit),
+    )
     if (!response.ok) return { ok: false, error: `trace returned HTTP ${response.status}` }
     const parsed = parseTrace(await response.text())
     if (parsed.warp !== "on") {
@@ -1576,6 +1585,7 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   let firstFailure: Failure | undefined
   let identityFailure: Failure | undefined
   let retryAfterMs: number | undefined
+  let skippedBackoff = 0
   const isIdentityFailure = (failure: Failure) => failure.step === "same-ip" || failure.step === "burned"
   let rekeyed = false
   let lastRotated: ProfileCandidate | undefined
@@ -1793,56 +1803,65 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
     // reusable account exists). Register BEFORE stopping the live tunnel or
     // replacing the saved profile: a 429 or outage keeps the working tunnel
     // alive instead of dropping WARP.
-    step("register fresh wgcf identity")
-    const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
-    if ((!fresh.ok && fresh.step === "cancelled") || options.cancelled?.()) {
-      cleanupTempIdentity(dir, "fresh")
-      return cancelledOutcome(keptPrevious())
-    }
-    if (!fresh.ok) {
-      step(`register failed step=${fresh.step} error=${fresh.error}`)
-      return {
-        status: "failed",
-        step: fresh.step,
-        error: fresh.error,
-        ip_before: ipBefore,
-        steps,
-        ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
-        ...(keptPrevious() ? { keptPrevious: true } : {}),
-      }
-    }
-
-    const freshResult = await runCandidate("fresh", {
-      profileText: fresh.profileText,
-      label: "fresh",
-      accountPath: fresh.accountPath,
-    })
-    if (freshResult.ok) return await adoptCandidate("fresh", freshResult)
-    const freshStopped = await handleFailure("fresh", freshResult)
-    if (freshStopped) return freshStopped
-
-    step("register backup wgcf identity")
-    const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
-    if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
-      cleanupTempIdentity(dir, "backup")
-      return cancelledOutcome(keptPrevious())
-    }
-    if (backup.ok) {
-      try {
-        const backupResult = await runCandidate("backup", {
-          profileText: backup.profileText,
-          label: "backup",
-          accountPath: backup.accountPath,
-        })
-        if (backupResult.ok) return await adoptCandidate("backup", backupResult)
-        const backupStopped = await handleFailure("backup", backupResult)
-        if (backupStopped) return backupStopped
-      } finally {
-        cleanupTempIdentity(dir, "backup")
-      }
+    skippedBackoff = options.skipFreshRegistration === true ? registrationBackoffRemaining(dir) : 0
+    if (options.skipFreshRegistration === true) {
+      step(
+        skippedBackoff > 0
+          ? `fresh registration skipped reason=registration-backoff remaining_ms=${skippedBackoff}`
+          : "fresh registration skipped reason=recovery-bypass",
+      )
     } else {
-      if (backup.retryAfterMs !== undefined) retryAfterMs ??= backup.retryAfterMs
-      step(`backup register failed step=${backup.step} error=${backup.error}`)
+      step("register fresh wgcf identity")
+      const fresh = await registerFreshIdentity(wgcf, dir, "fresh", log, preferredEndpoint, options.cancelled)
+      if ((!fresh.ok && fresh.step === "cancelled") || options.cancelled?.()) {
+        cleanupTempIdentity(dir, "fresh")
+        return cancelledOutcome(keptPrevious())
+      }
+      if (!fresh.ok) {
+        step(`register failed step=${fresh.step} error=${fresh.error}`)
+        return {
+          status: "failed",
+          step: fresh.step,
+          error: fresh.error,
+          ip_before: ipBefore,
+          steps,
+          ...(fresh.retryAfterMs !== undefined ? { retryAfterMs: fresh.retryAfterMs } : {}),
+          ...(keptPrevious() ? { keptPrevious: true } : {}),
+        }
+      }
+
+      const freshResult = await runCandidate("fresh", {
+        profileText: fresh.profileText,
+        label: "fresh",
+        accountPath: fresh.accountPath,
+      })
+      if (freshResult.ok) return await adoptCandidate("fresh", freshResult)
+      const freshStopped = await handleFailure("fresh", freshResult)
+      if (freshStopped) return freshStopped
+
+      step("register backup wgcf identity")
+      const backup = await registerFreshIdentity(wgcf, dir, "backup", log, preferredEndpoint, options.cancelled)
+      if ((!backup.ok && backup.step === "cancelled") || options.cancelled?.()) {
+        cleanupTempIdentity(dir, "backup")
+        return cancelledOutcome(keptPrevious())
+      }
+      if (backup.ok) {
+        try {
+          const backupResult = await runCandidate("backup", {
+            profileText: backup.profileText,
+            label: "backup",
+            accountPath: backup.accountPath,
+          })
+          if (backupResult.ok) return await adoptCandidate("backup", backupResult)
+          const backupStopped = await handleFailure("backup", backupResult)
+          if (backupStopped) return backupStopped
+        } finally {
+          cleanupTempIdentity(dir, "backup")
+        }
+      } else {
+        if (backup.retryAfterMs !== undefined) retryAfterMs ??= backup.retryAfterMs
+        step(`backup register failed step=${backup.step} error=${backup.error}`)
+      }
     }
 
     if (options.cancelled?.()) return cancelledOutcome(keptPrevious())
@@ -1877,13 +1896,21 @@ export async function rotateWarp(options: WarpRotationOptions = {}): Promise<War
   }
 
   const failure = identityFailure ?? firstFailure
-  const retry = retryAfterMs ?? failure?.retryAfterMs
+  const skippedFailure =
+    skippedBackoff > 0
+      ? {
+          step: "register",
+          error: `Fresh WARP registration is cooling down after Cloudflare rate limiting; try again in ${Math.max(1, Math.ceil(skippedBackoff / 60_000))} min.`,
+          retryAfterMs: skippedBackoff,
+        }
+      : undefined
+  const retry = retryAfterMs ?? failure?.retryAfterMs ?? skippedFailure?.retryAfterMs
   const kept = hadLiveTunnel && oldAlive()
   if (!kept) await stopSupervisedPid(pidFile)
   return {
     status: "failed",
-    step: failure?.step ?? "setup",
-    error: failure?.error ?? "WARP rotation failed",
+    step: failure?.step ?? skippedFailure?.step ?? "setup",
+    error: failure?.error ?? skippedFailure?.error ?? "WARP rotation failed",
     ip_before: ipBefore,
     steps,
     ...(retry !== undefined ? { retryAfterMs: retry } : {}),

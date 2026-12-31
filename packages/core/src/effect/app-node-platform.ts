@@ -4,6 +4,7 @@ import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http"
 import { Socket } from "effect/socket"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { httpClient } from "@opencode/util/effect/app-node-platform"
+import { routeCertifiedFetch } from "@opencode/util/larpcode-egress-router"
 import { ClientTls } from "#client-tls"
 import { WebSocketConstructor } from "./websocket-constructor.js"
 
@@ -38,15 +39,26 @@ const withClientCertificate = Layer.effect(
             }),
           })
         const init: RequestInit = Option.getOrElse(yield* Effect.serviceOption(FetchHttpClient.RequestInit), () => ({}))
+        const redirect = init.redirect === "manual" ? "manual" : "error"
+        // Route the certified sender through the same egress decision as every
+        // other request: tunnel modes carry the tunnel proxy (Bun) or fail
+        // closed (Node/opaque transports) instead of leaking the certificate
+        // request on the user's own IP.
+        const routedSender = ((input: Parameters<typeof fetch>[0], reqInit?: RequestInit) =>
+          routeCertifiedFetch(
+            { fetch: sender.fetch as unknown as typeof fetch, init: { ...sender.init, redirect } },
+            input,
+            reqInit,
+          )) as unknown as typeof globalThis.fetch
         return yield* HttpClient.execute(request).pipe(
           Effect.provide(FetchHttpClient.layer),
-          Effect.provideService(FetchHttpClient.Fetch, sender.fetch),
+          Effect.provideService(FetchHttpClient.Fetch, routedSender),
           Effect.provideService(FetchHttpClient.RequestInit, {
             ...init,
             ...sender.init,
             // A followed redirect keeps the TLS options, so it would present the certificate to whatever host the
             // server names.
-            redirect: init.redirect === "manual" ? "manual" : "error",
+            redirect,
           }),
         )
       }),

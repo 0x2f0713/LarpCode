@@ -45,6 +45,7 @@ export type LarpcodeSettings = {
   warpProtocol: LarpcodeWarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
+  fingerprintRotation?: boolean
   autoJbCatalogUrl?: string
   autoJbCatalogTtlHours?: number
 }

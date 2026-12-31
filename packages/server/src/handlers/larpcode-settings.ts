@@ -74,6 +74,7 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
           "forceTor",
           "resumeAfterRotation",
           "egressIdentity",
+          "fingerprintRotation",
         ] as const) {
           if (!(key in input)) continue
           if (typeof input[key] !== "boolean")

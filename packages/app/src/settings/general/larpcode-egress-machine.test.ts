@@ -208,7 +208,7 @@ describe("network settings machine", () => {
     expect(rotationView("failed")).toBe("settings.network.rotation.failed")
     expect(rotationView("skipped")).toBeUndefined()
     expect(rotationView("unknown")).toBeUndefined()
-    for (const reason of ["loopback", "private", "no_proxy", "tor-host", "not-tor-host", "not-ready"]) {
+    for (const reason of ["loopback", "private", "tor-host", "not-tor-host", "not-ready"]) {
       expect(routeReasonView(reason)).toBe(`settings.network.reason.${reason}`)
     }
     expect(routeReasonView("other")).toBe("settings.network.reason.selected")

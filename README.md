@@ -186,17 +186,18 @@ normal connection. Choose the route in **Settings → Network** or with
 | Route      | What LarpCode sends through it                                                                                       |
 | ---------- | -------------------------------------------------------------------------------------------------------------------- |
 | **Direct** | Nothing. Uses your normal connection. This is the default.                                                           |
-| **WARP**   | All LarpCode requests use WARP, except loopback, private/LAN hosts, and `NO_PROXY` entries. Other apps are unaffected. |
+| **WARP**   | All LarpCode requests use WARP, except loopback and private/LAN hosts. Ambient `NO_PROXY` entries do not bypass WARP (use Direct for host-level bypasses). Other apps are unaffected. |
 | **Tor**    | Only `opencode.ai` and `*.opencode.ai` requests use Tor. Other LarpCode traffic is direct.                           |
 
-- **WARP** runs an app-owned userspace WireGuard tunnel using `wireproxy` and
-  `wgcf`. If the helpers are missing, LarpCode downloads the pinned releases,
-  verifies their SHA-256 checksums, and installs them under its user data
-  directory without admin rights. LarpCode proves the tunnel with wireproxy's
-  `/readyz` endpoint and a Cloudflare trace that reports `warp=on` and an exit
-  IP before requests use it. If the tunnel is not ready, requests fail closed
-  instead of silently falling back to your normal connection. The tunnel stops
-  when LarpCode closes.
+- **WARP** runs an app-owned userspace tunnel (MASQUE by default, or WireGuard
+  with `wireproxy`/`wgcf`). If the helpers are missing, LarpCode downloads the
+  pinned releases, verifies their SHA-256 checksums, and installs them under its
+  user data directory without admin rights. LarpCode proves the tunnel with a
+  Cloudflare trace that reports `warp=on` and an exit IP before requests use
+  it, and checks the direct route so another Cloudflare One/WARP client or VPN
+  cannot silently share the same exit. If the tunnel is not ready or the direct
+  route cannot be verified, requests fail closed instead of silently falling
+  back to your normal connection. The tunnel stops when LarpCode closes.
 - **Tor** runs an app-owned Tor process with random loopback ports and cookie
   authentication, and proves readiness with the exit IP from Cloudflare's trace
   (`https://www.cloudflare.com/cdn-cgi/trace`, falling back to `api.ipify.org`).
@@ -216,12 +217,12 @@ normal connection. Choose the route in **Settings → Network** or with
   and after, including honest `same_ip` or failure results. Resetting usage
   from the TUI also rotates the selected tunnel without clearing sessions.
   When `opencode.ai`
-  refuses a request for hitting its limit, auto-rotate can burn that exit IP,
-  rotate the tunnel, and optionally retry the request after a successful
-  rotation (`resumeAfterRotation`, on by default). Auto-reset can send
-  synthetic `"continue"` prompts after resetting counters/rotating
-  (`autoContinue`, on by default; turn it off to reset and rotate without
-  automatic prompts). Rotations share a persisted cap of 30 per hour across
+  refuses a request for hitting its limit, auto-rotate can burn that exit IP
+  and rotate the tunnel. **Continue chats after automatic recovery**
+  (`autoContinue`, on by default) controls whether auto-reset sends synthetic
+  `"continue"` prompts or legacy rotation retries the refused request after a
+  successful rotation; `resumeAfterRotation` remains a legacy alias. Rotations
+  share a persisted cap of 30 per hour across
   restarts, and **Rotate now** tries the larger rotation endpoint budget
   (including default MASQUE Anycast endpoints) to seek a genuinely new exit
   IP. **Settings → Network** shows rotation
@@ -229,8 +230,12 @@ normal connection. Choose the route in **Settings → Network** or with
   15-second tunnel health watchdog and fails closed if the tunnel stops
   answering. **Rotate request identity** is on by default and rewrites
   session/cache identifiers per exit IP; disable it if the gateway rejects
-  rotated identifiers. Direct mode keeps the rotation controls visible with a
-  note that there is no tunnel to rotate.
+  rotated identifiers. **Rotate device fingerprint** is on by default and writes
+  a fresh local fingerprint plus live TLS profile when a verified rotation
+  changes the exit IP, staying stable on same-IP rotations; disable it with
+  `fingerprintRotation: false` or `LARPCODE_FINGERPRINT_ROTATION=0`. Direct mode
+  keeps the rotation controls visible with a note that there is no tunnel to
+  rotate.
 - **Resilience and diagnostics:** WARP registration rotates through an endpoint
   pool with rate-limit backoff, a last-good profile cache, and a cross-process
   `register.lock` so only one MASQUE/WireGuard registration runs at a time.

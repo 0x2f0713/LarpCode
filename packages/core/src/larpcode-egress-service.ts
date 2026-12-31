@@ -33,6 +33,7 @@ import {
   rotationHistory,
 } from "@opencode/util/larpcode-egress-history"
 import { canonicalEgressIdentity } from "@opencode/util/larpcode-egress-identity"
+import { rotateFingerprint } from "@opencode/util/larpcode-fingerprint"
 import {
   decideRoute,
   installGlobalEgressFetch,
@@ -55,7 +56,10 @@ import {
 } from "@opencode/util/larpcode-warp"
 import { rotateMasque, setupMasque, stopMasque } from "@opencode/util/larpcode-masque"
 import type { WarpProtocol } from "@opencode/util/larpcode-settings"
-import { registrationBackoffRemaining } from "@opencode/util/larpcode-warp-pool"
+import {
+  readRegistrationBackoff,
+  registrationBackoffRemaining,
+} from "@opencode/util/larpcode-warp-pool"
 import {
   probeTorExit,
   rotateTor,
@@ -144,6 +148,8 @@ let activeRun: Promise<unknown> | undefined
 const operationTokens = new Set<OperationToken>()
 let watchdogTimer: ReturnType<typeof setInterval> | undefined
 let watchdogFailures = 0
+/** Registration-cooldown window already bypassed by an automatic recovery turn. */
+const recoveryBackoffBypass = new Map<string, string>()
 let watchdogMode: EgressMode | undefined
 let watchdogKey: string | undefined
 let watchdogRunning = false
@@ -532,7 +538,7 @@ export function readinessEgress(): EgressReadiness {
   const relevant = report.dependencies.filter((dependency) => needed.includes(dependency.id))
   const missing = relevant.filter((dependency) => !dependency.installed)
   const tunnelReady = current.phase === "ready" || current.phase === "active"
-  const verified = Boolean(current.exitIp && current.verifiedAt)
+  const verified = tunnelReady && Boolean(current.exitIp && current.verifiedAt)
   const items: ReadinessItem[] = [
     {
       id: "mode",
@@ -577,7 +583,7 @@ export function readinessEgress(): EgressReadiness {
         ok: true,
         label: "Auto-rotate",
         detail: settings.autoRotate
-          ? `On · ${settings.autoRotateMaxPerHour}/hour cap${settings.resumeAfterRotation ? " · retries once after rotation" : ""}`
+          ? `On · ${settings.autoRotateMaxPerHour}/hour cap${settings.autoContinue ? " · continues after recovery" : ""}`
           : "Off",
       },
     )
@@ -1186,6 +1192,9 @@ export async function watchdogTick(): Promise<void> {
             step: "route",
             error: route.problem.error,
             retryable: true,
+            exitIp: undefined,
+            verifiedAt: undefined,
+            warp: undefined,
           }))
           writeDiag(`[egress] watchdog wrong route: ${route.problem.error}`)
           return
@@ -1568,6 +1577,32 @@ function rotationFailure(
 export type RotateEgressOptions = {
   /** Manual rotations (Rotate now, reset) bypass the auto-rotate hourly cap. */
   readonly manual?: boolean
+  /**
+   * Automatic recovery after a verified provider limit. May bypass the WARP
+   * registration backoff once per cooldown window to try in-place key rotation
+   * and endpoint candidates without registering a fresh identity.
+   */
+  readonly recovery?: boolean
+}
+
+/**
+ * Rotate the local device fingerprint when a verified rotation lands on a
+ * new exit-IP epoch. Same-IP rotations keep the current fingerprint stable so
+ * prompt/session identity does not churn without a new address.
+ */
+function rotateFingerprintForNewExit(previousIp: string | undefined, nextIp: string | undefined): void {
+  if (!LarpcodeSettings.resolved().fingerprintRotation) return
+  const before = canonicalEgressIdentity(previousIp ?? "")
+  const after = canonicalEgressIdentity(nextIp ?? "")
+  if (!after || before === after) return
+  const result = rotateFingerprint()
+  if ("error" in result) {
+    writeDiag(`[egress] fingerprint rotate failed: ${result.error}`)
+    return
+  }
+  writeDiag(
+    `[egress] fingerprint rotated nonce=${result.nonce.slice(0, 12)} client=${result.clientLabel} exit=${after}`,
+  )
 }
 
 export async function rotateEgress(
@@ -1629,35 +1664,57 @@ export async function rotateEgress(
         )
       }
       if (mode === "warp") clearWarpRecovery(true)
+      let skipFreshRegistration = false
+      let recoveryBypassKey: string | undefined
+      let recoveryBypassBackoff = 0
       if (mode === "warp") {
-        const backoff = registrationBackoffRemaining(warpStateDir(egressOwner()))
+        const warpDir = warpStateDir(egressOwner())
+        const backoff = registrationBackoffRemaining(warpDir)
         if (backoff > 0) {
-          const minutes = Math.max(1, Math.ceil(backoff / 60_000))
-          const registrar = warpProtocol === "masque" ? "usque register" : "wgcf register"
-          const guidance =
-            warpProtocol === "masque"
-              ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
-              : "You can use Tor or Direct."
-          const outcome = rotationFailure(
-            "warp",
-            "register",
-            `${registrar} is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. ${guidance}`,
-            current,
-            [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
-            { retryAfterMs: backoff },
-          )
-          const at = Date.now()
-          logRotation({
-            at,
-            mode: "warp",
-            status: "failed",
-            ipBefore: current.exitIp ?? null,
-            ipAfter: null,
-            step: "register",
-            error: outcome.error,
-            retryAfterMs: backoff,
-          })
-          return outcome
+          const record = readRegistrationBackoff(warpDir)
+          const bypassKey = `${record?.at ?? 0}:${record?.until ?? Date.now() + backoff}`
+          const canBypass =
+            options.recovery === true && !manual && recoveryBackoffBypass.get(warpProtocol) !== bypassKey
+          if (canBypass) {
+            // Automatic recovery may try in-place key rotation and endpoint
+            // candidates during the registration cooldown, but never fresh
+            // registration. The bypass is consumed only once the hourly cap
+            // and cancellation checks allow the attempt, and at most once per
+            // cooldown window.
+            skipFreshRegistration = true
+            recoveryBypassKey = bypassKey
+            recoveryBypassBackoff = backoff
+          } else {
+            writeDiag(
+              `[egress] registration-backoff honored protocol=${warpProtocol} remaining_ms=${backoff} recovery=${options.recovery === true} already_bypassed=${recoveryBackoffBypass.get(warpProtocol) === bypassKey}`,
+            )
+            const minutes = Math.max(1, Math.ceil(backoff / 60_000))
+            const registrar = warpProtocol === "masque" ? "usque register" : "wgcf register"
+            const guidance =
+              warpProtocol === "masque"
+                ? "You can switch the WARP protocol to WireGuard in Network settings, or use Direct."
+                : "You can use Tor or Direct."
+            const outcome = rotationFailure(
+              "warp",
+              "register",
+              `${registrar} is cooling down after Cloudflare rate limiting. Try again in ${minutes} min. ${guidance}`,
+              current,
+              [`registration_backoff remaining=${Math.ceil(backoff / 1000)}s`],
+              { retryAfterMs: backoff },
+            )
+            const at = Date.now()
+            logRotation({
+              at,
+              mode: "warp",
+              status: "failed",
+              ipBefore: current.exitIp ?? null,
+              ipAfter: null,
+              step: "register",
+              error: outcome.error,
+              retryAfterMs: backoff,
+            })
+            return outcome
+          }
         }
       }
       if (!manual) {
@@ -1691,6 +1748,13 @@ export async function rotateEgress(
         steps.push(`cap used=${reservation.used}/${reservation.limit}`)
       }
     if (isCancelled(token)) return skipped(steps)
+    if (recoveryBypassKey !== undefined) {
+      recoveryBackoffBypass.set(warpProtocol, recoveryBypassKey)
+      steps.push(`registration_cooldown bypass=recovery remaining=${Math.ceil(recoveryBypassBackoff / 1000)}s`)
+      writeDiag(
+        `[egress] recovery bypass registration-backoff protocol=${warpProtocol} remaining_ms=${recoveryBypassBackoff}`,
+      )
+    }
     markTunnelOperation(token)
     const label = badge(mode)
     updateEgressSnapshot((snap) => ({
@@ -1719,6 +1783,7 @@ export async function rotateEgress(
         },
         cancelled: () => isCancelled(token),
         maxEndpointAttempts: ROTATION_ENDPOINT_ATTEMPTS,
+        skipFreshRegistration,
       })
       if (isCancelled(token) || (outcome.status === "failed" && outcome.step === "cancelled")) {
         if (!supersededTunnelCleanup(token)) {
@@ -1814,6 +1879,7 @@ export async function rotateEgress(
         installing: undefined,
         ...historyFields(current),
       })
+      rotateFingerprintForNewExit(current.exitIp, ipAfter ?? undefined)
       logRotation({
         at: now,
         mode: "warp",
@@ -1909,6 +1975,7 @@ export async function rotateEgress(
       ...historyFields(current),
     })
     logRotation({ at: now, mode: "tor", status: outcome.status, ipBefore: outcome.ip_before, ipAfter })
+    rotateFingerprintForNewExit(current.exitIp, ipAfter ?? undefined)
     return {
       status: outcome.status,
       mode: "tor",
@@ -2005,6 +2072,7 @@ export function _resetEgressServiceForTests(overrides: EgressTestOverrides = {})
   activeRun = undefined
   cancelOperationTokens()
   operationTokens.clear()
+  recoveryBackoffBypass.clear()
   watchdogFailures = 0
   watchdogMode = undefined
   watchdogKey = undefined
