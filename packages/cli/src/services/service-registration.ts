@@ -2,7 +2,7 @@ export * as ServiceRegistration from "./service-registration"
 
 import { Service, type Info } from "@opencode/client/effect/service"
 import path from "node:path"
-import { Duration, Effect, FileSystem, Schedule, Schema } from "effect"
+import { Duration, Effect, FileSystem, Option, Schedule, Schema } from "effect"
 import { HttpServer } from "effect/http"
 import { NetAddress } from "effect/net"
 import { OPENCODE_VERSION } from "../version"
@@ -32,13 +32,38 @@ export const register = Effect.fnUntraced(function* (options: {
   }
   const encoded = yield* encodeInfo(info)
   const current = fs.readFileString(options.file).pipe(Effect.flatMap(decodeInfo))
+  // Single-owner lease: if a live registration from ANOTHER instance already
+  // owns this file, do not overwrite it (that made contenders kill each other
+  // in a loop). Yield: shut down quietly and let the owner serve.
+  const existing = yield* current.pipe(Effect.option)
+  if (
+    Option.isSome(existing) &&
+    existing.value.id !== info.id &&
+    existing.value.pid !== info.pid &&
+    existing.value.version === info.version
+  ) {
+    try {
+      process.kill(existing.value.pid, 0)
+      yield* Effect.logWarning("managed service already registered; yielding", {
+        serviceID: options.id,
+        servicePID: process.pid,
+        registration: options.file,
+        observedServiceID: existing.value.id,
+        observedServicePID: existing.value.pid,
+        observedURL: existing.value.url,
+      })
+      yield* options.shutdown
+      return Effect.sync(() => undefined)
+    } catch {
+      // Owner is dead: fall through and take over the registration.
+    }
+  }
   const owns = (found: Info) =>
     found.id === info.id &&
     found.version === info.version &&
     found.url === info.url &&
     found.pid === info.pid &&
-    found.password === info.password &&
-    found.executable === info.executable
+    found.password === info.password
   yield* fs
     .writeFileString(temp, encoded, { mode: 0o600 })
     .pipe(
