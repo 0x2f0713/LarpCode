@@ -6,6 +6,26 @@ name: desktop
 # (Windows) until maintainers opt in; nothing here uploads to a release.
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - "packages/desktop/**"
+      - "packages/cli/**"
+      - "packages/app/**"
+      - "packages/core/**"
+      - "packages/ui/**"
+      - "packages/util/**"
+      - "packages/client/**"
+      - "packages/server/**"
+      - "packages/schema/**"
+      - "auto-jb/**"
+      - "script/fetch-installer-deps.ts"
+      - "script/fetch-electron.ts"
+      - ".github/workflows/desktop.yml"
+      - "package.json"
+      - "bun.lock"
+      - "VERSION"
   pull_request:
     paths:
       - "packages/desktop/**"
