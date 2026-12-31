@@ -513,8 +513,8 @@ Desktop packages for Linux and macOS (unsigned, for review) are built by the
 | ------ | ------ | ------ |
 | Linux x64 | `ubuntu-latest` | AppImage, `.deb`, `.rpm` |
 | Linux ARM64 (incl. Arch Linux ARM) | `ubuntu-24.04-arm` | AppImage, `.deb`, `.rpm` |
-| macOS Apple Silicon | `macos-14` | `.app` tarball |
-| macOS Intel | `macos-13` | `.app` tarball |
+| macOS Apple Silicon | `macos-15` | `.app` tarball |
+| macOS Intel | `macos-15-intel` | `.app` tarball |
 
 To build one locally:
 
