@@ -1,8 +1,9 @@
-import { readFileSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
 import path from "node:path"
 import { app } from "electron"
 import type { Endpoint } from "@opencode/client/service"
 import { CHANNEL } from "../constants"
+import { binaryIdentity, stageName, stagedBinaryName } from "./cli-version"
 
 // The main thread idles between showing the first window and evaluating the main bundle, waiting
 // for the renderer's asset requests. That slot is long enough to find out whether a compatible
@@ -13,10 +14,24 @@ let probe: Promise<Endpoint | undefined> | undefined
 
 export function startSidecarProbe() {
   if (!app.isPackaged) return
-  const version = CHANNEL === "beta" ? undefined : bundledVersion()
+  const bundled = bundledVersion()
+  const version = CHANNEL === "beta" ? undefined : bundled
 
-  if (version === "") return
-  probe = import("@opencode/client/service").then(({ Service }) => Service.discover({ version })).catch(() => undefined)
+  if (bundled === "") return
+  // The bundled CLI may register under a channel-specific name. Scan the state directory instead
+  // of assuming `service.json`, so a healthy service is adopted at once rather than started twice.
+  // In shared XDG mode the probe adopts the standalone CLI's background service instead of
+  // only matching the bundled stage, so desktop and CLI share one server.
+  if (!stagedBinary(bundled)) return
+  const state = process.env.XDG_STATE_HOME ?? path.join(app.getPath("userData"), "xdg", "state")
+  probe = import("@opencode/client/service")
+    .then(({ Service }) =>
+      Service.discover({
+        version,
+        directory: path.join(state, "opencode"),
+      }),
+    )
+    .catch(() => undefined)
 }
 
 /** The probe's result, once: a later connect must not adopt a service that may have exited since boot. */
@@ -30,6 +45,16 @@ export function takeSidecarProbe() {
 function bundledVersion() {
   try {
     return readFileSync(path.join(process.resourcesPath, "opencode-cli.version"), "utf8").trim()
+  } catch {
+    return ""
+  }
+}
+
+function stagedBinary(version: string) {
+  try {
+    const bundled = path.join(process.resourcesPath, process.platform === "win32" ? "opencode-cli.exe" : "opencode-cli")
+    const identity = binaryIdentity(statSync(bundled))
+    return path.join(app.getPath("userData"), "cli", stageName(version), stagedBinaryName(identity))
   } catch {
     return ""
   }
