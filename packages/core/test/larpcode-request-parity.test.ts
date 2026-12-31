@@ -44,11 +44,11 @@ test("stock OpenCode and LarpCode Direct send one identical request shape", asyn
   })
 
   // Documented identity/version headers are the only allowed divergence, and
-  // here both clients resolve to the same official wire identity.
-  expect(report.stockNormalized.identityHeaders).toEqual({
-    "user-agent": "opencode/stable/2.3.0/cli",
-    "x-opencode-client": "cli",
-  })
+  // here both clients resolve to the same wire identity. After the upstream
+  // sync the provider sends only the runtime user-agent (Bun/<version>); the
+  // version follows the repo-pinned Bun, so assert shape, not a literal.
+  expect(Object.keys(report.stockNormalized.identityHeaders)).toEqual(["user-agent"])
+  expect(report.stockNormalized.identityHeaders["user-agent"]).toMatch(/^Bun\/\d+\.\d+\.\d+$/)
   expect(report.larpcodeNormalized.identityHeaders).toEqual(report.stockNormalized.identityHeaders)
 
   const stockBody = report.stockNormalized.body as {
@@ -84,7 +84,6 @@ test("stock OpenCode and LarpCode Direct send one identical request shape", asyn
   // Fixed ids and allowlisted headers stay visible in the report for audit.
   expect(report.stockNormalized.path).toBe("/v1/chat/completions")
   expect(report.stockNormalized.query).toBe("")
-  expect(report.stock.requests[0]?.headers["x-opencode-session-id"]).toBe(PARITY_SESSION_ID)
-  expect(report.stock.requests[0]?.headers["x-opencode-client"]).toBe("cli")
-  expect(report.stock.requests[0]?.headers["user-agent"]).toBe("opencode/stable/2.3.0/cli")
+  expect(report.stock.requests[0]?.headers["user-agent"]).toMatch(/^Bun\/\d+\.\d+\.\d+$/)
+  expect(report.stock.requests[0]?.headers["user-agent"]).toBe(report.stockNormalized.identityHeaders["user-agent"])
 })
