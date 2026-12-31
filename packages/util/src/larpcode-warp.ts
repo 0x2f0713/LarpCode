@@ -25,6 +25,7 @@ import {
 } from "./larpcode-egress-identity.js"
 import {
   cleanupStalePid,
+  foreignLiveOwnerPid,
   readPidRecord,
   removePidFile,
   spawnSupervisor,
@@ -1377,6 +1378,11 @@ function isAlive(pid: number): boolean {
 export async function stopWarp(owner = "default"): Promise<void> {
   const dir = warpStateDir(owner)
   const pidFile = join(dir, PID_FILE)
+  const live = foreignLiveOwnerPid(pidFile)
+  if (live) {
+    writeDiag(`[warp] keep tunnel owner=${live} requested-by=${process.pid} dir-owner=${owner}`)
+    return
+  }
   await stopSupervisedPid(pidFile)
   removePidFile(pidFile)
   await cleanupStaleRotationCandidates(dir)

@@ -26,6 +26,8 @@ export type SupervisorSpec = {
 
 export type PidRecord = {
   readonly supervisorPid?: number
+  /** Server process that spawned the supervisor; the tunnel's live owner. */
+  readonly parentPid?: number
   readonly childPid: number
   readonly kind?: SupervisorKind
   readonly command: string
@@ -147,6 +149,16 @@ export function cleanupStalePid(pidFile: string, marker = "opencode"): { killed:
     /* ignore */
   }
   return { killed: true }
+}
+
+/**
+ * Live server pid that owns the tunnel in pidFile when it is a different
+ * process than the caller; undefined when the tunnel may be stopped.
+ */
+export function foreignLiveOwnerPid(pidFile: string): number | undefined {
+  const parent = readPidRecord(pidFile)?.parentPid
+  if (!parent || parent === process.pid || !isPidAlive(parent)) return undefined
+  return parent
 }
 
 export async function stopSupervisedPid(pidFile: string, timeoutMs = 4_000): Promise<{ stopped: boolean }> {
@@ -277,6 +289,7 @@ export async function runSupervisor(spec: SupervisorSpec): Promise<number> {
   if (child.pid) {
     writePidRecord(pidFile, {
       supervisorPid: process.pid,
+      parentPid: spec.parentPid,
       childPid: child.pid,
       kind: spec.kind,
       command: spec.binary,
