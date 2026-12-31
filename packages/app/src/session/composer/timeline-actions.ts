@@ -37,6 +37,9 @@ export function createTimelineActions(
   }
 
   return {
+    get egressMode() {
+      return view.isChild() ? undefined : actions.egressMode
+    },
     get revert() {
       return view.isChild() ? undefined : actions.revert
     },
@@ -48,21 +51,6 @@ export function createTimelineActions(
     },
     get chooseModel() {
       return view.isChild() ? undefined : actions.chooseModel
-    },
-    get egressMode() {
-      return view.isChild() ? undefined : actions.egressMode
-    },
-    get openNetworkSettings() {
-      return view.isChild() ? undefined : actions.openNetworkSettings
-    },
-    get retryOnce() {
-      return view.isChild() ? undefined : actions.retryOnce
-    },
-    get resetAndRotate() {
-      return view.isChild() ? undefined : actions.resetAndRotate
-    },
-    get copyDebugReport() {
-      return view.isChild() ? undefined : actions.copyDebugReport
     },
     openAttachment: actions.openAttachment,
   }

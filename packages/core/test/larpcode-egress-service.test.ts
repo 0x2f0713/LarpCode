@@ -91,6 +91,54 @@ describe("egress service ownership and modes", () => {
     expect(service.egressOwner()).toBe("custom-owner")
   })
 
+  test("fixed owner falls back to <owner>-<pid> when another live process holds its lock", () => {
+    const dir = path.join(root, "opencode", "larpcode", "egress", "desktop")
+    const lockPath = path.join(dir, "owner.lock")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: process.ppid, at: Date.now(), token: "other" }), "utf8")
+    try {
+      process.argv.push("--service")
+      expect(service.egressOwner()).toBe(`desktop-${process.pid}`)
+      expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).token).toBe("other")
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("reclaims a dead-pid owner lock and releases its lease on reset", () => {
+    const dir = path.join(root, "opencode", "larpcode", "egress", "reclaim-owner")
+    const lockPath = path.join(dir, "owner.lock")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 2_147_483_647, at: Date.now(), token: "stale" }), "utf8")
+    try {
+      process.env.LARPCODE_EGRESS_OWNER = "reclaim-owner"
+      expect(service.egressOwner()).toBe("reclaim-owner")
+      expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).pid).toBe(process.pid)
+      service._resetEgressServiceForTests()
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("reclaims an old unreadable owner lock and releases its lease on shutdown", async () => {
+    const dir = path.join(root, "opencode", "larpcode", "egress", "stale-owner")
+    const lockPath = path.join(dir, "owner.lock")
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(lockPath, "not-json", "utf8")
+    const old = new Date(Date.now() - 120_000)
+    fs.utimesSync(lockPath, old, old)
+    try {
+      process.env.LARPCODE_EGRESS_OWNER = "stale-owner"
+      expect(service.egressOwner()).toBe("stale-owner")
+      expect(JSON.parse(fs.readFileSync(lockPath, "utf8")).pid).toBe(process.pid)
+      await service.shutdownEgressService()
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("Direct starts off, installs the routed fetch, and exposes no credentials", async () => {
     process.env.LARPCODE_EGRESS = "direct"
     expect(await service.startEgressService()).toEqual({ mode: "direct", phase: "off" })

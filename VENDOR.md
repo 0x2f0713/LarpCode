@@ -11,11 +11,11 @@ future sync starts from a known point instead of archaeology.
 | --- | --- |
 | Upstream | https://github.com/anomalyco/opencode.git |
 | Branch | dev |
-| Last synced upstream commit | not recorded |
-| Last synced at | not recorded |
-| Latest upstream commit seen | not recorded |
+| Last synced upstream commit | 5b131f5995a9f7fad458c59a7a5e39686237beb8 |
+| Last synced at | 2026-11-13T17:25:12+05:30 |
+| Latest upstream commit seen | 5b131f5995a9f7fad458c59a7a5e39686237beb8 |
 | Latest upstream commit date | not recorded |
-| Last checked at | not recorded |
+| Last checked at | 2026-12-31T12:20:51.671Z |
 <!-- upstream-sync:end -->
 
 ## Tracking commands

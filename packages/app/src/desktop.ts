@@ -12,9 +12,9 @@ export { ServerConnection, useServers } from "./runtime/server/registry"
 
 export { useGlobal } from "./runtime/server/runtime"
 
-export { DialogConnectProvider } from "./providers/connect/dialog"
-
 export { useTabs } from "./shell/tabs/tabs"
+
+export { useWindowTabActivity, type WindowTabActivity } from "./shell/layout/project-avatar-state"
 
 export { createDraftStore } from "./runtime/persistence/drafts"
 
@@ -23,3 +23,4 @@ export { createNamespaceStorage, type NamespaceStorage } from "./runtime/persist
 export { flushPersisted } from "./runtime/persistence/persist"
 
 export { usePluginServers } from "./runtime/plugin/servers"
+export { DialogConnectProvider, useProviderConnectController } from "./providers/connect/dialog"

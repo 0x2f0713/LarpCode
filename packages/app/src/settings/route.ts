@@ -3,15 +3,17 @@ import { canHoldProjectRoute, type SettingsServerAvailability } from "./servers/
 export type SettingsRootTab =
   | "general"
   | "appearance"
-  | "network"
   | "notifications"
   | "shortcuts"
   | "projects"
   | "workspaces"
   | "providers"
   | "models"
+  | "roles"
+  | "secrets"
   | "extensions"
   | "servers"
+  | "network"
   | "experimental"
   | "about"
 
@@ -21,7 +23,14 @@ declare const pluginTab: unique symbol
 export type SettingsPluginTab = string & { readonly [pluginTab]: true }
 
 /** Root pages that show one server's settings: the selected server, or the default one. */
-export type SettingsServerTab = "projects" | "workspaces" | "providers" | "models" | "extensions"
+export type SettingsServerTab =
+  | "projects"
+  | "workspaces"
+  | "providers"
+  | "models"
+  | "roles"
+  | "secrets"
+  | "extensions"
 
 export type SettingsProjectTab = "general" | "workspaces" | "extensions"
 
@@ -49,15 +58,17 @@ export type SettingsTransientView = Pick<SettingsView, "target" | "searchActivat
 const rootTabs: Record<SettingsRootTab, true> = {
   general: true,
   appearance: true,
-  network: true,
   notifications: true,
   shortcuts: true,
   projects: true,
   workspaces: true,
   providers: true,
   models: true,
+  roles: true,
+  secrets: true,
   extensions: true,
   servers: true,
+  network: true,
   experimental: true,
   about: true,
 }

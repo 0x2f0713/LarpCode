@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import { classifyProviderFailure } from "@opencode/ai/route"
+import { classifyProviderFailure } from "@opencode/ai/provider-error"
 import { diagLogPath } from "@opencode/util/larpcode-egress-state"
 
 export { diagLogPath }
@@ -40,7 +40,7 @@ function token(value: string | undefined): string {
 
 function classification(body: string | undefined): string {
   const reason = classifyProviderFailure({ message: "Provider request failed with HTTP 413", status: 413, rawBody: body })
-  if (reason._tag === "InvalidRequest") return reason.classification ?? "payload-too-large"
+  if (reason._tag === "ContextOverflow") return "context-overflow"
   return "payload-too-large"
 }
 

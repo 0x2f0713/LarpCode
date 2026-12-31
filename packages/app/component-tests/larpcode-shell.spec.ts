@@ -1,8 +1,8 @@
 import type { Locator, Page } from "@playwright/test"
-import { expect, story } from "../../stories/playwright/story"
+import { expect, test as story } from "../../lab/playwright/test"
 import { KITS, palette } from "../src/larpcode-themes"
 
-story.describe.configure({ timeout: 180_000 })
+story.setTimeout(180_000)
 
 const SHELL = "app-larpcode-shell--shell"
 

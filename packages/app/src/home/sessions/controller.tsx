@@ -3,7 +3,7 @@ import { useDialog } from "@opencode/ui/context/dialog"
 import { Button } from "@opencode/ui/button"
 import { DialogFooter, DialogHeader, DialogTitleGroup, Dialog } from "@opencode/ui/dialog"
 import { prefersReducedMotion } from "@opencode/ui/motion"
-import { hashKey, onlineManager, useQueryClient } from "@tanstack/solid-query"
+import { hashKey, onlineManager, useQuery, useQueryClient } from "@tanstack/solid-query"
 import {
   type Accessor,
   createEffect,
@@ -15,24 +15,18 @@ import {
   untrack,
 } from "solid-js"
 import { notifySessionTabsRemoved } from "@/shell/titlebar/session-events"
-import { useCommand } from "@/shell/commands/command"
-import {
-  HOME_SESSION_INDEX_LIMIT,
-  HOME_SESSION_LIMIT,
-  mergeHomeSessionIndex,
-  retainHomeSessions,
-} from "@/home/sessions/index"
-import type { LocalProject } from "@/shell/state/layout"
+import { HOME_SESSION_LIMIT, mergeHomeSessionIndex, retainHomeSessions } from "@/home/sessions/index"
 import { useLanguage } from "@/runtime/i18n/language"
 import { ServerConnection } from "@/runtime/server/registry"
-import { batches } from "@opencode/util/session-import"
-import { useGlobal, type ServerCtx } from "@/runtime/server/runtime"
+import { useGlobal } from "@/runtime/server/runtime"
+import { mergeRootSessionIndex } from "@/runtime/server/session-index"
 import { sessionHasOpenTab, useTabs } from "@/shell/tabs/tabs"
 import { errorMessage } from "@/shell/layout/helpers"
 import { useSessionTabAvatarState } from "@/shell/layout/project-avatar-state"
 import { sessionTreeIDs } from "@/session/requests/session-request-tree"
 import { pathKey } from "@/workspaces/path-key"
 import { createSessionExporter } from "@/session/commands/export-session"
+import { useSessionTitleRegenerator } from "@/session/commands/regenerate-title"
 import {
   createSessionDeleteState,
   selectSessionDeleteView,
@@ -45,7 +39,7 @@ import { usePlatform } from "@/runtime/platform/platform"
 import { sessionLabel, sessionTitle } from "@/session/title"
 import { showToast } from "@/shell/notifications/toast"
 import { archiveHomeSession } from "./archive"
-import { homeSessionsQuery } from "./queries"
+import { homeSessionsQuery, lookupHomeSession, projectSessionDirectories, projectSessionsQuery } from "./queries"
 import {
   HOME_SESSIONS_STALE_MS,
   INITIAL_HOME_SESSIONS_LOAD_STATE,
@@ -59,15 +53,6 @@ import {
 } from "./load-machine"
 import type { HomeController } from "../model"
 import { buildHomeSessionRecords, homeProjectForSession, homeSessionLocation, type HomeSessionRecord } from "./records"
-import { OpenCodeImportDialog } from "./import-dialog"
-import {
-  INITIAL_OPENCODE_IMPORT_STATE,
-  transitionOpenCodeImport,
-  type OpenCodeImportEffect,
-  type OpenCodeImportEvent,
-  type OpenCodeImportState,
-  type OpenCodeImportTarget,
-} from "./opencode-import-machine"
 
 export type { HomeSessionRecord } from "./records"
 
@@ -79,13 +64,8 @@ export type HomeSessionGroup = {
 
 export type OpenSessionOptions = { background?: boolean }
 
-const OPENCODE_IMPORT_DIALOG_ID = "home-opencode-import"
-const OPENCODE_IMPORT_PAGE_SIZE = 250
-const OPENCODE_IMPORT_MAX_BATCH_BYTES = 8 * 1024 * 1024
-
 export function createHomeSessionsController(home: HomeController) {
   const tabs = useTabs()
-  const command = useCommand()
   const dialog = useDialog()
   const language = useLanguage()
   const platform = usePlatform()
@@ -98,7 +78,7 @@ export function createHomeSessionsController(home: HomeController) {
     if (!selected) return
     const project = home.project.selected()
 
-    return project ? directories(project) : [selected]
+    return project ? projectSessionDirectories(project) : [selected]
   })
 
   const [load, setLoad] = createSignal(INITIAL_HOME_SESSIONS_LOAD_STATE)
@@ -239,288 +219,6 @@ export function createHomeSessionsController(home: HomeController) {
   )
   onCleanup(() => dispatchLoad({ type: "disposed" }))
 
-  const [importState, setImportState] = createSignal<OpenCodeImportState>(INITIAL_OPENCODE_IMPORT_STATE)
-  const importQueue: OpenCodeImportEvent[] = []
-  const importRuns = new Map<number, { cancelled: boolean }>()
-  const importDialogs = new Map<number, AbortController>()
-
-  const dispatchImport = (event: OpenCodeImportEvent) =>
-    untrack(() => {
-      importQueue.push(event)
-      if (importQueue.length === 1) drainImport()
-    })
-
-  function drainImport() {
-    while (importQueue.length > 0) {
-      const event = importQueue[0]!
-
-      try {
-        const previous = importState()
-        const next = transitionOpenCodeImport(previous, event)
-
-        if (next.state !== previous) setImportState(next.state)
-        next.effects.forEach((effect) => {
-          Promise.try(() => runImportEffect(effect)).catch((cause: unknown) =>
-            console.error("[opencode.import]", cause),
-          )
-        })
-      } finally {
-        importQueue.shift()
-      }
-    }
-  }
-
-  function runImportEffect(effect: OpenCodeImportEffect) {
-    if (effect.type === "dialog.open") {
-      const controller = new AbortController()
-
-      importDialogs.set(effect.attempt, controller)
-      void dialog.show(
-        () => <OpenCodeImportDialog state={importState()} dispatch={dispatchImport} />,
-        () => {
-          importDialogs.delete(effect.attempt)
-          dispatchImport({ type: "dialog.dismissed", attempt: effect.attempt })
-        },
-        OPENCODE_IMPORT_DIALOG_ID,
-        controller.signal,
-      )
-
-      return
-    }
-
-    if (effect.type === "dialog.close") {
-      importDialogs.get(effect.attempt)?.abort()
-      importDialogs.delete(effect.attempt)
-      dialog.close(OPENCODE_IMPORT_DIALOG_ID)
-
-      return
-    }
-
-    const bridge = platform.opencodeImport
-
-    if (effect.type === "list.load") {
-      if (!bridge) {
-        dispatchImport({
-          type: "list.failed",
-          attempt: effect.attempt,
-          cause: new Error(language.t("home.sessions.import.loadFailedFallback")),
-        })
-
-        return
-      }
-
-      void bridge.list().then(
-        (list) => dispatchImport({ type: "list.succeeded", attempt: effect.attempt, list }),
-        (cause: unknown) => dispatchImport({ type: "list.failed", attempt: effect.attempt, cause }),
-      )
-
-      return
-    }
-
-    if (effect.type === "prepare.run") {
-      if (!bridge) {
-        dispatchImport({
-          type: "prepare.failed",
-          attempt: effect.attempt,
-          cause: new Error(language.t("home.sessions.import.loadFailedFallback")),
-        })
-
-        return
-      }
-
-      void bridge
-        .prepare({
-          database: effect.session.database,
-          sessionID: effect.session.id,
-          directory: effect.target.directory,
-        })
-        .then(
-          (prepared) =>
-            dispatchImport({
-              type: "prepare.succeeded",
-              attempt: effect.attempt,
-              token: prepared.token,
-              info: prepared.info,
-              title: prepared.title,
-              total: prepared.total,
-            }),
-          (cause: unknown) => dispatchImport({ type: "prepare.failed", attempt: effect.attempt, cause }),
-        )
-
-      return
-    }
-
-    if (effect.type === "import.run") {
-      const ctx = home.server.context(effect.target.conn)
-
-      if (!ctx) {
-        dispatchImport({
-          type: "import.failed",
-          attempt: effect.attempt,
-          cause: new Error(language.t("home.sessions.import.serverUnavailable")),
-        })
-
-        return
-      }
-
-      if (!bridge) {
-        dispatchImport({
-          type: "import.failed",
-          attempt: effect.attempt,
-          cause: new Error(language.t("home.sessions.import.loadFailedFallback")),
-        })
-
-        return
-      }
-
-      const run = { cancelled: false }
-
-      importRuns.set(effect.attempt, run)
-      void uploadImport(effect, ctx, bridge, run)
-
-      return
-    }
-
-    if (effect.type === "import.cancel") {
-      const run = importRuns.get(effect.attempt)
-
-      if (run) run.cancelled = true
-
-      return
-    }
-
-    if (effect.type === "token.release") {
-      if (bridge) void bridge.release(effect.token).catch(() => undefined)
-
-      return
-    }
-
-    if (effect.type === "session.cleanup") {
-      void cleanupImportedSession(effect.target, effect.sessionID)
-
-      return
-    }
-
-    if (effect.type === "session.imported") {
-      void queryClient.invalidateQueries({ queryKey: ["home-sessions", effect.target.conn], exact: true })
-      home.project.openProjectSession(effect.target.conn, effect.target.directory, effect.session)
-
-      return
-    }
-
-    if (effect.type === "toast.success") {
-      showToast({
-        variant: "success",
-        title: language.plural("home.sessions.import.success", effect.count, { title: effect.title }),
-      })
-
-      return
-    }
-
-    if (effect.type === "toast.failed") {
-      const detail = errorMessage(effect.cause, "")
-
-      showToast({
-        variant: "error",
-        title: language.t("home.sessions.import.failedTitle"),
-        ...(detail ? { description: detail } : {}),
-      })
-    }
-  }
-
-  async function uploadImport(
-    effect: Extract<OpenCodeImportEffect, { type: "import.run" }>,
-    ctx: ServerCtx,
-    bridge: NonNullable<typeof platform.opencodeImport>,
-    run: { cancelled: boolean },
-  ) {
-    const api = ctx.sdk.api.experimental.session
-
-    try {
-      let imported: SessionInfo | undefined
-      let offset: number | undefined = 0
-      let done = 0
-
-      while (offset !== undefined) {
-        if (run.cancelled) return
-        const page = await bridge.page({ token: effect.token, offset, limit: OPENCODE_IMPORT_PAGE_SIZE })
-        if (run.cancelled) return
-
-        const chunks = batches(page.messages, {
-          maxMessages: OPENCODE_IMPORT_PAGE_SIZE,
-          maxBytes: OPENCODE_IMPORT_MAX_BATCH_BYTES,
-        })
-
-        for (const chunk of chunks) {
-          if (run.cancelled) return
-          // SAFETY: desktop main encodes every message with the schema the server import endpoint accepts.
-          // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
-          const messages = chunk as Parameters<typeof api.import>[0]["messages"]
-
-          if (!imported) {
-            // SAFETY: desktop main builds the import info with the schema the server import endpoint accepts.
-            // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
-            const info = effect.info as Parameters<typeof api.import>[0]["info"]
-            const created = await api.import({ info, messages, location: { directory: effect.target.directory } })
-
-            if (run.cancelled) {
-              await cleanupImportedSession(effect.target, created.id)
-
-              return
-            }
-
-            imported = created
-            dispatchImport({ type: "import.created", attempt: effect.attempt, session: created })
-          } else {
-            await api.importAppend({ sessionID: imported.id, messages })
-          }
-
-          if (run.cancelled) return
-          done += chunk.length
-          dispatchImport({ type: "import.progress", attempt: effect.attempt, done })
-        }
-
-        offset = page.next !== undefined && page.next > offset ? page.next : undefined
-      }
-
-      if (run.cancelled) return
-      if (!imported) {
-        // Like the TUI, a session with no messages still lands as an empty session instead of being dropped.
-        // SAFETY: desktop main builds the import info with the schema the server import endpoint accepts.
-        // oxlint-disable-next-line anti-slop/require-safety-comment-for-type-assertion -- see SAFETY above
-        const info = effect.info as Parameters<typeof api.import>[0]["info"]
-        const created = await api.import({ info, messages: [], location: { directory: effect.target.directory } })
-
-        if (run.cancelled) {
-          await cleanupImportedSession(effect.target, created.id)
-
-          return
-        }
-
-        imported = created
-        dispatchImport({ type: "import.created", attempt: effect.attempt, session: created })
-      }
-
-      dispatchImport({ type: "import.succeeded", attempt: effect.attempt, session: imported })
-    } catch (cause) {
-      if (run.cancelled) return
-      dispatchImport({ type: "import.failed", attempt: effect.attempt, cause })
-    } finally {
-      importRuns.delete(effect.attempt)
-    }
-  }
-
-  async function cleanupImportedSession(target: OpenCodeImportTarget, sessionID: string) {
-    const ctx = home.server.context(target.conn)
-
-    if (ctx) await ctx.data.session.remove(sessionID).catch(() => undefined)
-    await queryClient
-      .invalidateQueries({ queryKey: ["home-sessions", target.conn], exact: true })
-      .catch(() => undefined)
-  }
-
-  onCleanup(() => dispatchImport({ type: "disposed" }))
-
   const fetchedSessions = createMemo(() => {
     // The machine settles after the cache write it reports, so a new phase always reads the new list.
     cacheVersion()
@@ -530,42 +228,9 @@ export function createHomeSessionsController(home: HomeController) {
     return (conn && queryClient.getQueryData<SessionInfo[]>(["home-sessions", conn])) || []
   })
 
-  // The shared index holds one bounded page of the newest sessions. A project scoped to older history asks the server
-  // for that directory's newest sessions directly, so selecting a quiet project still lists its sessions.
-  const [scopedSessions, setScopedSessions] = createSignal<SessionInfo[]>([])
-  let scopedKey: string | undefined
-
-  createEffect(() => {
-    const directories = projectDirectories()
-    const conn = home.server.focused()
-    const ctx = home.server.focusedContext()
-
-    if (!directories || !conn || !ctx) {
-      scopedKey = undefined
-      setScopedSessions([])
-
-      return
-    }
-
-    const key = `${ServerConnection.key(conn)}\0${directories.map(pathKey).join("\0")}`
-
-    if (key === scopedKey) return
-    scopedKey = key
-    const controller = new AbortController()
-    setScopedSessions([])
-    void Promise.allSettled(
-      directories.map((directory) =>
-        ctx.sdk.api.session.list(
-          { directory, limit: HOME_SESSION_INDEX_LIMIT, order: "desc", parentID: null },
-          { signal: controller.signal },
-        ),
-      ),
-    ).then((results) => {
-      if (controller.signal.aborted) return
-      setScopedSessions(results.flatMap((result) => (result.status === "fulfilled" ? result.value.data : [])))
-    })
-    onCleanup(() => controller.abort())
-  })
+  const scoped = useQuery(() =>
+    projectSessionsQuery(home.server.focused(), home.server.focusedContext(), projectDirectories()),
+  )
 
   const indexedSessions = createMemo(() => {
     const ctx = home.server.focusedContext()
@@ -574,22 +239,43 @@ export function createHomeSessionsController(home: HomeController) {
     if (!ctx || !conn) return []
 
     return retainHomeSessions(
-      ctx.data.session.apply(
-        mergeHomeSessionIndex([...fetchedSessions(), ...scopedSessions()], ctx.data.session.known()),
-      ),
+      ctx.data.session
+        .apply(
+          mergeHomeSessionIndex(
+            [...fetchedSessions(), ...(scoped.isPending ? [] : (scoped.data?.().sessions ?? []))],
+            ctx.data.session.known(),
+          ),
+        )
+        .filter((session) => session.time.archived === undefined),
       HOME_SESSION_LIMIT,
       Date.now(),
     )
   })
 
-  const allRecords = createMemo(() =>
+  const recordsFor = (sessions: () => SessionInfo[]) =>
     buildHomeSessionRecords({
-      sessions: indexedSessions,
+      sessions,
       projectDirectories,
       projects: home.project.list,
       resolveProject: (session) => home.server.focusedContext()?.projects.forSession(session),
-    }),
-  )
+    })
+
+  const allRecords = createMemo(() => recordsFor(indexedSessions))
+
+  // Search adds the server's title matches to the index. They read through the live store like the index, so a rename,
+  // archive or delete since the request shows; archived matches stay only when the search asked for them.
+  const searchRecords = (found: readonly SessionInfo[] = [], archived = false) => {
+    const ctx = home.server.focusedContext()
+
+    if (!ctx || found.length === 0) return allRecords()
+    const ids = new Set(found.map((session) => session.id))
+
+    const matches = ctx.data.session
+      .apply(mergeRootSessionIndex(found, ctx.data.session.known().filter((session) => ids.has(session.id))))
+      .filter((session) => archived || session.time.archived === undefined)
+
+    return recordsFor(() => [...matches, ...indexedSessions()])
+  }
 
   const records = createMemo(() => allRecords().slice(0, HOME_SESSION_LIMIT))
   const groups = createMemo(() => groupSessions(records(), language))
@@ -639,39 +325,6 @@ export function createHomeSessionsController(home: HomeController) {
       })
   })
 
-  command.register("palette", () => [
-    {
-      id: "command.palette",
-      title: language.t("command.palette"),
-      hidden: true,
-      onSelect: async () => {
-        const conn = home.server.focused()
-
-        if (!conn) return
-        const ctx = home.server.focusedContext()
-
-        if (!ctx) return
-        const { HomeCommandPalette } = await import("../start/command-palette")
-        void dialog.show(() => (
-          <HomeCommandPalette
-            server={conn}
-            onSelectSession={(entry) => {
-              if (!entry.sessionID || !entry.directory || !entry.server) return
-              const sessionID = entry.sessionID
-              const server = entry.server
-              const directory = entry.project?.worktree ?? entry.directory
-              ctx.projects.touch(directory)
-              void startTransition(() => {
-                const tab = tabs.addSessionTab({ server, sessionId: sessionID })
-                tabs.select(tab)
-              })
-            }}
-          />
-        ))
-      },
-    },
-  ])
-
   // A save the caller cancelled still updates the list if the server took it.
   const rename = async (server: ServerConnection.Key, session: SessionInfo, title: string, signal?: AbortSignal) => {
     const conn = home.server.list().find((item) => ServerConnection.key(item) === server)
@@ -705,6 +358,7 @@ export function createHomeSessionsController(home: HomeController) {
   }
 
   const exporter = createSessionExporter()
+  const titleRegenerator = useSessionTitleRegenerator()
 
   const serverContext = (server: ServerConnection.Key) => {
     const conn = home.server.list().find((item) => ServerConnection.key(item) === server)
@@ -816,24 +470,6 @@ export function createHomeSessionsController(home: HomeController) {
     )
   }
 
-  function importTargetDirectory(): string | undefined {
-    const project = home.project.newSession()?.worktree
-    if (project) return project
-    const selected = home.selection.value().directory
-    if (selected) return selected
-    const ctx = home.server.focusedContext()
-    if (!ctx) return undefined
-    return (
-      ctx.projects.last()?.worktree ||
-      ctx.projects.unique()[0]?.worktree ||
-      ctx.sync.data.project[0]?.worktree ||
-      ctx.sync.data.path.directory ||
-      ctx.sync.data.path.worktree ||
-      ctx.sync.data.path.home ||
-      undefined
-    )
-  }
-
   return {
     copy: {
       language,
@@ -844,7 +480,9 @@ export function createHomeSessionsController(home: HomeController) {
       listView: createMemo(() => selectHomeSessionsListView(load(), groups().length > 0)),
       loading: () => selectHomeSessionsSearchLoading(load()),
       retry: () => dispatchLoad({ type: "retry" }),
-      searchRecords: allRecords,
+      searchRecords,
+      /** The selected project's directories, which scope the server's title search; none searches the whole server. */
+      searchDirectories: projectDirectories,
     },
     platform: {
       desktop: platform.platform === "desktop",
@@ -857,21 +495,13 @@ export function createHomeSessionsController(home: HomeController) {
       showProjectName: () => !home.project.selected(),
       server: () => home.selection.value().server,
       canCreate: () => !!home.project.newSession(),
-      canImport: () => !!platform.opencodeImport && !!importTargetDirectory(),
-      import: () => {
-        const conn = home.server.focused()
-        const directory = importTargetDirectory()
-
-        if (!conn || !directory || !platform.opencodeImport) return
-        dispatchImport({ type: "import.requested", target: { conn, directory } })
-      },
       lookup: async (sessionID: string, signal?: AbortSignal) => {
         const ctx = home.server.focusedContext()
 
         if (!ctx) return
-        const result = await ctx.sdk.api.session.get({ sessionID }, { signal })
+        const result = await lookupHomeSession(ctx, sessionID, signal)
 
-        if (result.time.archived) return
+        if (!result) return
 
         return buildHomeSessionRecords({
           sessions: () => [result],
@@ -924,6 +554,10 @@ export function createHomeSessionsController(home: HomeController) {
         })
       },
       rename,
+      regenerateTitle: (server: ServerConnection.Key, session: SessionInfo) =>
+        titleRegenerator.regenerate({ server, sessionID: session.id, previousTitle: session.title }),
+      regeneratingTitle: (server: ServerConnection.Key, session: SessionInfo) =>
+        titleRegenerator.regenerating({ server, sessionID: session.id }),
       export: (server: ServerConnection.Key, session: SessionInfo) =>
         exporter.export({ server, sessionID: session.id }),
       exporting: (server: ServerConnection.Key, session: SessionInfo) =>
@@ -939,10 +573,6 @@ export function createHomeSessionsController(home: HomeController) {
       },
     },
   }
-}
-
-function directories(project: LocalProject) {
-  return [project.worktree, ...(project.sandboxes ?? [])]
 }
 
 const HOME_ROW_SELECTOR = '[data-component="home-session-row-container"]'
@@ -980,7 +610,10 @@ function localDay(date: Date) {
   return date.getFullYear() * 10_000 + date.getMonth() * 100 + date.getDate()
 }
 
-function groupSessions(records: HomeSessionRecord[], language: ReturnType<typeof useLanguage>): HomeSessionGroup[] {
+export function groupSessions(
+  records: HomeSessionRecord[],
+  language: ReturnType<typeof useLanguage>,
+): HomeSessionGroup[] {
   const now = new Date()
   const today = localDay(now)
   const yesterday = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1))

@@ -1,28 +1,85 @@
 import { describe, expect, test } from "bun:test"
-import { WebSocketTransport } from "@opencode/ai/route"
+import type { BunPlugin } from "bun"
+import { join } from "node:path"
+import { App } from "@opencode/core/app"
+import { AIHttpClient, aiHttpClient } from "@opencode/core/effect/app-node-platform"
 import { WebSocketConstructor } from "@opencode/core/effect/websocket-constructor"
-import {
-  EgressNotReadyError,
-  resetEgressSnapshot,
-  setEgressSnapshot,
-  type EgressSnapshot,
-} from "@opencode/util/larpcode-egress-state"
-import { Effect } from "effect"
-import { Headers } from "effect/http"
+import { httpClient } from "@opencode/util/effect/app-node-platform"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Effect, Layer } from "effect"
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
 import { Socket } from "effect/socket"
+import { layer } from "../src/effect/websocket-constructor/websocket-constructor.workerd.js"
 
-const makeServer = (fetch: (request: Request, server: Bun.Server<undefined>) => Response | undefined) =>
+const externalizeBare: BunPlugin = {
+  name: "externalize-bare",
+  setup(build) {
+    build.onResolve({ filter: /^[^.#/]/ }, (args) => ({ path: args.path, external: true }))
+  },
+}
+
+const bundle = async (conditions: Array<string>) => {
+  const result = await Bun.build({
+    entrypoints: [join(import.meta.dir, "../src/effect/websocket-constructor.ts")],
+    target: "browser",
+    conditions,
+    plugins: [externalizeBare],
+    throw: false,
+  })
+  expect(result.logs).toEqual([])
+  expect(result.success).toBe(true)
+  return result.outputs[0].text()
+}
+
+const makeServer = (
+  fetch: (request: Request, server: Bun.Server<undefined>) => Response | undefined,
+  websocket: Bun.WebSocketHandler<undefined> = { message() {} },
+) =>
   Effect.acquireRelease(
     Effect.sync(() =>
       Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         fetch,
-        websocket: { message() {} },
+        websocket,
       }),
     ),
     (server) => Effect.promise(() => server.stop(true)),
   )
+
+describe("AI HTTP client", () => {
+  test("sends OpenCode's User-Agent unless the request sets its own", async () => {
+    const agents: Array<string | undefined> = []
+    const recording = HttpClient.make((request) =>
+      Effect.sync(() => {
+        agents.push(request.headers["user-agent"])
+        return HttpClientResponse.fromWeb(request, Response.json({}))
+      }),
+    )
+    const app = App.make({ version: "1.2.3", channel: "latest" })
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const http = yield* AIHttpClient
+        yield* http.execute(HttpClientRequest.post("https://api.openai.com/v1/images/generations"))
+        yield* http.execute(
+          HttpClientRequest.post("https://api.openai.com/v1/responses").pipe(
+            HttpClientRequest.setHeader("User-Agent", "provider/1"),
+          ),
+        )
+      }).pipe(
+        Effect.provide(
+          LayerNode.compile(aiHttpClient, {
+            replacements: [
+              httpClient.replace(Layer.succeed(HttpClient.HttpClient, recording)),
+              App.node.replace(Layer.succeed(App.Service, app)),
+            ],
+          }),
+        ),
+      ),
+    )
+    expect(agents).toEqual([App.useragent(app), "provider/1"])
+  })
+})
 
 describe("WebSocket network policy", () => {
   test("uses protocol-specific and standard proxy variables", () => {
@@ -62,112 +119,6 @@ describe("WebSocket network policy", () => {
     ).toBeUndefined()
   })
 
-  test("resolves tunnel-mode WebSocket routes from the snapshot", () => {
-    const environment = {
-      HTTPS_PROXY: "http://ambient.test:8080",
-      NO_PROXY: "provider.test,opencode.ai",
-    }
-    const warp: EgressSnapshot = {
-      mode: "warp",
-      phase: "ready",
-      exitIp: "203.0.113.9",
-      warp: { httpUrl: "http://127.0.0.1:19191", exitIp: "203.0.113.9" },
-    }
-    const tor: EgressSnapshot = {
-      mode: "tor",
-      phase: "ready",
-      exitIp: "203.0.113.10",
-      tor: { socksUrl: "socks5://127.0.0.1:19250", httpUrl: "http://127.0.0.1:19251" },
-    }
-    const direct: EgressSnapshot = { mode: "direct", phase: "off" }
-
-    // Tunnel routes ignore ambient proxy variables and NO_PROXY entirely.
-    expect(WebSocketConstructor.resolveProxy("wss://provider.test/v1", { snapshot: warp, environment })).toBe(
-      "http://127.0.0.1:19191",
-    )
-    expect(WebSocketConstructor.resolveProxy("wss://provider.test/v1", { snapshot: tor, environment })).toBeUndefined()
-    expect(WebSocketConstructor.resolveProxy("wss://opencode.ai/v1", { snapshot: tor, environment })).toBe(
-      "http://127.0.0.1:19251",
-    )
-    // Direct decisions inside tunnel mode bypass ambient proxies.
-    expect(WebSocketConstructor.resolveProxy("wss://127.0.0.1:8443/v1", { snapshot: warp, environment })).toBeUndefined()
-    // Direct mode preserves the historical ambient proxy behavior.
-    expect(
-      WebSocketConstructor.resolveProxy("wss://provider.test/v1", {
-        snapshot: direct,
-        environment: { HTTPS_PROXY: "http://ambient.test:8080" },
-      }),
-    ).toBe("http://ambient.test:8080")
-    expect(WebSocketConstructor.resolveProxy("wss://provider.test/v1", { snapshot: direct, environment })).toBeUndefined()
-    // A selected tunnel that is not ready fails closed.
-    expect(() =>
-      WebSocketConstructor.resolveProxy("wss://provider.test/v1", {
-        snapshot: { mode: "warp", phase: "starting", step: "Starting WARP" },
-        environment,
-      }),
-    ).toThrow(EgressNotReadyError)
-  })
-
-  test("masks NO_PROXY for tunnel WebSockets and disables ambient proxies on direct decisions", async () => {
-    const originalNoProxy = process.env.NO_PROXY
-    const originalLowerNoProxy = process.env.no_proxy
-    const OriginalWebSocket = globalThis.WebSocket
-    const calls: Array<{
-      readonly url: string
-      readonly options: { readonly proxy?: string | false }
-      readonly noProxy: string | undefined
-      readonly lowerNoProxy: string | undefined
-    }> = []
-    class FakeWebSocket {
-      constructor(url: string, options: { readonly proxy?: string | false }) {
-        calls.push({
-          url,
-          options,
-          noProxy: process.env.NO_PROXY,
-          lowerNoProxy: process.env.no_proxy,
-        })
-      }
-      close() {}
-    }
-    ;(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket
-    try {
-      setEgressSnapshot({
-        mode: "warp",
-        phase: "ready",
-        exitIp: "203.0.113.9",
-        warp: { httpUrl: "http://127.0.0.1:19191", exitIp: "203.0.113.9" },
-      })
-      process.env.NO_PROXY = "provider.test"
-      process.env.no_proxy = "provider.test"
-      const constructor = await Effect.runPromise(
-        Effect.gen(function* () {
-          return yield* Socket.WebSocketConstructor
-        }).pipe(Effect.provide(WebSocketConstructor.layer)),
-      )
-
-      constructor("wss://provider.test/v1", { headers: { authorization: "Bearer secret" } } as never)
-      expect(calls[0]?.options.proxy).toBe("http://127.0.0.1:19191")
-      expect(calls[0]?.noProxy).toBeUndefined()
-      expect(calls[0]?.lowerNoProxy).toBeUndefined()
-      expect(process.env.NO_PROXY).toBe("provider.test")
-      expect(process.env.no_proxy).toBe("provider.test")
-
-      constructor("wss://127.0.0.1:8443/v1", undefined)
-      expect(calls[1]?.options.proxy).toBe(false)
-      expect(calls[1]?.noProxy).toBe("provider.test")
-
-      setEgressSnapshot({ mode: "warp", phase: "starting", step: "Starting WARP" })
-      expect(() => constructor("wss://provider.test/v1", undefined)).toThrow(EgressNotReadyError)
-    } finally {
-      ;(globalThis as { WebSocket: unknown }).WebSocket = OriginalWebSocket
-      resetEgressSnapshot()
-      if (originalNoProxy === undefined) delete process.env.NO_PROXY
-      else process.env.NO_PROXY = originalNoProxy
-      if (originalLowerNoProxy === undefined) delete process.env.no_proxy
-      else process.env.no_proxy = originalLowerNoProxy
-    }
-  })
-
   test("rejects redirects without forwarding authorization", async () => {
     let destinationRequests = 0
     await Effect.runPromise(
@@ -186,13 +137,86 @@ describe("WebSocket network policy", () => {
         )
         const constructor = yield* Socket.WebSocketConstructor
 
-        yield* WebSocketTransport.open({
-          url: redirect.url.toString().replace(/^http/, "ws"),
-          headers: Headers.fromInput({ authorization: "Bearer secret" }),
-        }).pipe(Effect.provideService(Socket.WebSocketConstructor, constructor), Effect.flip)
+        const socket = constructor(redirect.url.toString().replace(/^http/, "ws"), {
+          headers: { authorization: "Bearer secret" },
+        })
+        // The redirected handshake fails instead of opening.
+        yield* Effect.callback<void>((resume) => {
+          socket.addEventListener("error", () => resume(Effect.void), { once: true })
+          socket.addEventListener("close", () => resume(Effect.void), { once: true })
+        })
 
         expect(destinationRequests).toBe(0)
       }).pipe(Effect.scoped, Effect.provide(WebSocketConstructor.layer)),
     )
+  })
+})
+
+describe("workerd WebSocketConstructor", () => {
+  test("uses globalThis.WebSocket and rejects handshake header options", async () => {
+    const protocols: Array<string | null> = []
+    await Effect.runPromise(
+      Effect.gen(function* () {
+        const server = yield* makeServer(
+          (request, srv) => {
+            const protocol = request.headers.get("sec-websocket-protocol")
+            protocols.push(protocol)
+            if (srv.upgrade(request, protocol ? { headers: { "sec-websocket-protocol": protocol } } : undefined))
+              return undefined
+            return new Response("upgrade failed", { status: 426 })
+          },
+          {
+            open(ws) {
+              ws.send("hello")
+            },
+            message() {},
+          },
+        )
+        const url = server.url.toString().replace(/^http/, "ws")
+        const constructor = yield* Socket.WebSocketConstructor
+
+        const direct = yield* Effect.acquireRelease(
+          Effect.sync(() => constructor(url)),
+          (ws) => Effect.sync(() => ws.close(1000)),
+        )
+        expect(direct).toBeInstanceOf(globalThis.WebSocket)
+
+        const socket = yield* Socket.makeWebSocket(url, { protocols: "chat" })
+        const reader = yield* socket.reader
+        const frames = yield* reader.pull
+        const first = frames[0]
+        expect(typeof first === "string" ? first : new TextDecoder().decode(first)).toBe("hello")
+        expect(protocols).toContain("chat")
+
+        expect(() => constructor(url, { headers: { authorization: "Bearer secret" } })).toThrow(TypeError)
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+    )
+  })
+})
+
+// Skipped on Windows: Bun.build inside `bun test` panics Bun 1.3.14 on Windows
+// (see sqlite-bundle.test.ts). Package.json condition resolution is platform-independent.
+describe.skipIf(process.platform === "win32")("websocket-constructor bundle conditions", () => {
+  test("workerd conditions use global WebSocket without Node ws or proxy agents", async () => {
+    const output = await bundle(["workerd"])
+    expect(output).not.toContain("@effect/platform-node/NodeWS")
+    expect(output).not.toContain("http-proxy-agent")
+    expect(output).not.toContain("https-proxy-agent")
+    expect(output).toContain("layerWebSocketConstructorGlobal")
+  })
+
+  test("bun conditions use Bun WebSocket without Node ws or proxy agents", async () => {
+    const output = await bundle(["bun"])
+    expect(output).not.toContain("@effect/platform-node/NodeWS")
+    expect(output).not.toContain("http-proxy-agent")
+    expect(output).not.toContain("https-proxy-agent")
+    expect(output).toContain("globalThis.WebSocket")
+  })
+
+  test.each([[["node"]], [[]]])("%p conditions select NodeWS and proxy agents", async (conditions) => {
+    const output = await bundle(conditions)
+    expect(output).toContain("@effect/platform-node/NodeWS")
+    expect(output).toContain("http-proxy-agent")
+    expect(output).toContain("https-proxy-agent")
   })
 })

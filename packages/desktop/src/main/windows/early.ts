@@ -1,11 +1,8 @@
 import { randomUUID } from "node:crypto"
-import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { app, BrowserWindow, screen, shell } from "electron"
 import { resolveExternalURL } from "../files/external-url"
-import { devToolsEnabled } from "../service/shield"
 import { windowArguments } from "./bootstrap"
 import { WINDOW_IDS_KEY } from "../storage/keys"
 import { getStore } from "../storage/store"
@@ -75,32 +72,6 @@ const displays = {
   matching: (bounds: Electron.Rectangle) => screen.getDisplayMatching(bounds).bounds,
 }
 
-// LarpCode splash sentinel. The WPF splash polls a flag file instead of a
-// window-title heuristic that drifts whenever the first-paint title changes,
-// which left the splash on screen until its 90s deadline. Writing a flag the
-// moment the first window shows gives the splash a deterministic close signal
-// with no title coupling.
-//
-// Fires on both `ready-to-show` (renderer-painted) and `show` (BrowserWindow
-// visible). Belt-and-suspenders: Linux/Wayland occasionally swallows
-// ready-to-show, and the `show` path catches the deferReveal branch on
-// maximized Windows launches. Multiple writes are idempotent -- same path,
-// same shape, the splash only inspects mtime.
-//
-// os.tmpdir() returns the user-level temp directory; the splash reads from
-// $env:TEMP which resolves to the same path on Windows. One file name is
-// shared across every launch; the splash clears a stale one older than ~60s
-// at startup so a previous Electron's write can't false-close the current
-// splash.
-const SPLASH_READY_FLAG = path.join(os.tmpdir(), "larpcode-splash-done.flag")
-function writeSplashReadyFlag() {
-  try {
-    fs.writeFileSync(SPLASH_READY_FLAG, `${process.pid}\n${Date.now()}\n${app.getVersion()}\n`)
-  } catch {
-    /* best-effort; splash has a window-title + 90s deadline fallback */
-  }
-}
-
 // Creates and shows the first restored window the moment Electron is ready, before the rest of the
 // main process has loaded. The frame options mirror windowAppearance(); the persisted background
 // colour stands in for the theme until the renderer applies it, so the window is on screen while the
@@ -124,11 +95,8 @@ export function createEarlyWindow() {
     height: state.height,
     show: !deferReveal,
     autoHideMenuBar: true,
-    title: "LarpCode",
+    title: "OpenCode",
     icon: path.join(icons, `icon.${process.platform === "win32" ? "ico" : "png"}`),
-    // The first window is adopted by the full window manager and starts on
-    // the opaque stored base, matching windowAppearance().
-    transparent: false,
     backgroundColor: storedBackgroundColor(),
     ...platformFrame(tone(), zoom),
     webPreferences: {
@@ -136,8 +104,6 @@ export function createEarlyWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      // Same rule as the full window: no inspector on a packaged renderer.
-      devTools: devToolsEnabled(),
       // The renderer boots in this window, so it starts at the saved zoom instead of jumping to it later.
       zoomFactor: zoom,
       additionalArguments: windowArguments(id),
@@ -151,8 +117,6 @@ export function createEarlyWindow() {
   const entry: EarlyWindow = { id, win, state, shownAt: Date.now() }
 
   dispatch({ type: "early.created", id, entry })
-  win.once("ready-to-show", writeSplashReadyFlag)
-  win.once("show", writeSplashReadyFlag)
   win.once("closed", () => dispatch({ type: "early.closed", entry }))
   // The renderer boots while the main bundle and layers load, instead of after them. Everything the
   // page needs before its first request is wired here; the IPC port arrives once the layers are up.

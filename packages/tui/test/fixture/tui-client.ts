@@ -166,66 +166,10 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
         location: { directory, project: { id: "proj_test", directory, canonical: directory } },
         data: null,
       })
-    if (url.pathname === "/_larpcode/settings")
+    if (url.pathname === "/api/experimental/flag")
       return json({
-        ok: true,
-        settings: {
-          autoRotate: true,
-          autoReset: true,
-          autoRotateMaxPerHour: 30,
-          forceTor: false,
-          egress: "warp",
-          warpProtocol: "masque",
-        },
-        sources: { autoRotate: "default", autoReset: "default", forceTor: "default", egress: "default", warpProtocol: "default" },
-        settingsPath: "/tmp/larpcode-settings.json",
-        autoJb: {
-          enabled: false,
-          custom: false,
-          selection: "auto",
-          profiles: [
-            {
-              id: "deepseek",
-              name: "DeepSeek V4.1",
-              description: "Model-specific set for DeepSeek.",
-              scope: "model",
-              match: ["deepseek"],
-              source: "catalog",
-              length: 0,
-            },
-            {
-              id: "bigpickle",
-              name: "Big Pickle",
-              description: "Model-specific set for OpenCode Big Pickle.",
-              scope: "model",
-              match: ["opencode/big-pickle", "big-pickle"],
-              source: "catalog",
-              length: 0,
-            },
-            {
-              id: "local-one",
-              name: "My Local Set",
-              description: "Local drop-in set.",
-              scope: "universal",
-              source: "local",
-              length: 0,
-            },
-          ],
-          active: {
-            id: "deepseek",
-            name: "DeepSeek V4.1",
-            description: "Model-specific set for DeepSeek.",
-            scope: "model",
-            match: ["deepseek"],
-            source: "catalog",
-            length: 0,
-          },
-          length: 0,
-          max: 0,
-        },
-        dependencies: [],
-        proxy: { configured: false },
-        missing: 0,
+        location: { directory, project: { id: "proj_test", directory: worktree, canonical: worktree } },
+        data: {},
       })
     if (url.pathname === "/api/websearch/provider") {
       return json({ location: { directory, project: { id: "proj_test", directory, canonical: directory } }, data: [] })
@@ -233,6 +177,7 @@ export function createFetch(override?: FetchHandler, events?: ReturnType<typeof 
     if (url.pathname === "/provider") return json({ all: [], default: {}, connected: [] })
     if (url.pathname === "/session") return json([])
     if (url.pathname === "/vcs") return json({ branch: "main" })
+    if (url.pathname === "/api/experimental/job") return json({ data: [] })
     if (url.pathname === "/api/experimental/migration/v1") return json({ status: "completed" })
     // The prompt footer reads the routed session's goal from the goal plugin's RPC; no fixture sets one.
     if (url.pathname === "/api/rpc/opencode.goal/get") return json({ output: null })

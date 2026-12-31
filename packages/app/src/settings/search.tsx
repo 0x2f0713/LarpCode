@@ -9,11 +9,13 @@ import { TextInput } from "@opencode/ui/text-input"
 import { useLanguage } from "@/runtime/i18n/language"
 import { usePlatform } from "@/runtime/platform/platform"
 import { useGlobal } from "@/runtime/server/runtime"
+import { createEnvSecretsEnabled } from "@/secrets/enabled"
 import { ProjectIcon } from "@/shell/layout/project-icon"
 import { useCommand } from "@/shell/commands/command"
 import { useSettingsServers } from "./servers/inventory"
 import { canIndexServerSettings } from "./servers/machine"
 import { useSettingsSurface } from "./surface"
+import { useSettings } from "./model"
 import { rankSettings, type SettingsSearchResult } from "./search-results"
 import { settingsSearchIndex } from "./search-index"
 import { SettingsSearchEmpty } from "./search-empty"
@@ -180,34 +182,24 @@ export function SettingsSearch() {
           }
         }}
         field={(field) => (
-          <div
-            class="settings-search-field"
-            onMouseDown={(event) => {
-              if (event.target instanceof Element && event.target.closest('[data-slot="text-input-v2-icon-button"]')) return
-              if (event.target === input) return
-              event.preventDefault()
-              input?.focus({ preventScroll: true })
-            }}
-          >
-            <TextInput
-              {...field}
-              ref={input}
-              type="search"
-              value={search.query()}
-              leadingIcon={<Icon name="magnifying-glass" size="small" />}
-              placeholder={language.t("settings.search.placeholder")}
-              aria-label={language.t("settings.search.placeholder")}
-              data-overflow-start={state.overflow.start}
-              data-overflow-end={state.overflow.end}
-              showClearButton
-              clearIcon="circle-xmark"
-              onClearClick={clear}
-              onFocus={() => search.expand()}
-              onScroll={updateOverflow}
-              spellcheck={false}
-              autocomplete="off"
-            />
-          </div>
+          <TextInput
+            {...field}
+            ref={input}
+            type="search"
+            value={search.query()}
+            leadingIcon={<Icon name="magnifying-glass" />}
+            placeholder={language.t("settings.search.placeholder")}
+            aria-label={language.t("settings.search.placeholder")}
+            data-overflow-start={state.overflow.start}
+            data-overflow-end={state.overflow.end}
+            showClearButton
+            clearIcon="close"
+            onClearClick={clear}
+            onFocus={() => search.expand()}
+            onScroll={updateOverflow}
+            spellcheck={false}
+            autocomplete="off"
+          />
         )}
       >
         {(item, row) => (
@@ -264,6 +256,14 @@ export function createSettingsSearchCatalog() {
   const global = useGlobal()
   const servers = useSettingsServers()
   const surface = useSettingsSurface()
+  const settings = useSettings()
+
+  const envSecrets = createEnvSecretsEnabled(() => {
+    const key = surface.server()?.key
+
+    return key ? global.serverCtx(key)?.data : undefined
+  })
+
   const mobile = createMediaQuery("(max-width: 767px)")
 
   const inventory = createMemo(() =>
@@ -284,8 +284,12 @@ export function createSettingsSearchCatalog() {
       servers: inventory(),
       selected: surface.server()?.key,
       desktop: platform.platform === "desktop",
+      linux: platform.platform === "desktop" && platform.os === "linux",
       browser: platform.platform === "desktop",
       mobile: mobile(),
+      classicQuestions: !settings.general.questionComposer(),
+      modelRoles: settings.general.modelRoles(),
+      envSecrets: envSecrets(),
       translate: language.t,
       plugins: surface.plugins.items(),
     }),

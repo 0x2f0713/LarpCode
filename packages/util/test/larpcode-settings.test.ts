@@ -23,6 +23,7 @@ const envKeys = [
   "LARPCODE_STREAM_FIRST_BYTE_TIMEOUT_MS",
   "LARPCODE_STREAM_IDLE_TIMEOUT_MS",
   "LARPCODE_TOOL_WAIT_TIMEOUT_MS",
+  "LARPCODE_GO_FALLBACK",
 ] as const
 const saved = Object.fromEntries(envKeys.map((key) => [key, process.env[key]])) as Record<
   (typeof envKeys)[number],
@@ -79,6 +80,7 @@ describe("LarpCode settings", () => {
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
+      goFallback: true,
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
@@ -86,6 +88,7 @@ describe("LarpCode settings", () => {
       forceTor: "default",
       egress: "default",
       warpProtocol: "default",
+      goFallback: "default",
     })
   })
 
@@ -101,6 +104,20 @@ describe("LarpCode settings", () => {
     expect(settings.sources().autoReset).toBe("env")
     process.env.LARPCODE_AUTO_RESET = "off"
     expect(settings.resolved().autoReset).toBe(false)
+  })
+
+  test("goFallback defaults on, persists, and is overridden by the environment", () => {
+    expect(settings.resolved().goFallback).toBe(true)
+    expect(settings.sources().goFallback).toBe("default")
+    expect(settings.set({ goFallback: false })).toMatchObject({ goFallback: false })
+    expect(readSettings()).toEqual({ goFallback: false })
+    expect(settings.sources().goFallback).toBe("file")
+    process.env.LARPCODE_GO_FALLBACK = "1"
+    expect(settings.resolved().goFallback).toBe(true)
+    expect(settings.sources().goFallback).toBe("env")
+    process.env.LARPCODE_GO_FALLBACK = "off"
+    expect(settings.resolved().goFallback).toBe(false)
+    expect(settings.sources().goFallback).toBe("env")
   })
 
   test("autoContinue defaults on, persists, and is overridden by the environment", () => {
@@ -234,6 +251,7 @@ describe("LarpCode settings", () => {
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
+      goFallback: true,
     })
     expect(settings.sources()).toEqual({
       autoRotate: "default",
@@ -241,6 +259,7 @@ describe("LarpCode settings", () => {
       forceTor: "default",
       egress: "default",
       warpProtocol: "default",
+      goFallback: "default",
     })
 
     settings.set({ autoRotate: true })
@@ -274,6 +293,7 @@ describe("LarpCode settings", () => {
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
+      goFallback: true,
     })
   })
 
@@ -407,6 +427,7 @@ describe("LarpCode settings", () => {
       streamFirstByteTimeoutMs: 90_000,
       streamIdleTimeoutMs: 120_000,
       toolWaitTimeoutMs: 600_000,
+      goFallback: true,
     })
     expect(
       settings.set({

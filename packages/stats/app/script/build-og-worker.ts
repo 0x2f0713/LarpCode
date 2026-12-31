@@ -1,5 +1,20 @@
+<<<<<<< HEAD:packages/stats/app/script/build-og-worker.ts
 // Builds the StatsOg Worker (src/og/worker.ts) into .og-worker: the bundle, the Wasm engines, and the site's OpenTUI
 // Mono fonts as TrueType (Satori can't read WOFF2). infra/stats.ts runs this and uploads every file there. It is
+||||||| parent of 7f7fc38aed (feat(data): share and embed cards for every section, behind the share flag (#65994)):packages/data/app/script/build-og-worker.ts
+// Builds the OG Worker (src/og/worker.ts) into .og-worker: the bundle, the Wasm engines, and the site's OpenTUI
+// Mono fonts as TrueType (Satori can't read WOFF2). services/data/script/build.ts runs this and deploys every file there. It is
+=======
+// Builds the OG Worker (src/og/worker.ts) into .og-worker: the bundle, the Wasm engines, and the site's OpenMono
+<<<<<<< HEAD:packages/stats/app/script/build-og-worker.ts
+// fonts as TrueType (Satori can't read WOFF2). services/data/script/build.ts runs this and deploys every file there. It is
+>>>>>>> 7f7fc38aed (feat(data): share and embed cards for every section, behind the share flag (#65994)):packages/data/app/script/build-og-worker.ts
+||||||| parent of 5dfb6dfccd (fix(data): draw link-card characters from OpenMono's rest file (#64798)):packages/data/app/script/build-og-worker.ts
+// fonts as TrueType (Satori can't read WOFF2). services/data/script/build.ts runs this and deploys every file there. It is
+=======
+// fonts as TrueType (Satori can't read WOFF2): the Latin and rest files, not the Cyrillic one, as the cards set model
+// and lab names. services/data/script/build.ts runs this and deploys every file there. It is
+>>>>>>> 5dfb6dfccd (fix(data): draw link-card characters from OpenMono's rest file (#64798)):packages/data/app/script/build-og-worker.ts
 // outside .output because the site's own build replaces that directory. test/og.test.ts builds it too, so PR CI
 // catches a broken build before the deploy does.
 import { mkdir, rm } from "node:fs/promises"
@@ -38,9 +53,9 @@ export async function buildOgWorker(out: string) {
     ...["regular", "bold"].flatMap((weight) =>
       ["latin", "rest"].map(async (group) =>
         Bun.write(
-          path.join(out, `opentui-mono-${weight}-${group}.bin`),
+          path.join(out, `openmono-${weight}-${group}.bin`),
           await decompress(
-            await Bun.file(path.join(root, `src/asset/fonts/opentui-mono-${weight}-${group}.woff2`)).bytes(),
+            await Bun.file(path.join(root, `src/asset/fonts/openmono-${weight}-${group}.woff2`)).bytes(),
           ),
         ),
       ),

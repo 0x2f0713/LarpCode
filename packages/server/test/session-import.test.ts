@@ -112,84 +112,47 @@ it.live("upgrades native data in transcripts exported before v2.1", () =>
   }).pipe(Effect.scoped),
 )
 
-it.live("keeps unsettled messages and settles them as interrupted", () =>
+it.live("rejects an exported session imported under a new ID whose messages already exist", () =>
+  Effect.gen(function* () {
+    const request = yield* setup
+    const template = Schema.decodeUnknownSync(SessionResponse)(yield* request("/api/session", {}))
+    const source = Session.ID.create()
+    yield* request("/api/experimental/session/import", {
+      info: { ...template.data, id: source, title: "Source" },
+      messages: [{ id: "msg_clone_source", type: "user", text: "Clone me", time: { created: 1 } }],
+    })
+    const exported = (yield* request(`/api/experimental/session/${source}/export`)) as {
+      data: { info: Record<string, unknown>; messages: unknown[] }
+    }
+    const clone = Session.ID.create()
+    const error = yield* request(
+      "/api/experimental/session/import",
+      { info: { ...exported.data.info, id: clone, title: "Clone" }, messages: exported.data.messages },
+      409,
+    )
+    expect(error).toMatchObject({ _tag: "ConflictError", resource: clone })
+    expect(yield* request(`/api/session/${clone}`, undefined, 404)).toMatchObject({
+      _tag: "SessionNotFoundError",
+      sessionID: clone,
+    })
+  }).pipe(Effect.scoped),
+)
+
+it.live("rejects an import whose message IDs repeat without creating the session", () =>
   Effect.gen(function* () {
     const request = yield* setup
     const template = Schema.decodeUnknownSync(SessionResponse)(yield* request("/api/session", {}))
     const id = Session.ID.create()
-    const importedAssistant = {
-      id: "msg_imported_latest",
-      type: "assistant",
-      agent: "build",
-      model: { providerID: "anthropic", id: "claude" },
-      content: [
-        { type: "reasoning", text: "latest thought", time: { created: 10 } },
-        {
-          type: "tool",
-          id: "call_latest",
-          name: "shell",
-          state: { status: "running", input: { command: "bun test" }, metadata: {} },
-          time: { created: 10 },
-        },
-      ],
-      time: { created: 10 },
-    }
-    const importedShell = {
-      id: "msg_imported_shell",
-      type: "shell",
-      shellID: "sh_latest",
-      command: "bun test",
-      status: "running",
-      time: { created: 11 },
-    }
-    yield* request("/api/experimental/session/import", {
-      info: { ...template.data, id },
-      messages: [importedAssistant, importedShell],
-    })
-
-    const appendedAssistant = {
-      id: "msg_appended_latest",
-      type: "assistant",
-      agent: "build",
-      model: { providerID: "anthropic", id: "claude" },
-      content: [{ type: "text", text: "appended thought" }],
-      time: { created: 12 },
-    }
-    const appendedCompaction = {
-      id: "msg_appended_compaction",
-      type: "compaction",
-      status: "running",
-      reason: "auto",
-      summary: "partial summary",
-      time: { created: 13 },
-    }
-    const appended = yield* request(`/api/experimental/session/${id}/import`, {
-      messages: [appendedAssistant, appendedCompaction],
-    })
-    expect(appended).toEqual({ data: { appended: 2 } })
-
-    expect(yield* request(`/api/session/${id}/message?order=asc`)).toMatchObject({
-      data: [
-        {
-          id: "msg_imported_latest",
-          time: { created: 10, completed: expect.any(Number) },
-          content: [
-            { type: "reasoning", text: "latest thought" },
-            { type: "tool", name: "shell", state: { status: "running", input: { command: "bun test" } } },
-          ],
-        },
-        { id: "msg_imported_shell", status: "killed", time: { created: 11, completed: expect.any(Number) } },
-        {
-          id: "msg_appended_latest",
-          time: { created: 12, completed: expect.any(Number) },
-          content: [{ type: "text", text: "appended thought" }],
-        },
-        {
-          id: "msg_appended_compaction",
-          status: "failed",
-          error: { type: "compaction.interrupted" },
-        },
-      ],
+    const message = { id: "msg_duplicate", type: "user", text: "Twice", time: { created: 1 } }
+    const error = yield* request(
+      "/api/experimental/session/import",
+      { info: { ...template.data, id }, messages: [message, message] },
+      409,
+    )
+    expect(error).toMatchObject({ _tag: "ConflictError", resource: id })
+    expect(yield* request(`/api/session/${id}`, undefined, 404)).toMatchObject({
+      _tag: "SessionNotFoundError",
+      sessionID: id,
     })
   }).pipe(Effect.scoped),
 )

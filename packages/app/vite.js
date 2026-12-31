@@ -4,7 +4,7 @@ import solidPlugin from "vite-plugin-solid"
 import tailwindcss from "@tailwindcss/vite"
 import { fileURLToPath } from "url"
 
-const theme = fileURLToPath(new URL("./public/lc-theme-preload.js", import.meta.url))
+const theme = fileURLToPath(new URL("./public/oc-theme-preload.js", import.meta.url))
 
 const themeScript = readFileSync(theme, "utf8")
 
@@ -72,13 +72,13 @@ const bundleNestedWorkerDeps = {
   },
 }
 
-// The components lab globs every story, and the dependency scan cannot parse a .tsx story that calls import.meta.glob
+// The Lab globs every page, and the dependency scan cannot parse a .tsx page that calls import.meta.glob
 // itself. The lab is a development tool, so its dependencies are found when it first opens rather than at startup.
 /** @type {import("rolldown").Plugin} */
-const skipComponentsLab = {
-  name: "opencode-desktop:skip-components-lab",
+const skipLab = {
+  name: "opencode-desktop:skip-lab",
   resolveId(id) {
-    if (id === "@/components-lab/lab") return { id, external: true }
+    if (id === "@/lab/lab") return { id, external: true }
   },
 }
 
@@ -117,7 +117,7 @@ export default [
         },
         optimizeDeps: {
           exclude: [...workerDeps, ...officeDeps],
-          rolldownOptions: { plugins: [bundleNestedWorkerDeps, skipComponentsLab] },
+          rolldownOptions: { plugins: [bundleNestedWorkerDeps, skipLab] },
         },
       }
     },
@@ -132,33 +132,11 @@ export default [
   },
   ...tailwind,
   solidPlugin(),
-  {
-    // vite-plugin-solid sets optimizeDeps.rolldownOptions.transform.jsx to "preserve" so Rolldown's
-    // dependency scanner does not inject a React JSX runtime import. That breaks Vite's scan-side
-    // import.meta.glob transform, which transpiles glob-importing .tsx files (e.g. @opencode/ui's
-    // file-icon.tsx) and hands the still-JSX code to Rolldown as moduleType "js", failing with
-    // "[PARSE_ERROR] Unexpected JSX expression". The scan only extracts imports, so transforming JSX
-    // there is safe and does not affect the code served or built (solid's babel transform still owns it).
-    name: "opencode-desktop:scan-jsx",
-    config() {
-      return {
-        optimizeDeps: {
-          // The scan-only JSX transform emits react/jsx-runtime imports; exclude them so the
-          // optimizer does not try to pre-bundle a runtime the app does not have. Scan output is
-          // never executed, only crawled for imports.
-          exclude: ["react/jsx-runtime", "react/jsx-dev-runtime"],
-          rolldownOptions: {
-            transform: { jsx: { development: false } },
-          },
-        },
-      }
-    },
-  },
 ]
 
 export function inlineThemePreload(html) {
   return html.replace(
-    /<script id="lc-theme-preload-script" src="(?:\.\/|\/)lc-theme-preload\.js"><\/script>/,
-    `<script id="lc-theme-preload-script">${themeScript}</script>`,
+    /<script id="oc-theme-preload-script" src="(?:\.\/|\/)oc-theme-preload\.js"><\/script>/,
+    `<script id="oc-theme-preload-script">${themeScript}</script>`,
   )
 }

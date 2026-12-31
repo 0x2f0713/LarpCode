@@ -1,14 +1,14 @@
 import { Button } from "@opencode/ui/button"
 import { useDialog } from "@opencode/ui/context/dialog"
 import { onMount } from "solid-js"
-import { DialogStoryRuntime, STORY_LOCKED_SERVER, STORY_SERVER } from "@/components-lab/dialog-story-runtime"
+import { DialogLabRuntime, LAB_LOCKED_SERVER, LAB_SERVER } from "@/lab/dialog-runtime"
 import type { ServerConnection } from "@/runtime/server/registry"
 import { DialogServer } from "./dialog"
 
 const editableServer: ServerConnection.Http = {
   type: "http",
   displayName: "Build cluster",
-  http: { url: STORY_SERVER.http.url },
+  http: { url: LAB_SERVER.http.url },
 }
 
 function ServerDialogStory(props: { mode: "add" | "edit"; server?: ServerConnection.Http }) {
@@ -32,24 +32,24 @@ export default {
 
 export const PairingLink = {
   render: () => (
-    <DialogStoryRuntime>
+    <DialogLabRuntime>
       <ServerDialogStory mode="add" />
-    </DialogStoryRuntime>
+    </DialogLabRuntime>
   ),
 }
 
 export const Password = {
   render: () => (
-    <DialogStoryRuntime servers={[editableServer]}>
+    <DialogLabRuntime servers={[editableServer]}>
       <ServerDialogStory mode="edit" server={editableServer} />
-    </DialogStoryRuntime>
+    </DialogLabRuntime>
   ),
 }
 
 export const SignedOut = {
   render: () => (
-    <DialogStoryRuntime servers={[STORY_SERVER, STORY_LOCKED_SERVER]}>
-      <ServerDialogStory mode="edit" server={STORY_LOCKED_SERVER} />
-    </DialogStoryRuntime>
+    <DialogLabRuntime servers={[LAB_SERVER, LAB_LOCKED_SERVER]}>
+      <ServerDialogStory mode="edit" server={LAB_LOCKED_SERVER} />
+    </DialogLabRuntime>
   ),
 }

@@ -10,5 +10,6 @@ export const logo = {
 // Compact 4-column, 4-row L mark. Consumers render `go.right.slice(1)` for the
 // 3-row form (mini splash / narrow terminals).
 export const go = {
-  right: ["█   ", "█   ", "█   ", "████"],
+  left: ["█   ", "█   ", "█   ", "████"],
+  right: [" ███", "█   █", "█▄▄▄█", "█   █"],
 }

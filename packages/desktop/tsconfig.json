@@ -16,9 +16,24 @@
     "noEmit": true,
     "emitDeclarationOnly": false,
     "outDir": "node_modules/.ts-dist",
-    "types": ["vite/client", "node", "electron"]
+    "types": [
+      "vite/client",
+      "node",
+      "electron",
+      "bun"
+    ]
   },
-  "references": [{ "path": "../app" }],
-  "include": ["src", "perf", "package.json"],
-  "exclude": ["src/**/*.test.ts"]
+  "references": [
+    {
+      "path": "../app"
+    }
+  ],
+  "include": [
+    "src",
+    "perf",
+    "package.json"
+  ],
+  "exclude": [
+    "src/**/*.test.ts"
+  ]
 }

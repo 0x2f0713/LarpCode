@@ -10,20 +10,21 @@ import {
   ServerConnection,
   useCommand,
   useCurrentRoute,
+  useLanguage,
   usePluginServers,
   useTabs,
+  useWindowTabActivity,
   type LayoutRoute,
   type Platform,
 } from "@opencode/app/desktop"
-import { desktopBackground } from "@opencode/app/larpcode-themes"
 import { useTheme } from "@opencode/ui/theme/context"
 import type { BaseRouterProps } from "@solidjs/router"
 import { createEffect, createMemo, createSignal, lazy, onCleanup, Show, Suspense, untrack } from "solid-js"
 import type { ElectronAPI } from "./api-types"
-import { DesktopCredentialImport } from "./credential-import-driver"
 import { DesktopFirstLaunchOnboarding } from "./onboarding"
 import { createDesktopPlatform } from "./platform"
 import { bindDesktopMenu } from "./platform/menu"
+import { selectTaskbarProgressMode } from "../shared/ipc-contract"
 import { createSidecarResolver, localServerStartupError, sidecarHttp } from "./startup/initialization"
 import { preloadStoredLocale } from "./startup/locale"
 import {
@@ -34,7 +35,6 @@ import {
   selectInterfaceMounted,
   selectOverlayFading,
   selectOverlayMounted,
-  selectOnboardingSettled,
   selectSidecar,
   selectSplashDeep,
   selectStartupFailure,
@@ -53,8 +53,10 @@ const offline = { url: "http://127.0.0.1:0" }
 const MigrationStatus = lazy(() => import("./migration-status").then((module) => ({ default: module.MigrationStatus })))
 
 export function DesktopApp(props: { api: ElectronAPI; version: string }) {
-  const windowState = { id: props.api.getWindowID(), version: props.version }
-  const initialUrl = getLastActiveUrl(windowState.id)
+  const bootstrap = props.api.getWindowBootstrap()
+  const settingsWindow = bootstrap.kind === "settings"
+  const windowState = { id: props.api.getWindowID(), version: props.version, settingsWindow }
+  const initialUrl = settingsWindow ? (bootstrap.initialUrl ?? "/settings") : getLastActiveUrl(windowState.id)
   const url = new URL(initialUrl, "http://localhost")
   const platform = createDesktopPlatform(props.api, windowState)
 
@@ -65,10 +67,18 @@ export function DesktopApp(props: { api: ElectronAPI; version: string }) {
     route: currentRoute(url.pathname, url.search),
     // The window was created with the answers the shell gate needs; only a fresh install, which has no
     // onboarding decision yet, asks over IPC and waits for the port.
-    firstLaunch: props.api.getWindowBootstrap().firstLaunchPending,
+    firstLaunch: bootstrap.firstLaunchPending,
   })
 
-  const router = (routerProps: BaseRouterProps) => <DesktopMemoryRouter {...routerProps} windowID={windowState.id} />
+  const router = (routerProps: BaseRouterProps) => (
+    <DesktopMemoryRouter
+      {...routerProps}
+      windowID={windowState.id}
+      initialUrl={initialUrl}
+      persist={!settingsWindow}
+      onNavigate={settingsWindow ? props.api.onWindowNavigate : undefined}
+    />
+  )
 
   function DesktopShell() {
     const pluginServers = usePluginServers()
@@ -126,12 +136,7 @@ export function DesktopApp(props: { api: ElectronAPI; version: string }) {
               revealed={selectStartupRevealed(startup.state())}
               dispatch={startup.dispatch}
             />
-            <DesktopCredentialImport
-              api={props.api}
-              platform={platform}
-              onboardingSettled={selectOnboardingSettled(startup.state())}
-            />
-            <DesktopEffects api={props.api} />
+            <DesktopEffects api={props.api} os={platform.os} />
             <Suspense fallback={null}>
               <Show when={activeSidecar()} keyed>
                 {(server) => <MigrationStatus server={server} />}
@@ -279,19 +284,38 @@ function DesktopStartupReady(props: { dispatch: (event: StartupEvent) => void })
   return null
 }
 
-function DesktopEffects(props: { api: ElectronAPI }) {
+function DesktopEffects(props: { api: ElectronAPI; os: "macos" | "windows" | "linux" | undefined }) {
   const command = useCommand()
   onCleanup(bindDesktopMenu((id) => command.trigger(id)))
   const theme = useTheme()
+  const language = useLanguage()
+  const activity = useWindowTabActivity()
 
   createEffect(() => {
-    const id = theme.themeId()
-    const mode = theme.mode()
-    // The window follows the resolved kit base. Wallpaper is painted inside
-    // the page under solid surfaces, so the window itself stays opaque.
-    // Electron's setBackgroundColor only accepts hex/rgb/hsl, so resolve the
-    // kit to its hex seed instead of passing the OKLCH CSS token.
-    void props.api.setBackgroundColor(desktopBackground(id, mode === "dark" ? "dark" : "light"))
+    theme.themeId()
+    theme.mode()
+    // The colour the page paints behind everything, so the next start's native window and page match.
+    const background = getComputedStyle(document.documentElement).backgroundColor
+
+    if (background) void props.api.setBackgroundColor(background)
+  })
+
+  createEffect(() => {
+    if (props.os !== "windows") return
+    const mode = selectTaskbarProgressMode(activity())
+    void props.api.setTaskbarProgress(mode)
+  })
+
+  createEffect(() => {
+    if (props.os !== "windows") return
+    const count = activity().needsYou
+    void props.api.setTaskbarBadge(count, count > 0 ? language.plural("notification.taskbar.badge", count) : "")
+  })
+
+  onCleanup(() => {
+    if (props.os !== "windows") return
+    void props.api.setTaskbarProgress("none")
+    void props.api.setTaskbarBadge(0, "")
   })
 
   return null

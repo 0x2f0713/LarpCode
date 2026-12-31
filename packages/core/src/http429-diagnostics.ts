@@ -1,6 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
-import { classifyProviderFailure } from "@opencode/ai/route"
+import { classifyProviderFailure } from "@opencode/ai/provider-error"
 import { diagLogPath } from "@opencode/util/larpcode-egress-state"
 
 export { diagLogPath }

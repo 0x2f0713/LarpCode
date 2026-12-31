@@ -1,5 +1,6 @@
 import type { SessionMessageAssistant } from "@opencode/client/promise"
 import { Effect, Option, Schema } from "effect"
+import { goAccess } from "../timeline/go-access"
 import type { TurnErrorInfo } from "../timeline/turn-phase-machine"
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
@@ -25,6 +26,7 @@ export function errorInfo(message: Parameters<typeof usageLimit>[0]): TurnErrorI
     text: unwrapErrorMessage(message.error?.message ?? ""),
     ...usageLimit(message),
     ...budgetLimit(message),
+    ...goAccess(message),
   }
 }
 
@@ -35,15 +37,9 @@ function usageLimit(
 ) {
   const type = message.error?.type
 
-  if (type !== "provider.free-limit" && type !== "provider.shared-pool-limit" && type !== "provider.go-limit")
-    return {}
+  if (type !== "provider.free-limit" && type !== "provider.go-limit") return {}
 
-  const kind =
-    type === "provider.go-limit"
-      ? ("go-limit" as const)
-      : type === "provider.shared-pool-limit"
-        ? ("shared-pool-limit" as const)
-        : ("free-limit" as const)
+  const kind = type === "provider.go-limit" ? ("go-limit" as const) : ("free-limit" as const)
   const delay = message.error?.retryAfterMs
   const base = message.time.completed ?? message.time.created
 

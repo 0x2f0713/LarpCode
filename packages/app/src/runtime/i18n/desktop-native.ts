@@ -232,17 +232,19 @@ function locale(value: string) {
 const normalizeScript = (script?: string) => (script === "Aran" ? "Arab" : script)
 
 export const DESKTOP_NATIVE_ENGLISH = {
-  "desktop.microphoneUsage": "LarpCode uses your microphone for voice calls.",
+  "desktop.microphoneUsage":
+    "OpenCode uses your microphone for voice calls and lets websites you allow in the browser pane use it.",
+  "desktop.cameraUsage": "OpenCode lets websites you allow in the browser pane use your camera.",
   "desktop.documentsFolderUsage":
-    "LarpCode uses files in your Documents folder for projects you open and commands you run there.",
-  "desktop.desktopFolderUsage": "LarpCode uses files on your Desktop for projects you open and commands you run there.",
+    "OpenCode uses files in your Documents folder for projects you open and commands you run there.",
+  "desktop.desktopFolderUsage": "OpenCode uses files on your Desktop for projects you open and commands you run there.",
   "desktop.downloadsFolderUsage":
-    "LarpCode uses files in your Downloads folder for projects you open and commands you run there.",
+    "OpenCode uses files in your Downloads folder for projects you open and commands you run there.",
   "desktop.networkVolumesUsage":
-    "LarpCode uses files on network volumes for projects you open and commands you run there.",
+    "OpenCode uses files on network volumes for projects you open and commands you run there.",
   "desktop.removableVolumesUsage":
-    "LarpCode uses files on removable volumes for projects you open and commands you run there.",
-  "desktop.menu.app": "LarpCode",
+    "OpenCode uses files on removable volumes for projects you open and commands you run there.",
+  "desktop.menu.app": "OpenCode",
   "desktop.menu.file": "File",
   "desktop.menu.edit": "Edit",
   "desktop.menu.view": "View",
@@ -282,11 +284,11 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.menu.nextProject": "Next Project",
   "desktop.menu.minimize": "Minimize",
   "desktop.menu.maximize": "Maximize",
-  "desktop.menu.documentation": "LarpCode Documentation",
+  "desktop.menu.documentation": "OpenCode Documentation",
   "desktop.menu.supportForum": "Support Forum",
   "desktop.menu.shareFeedback": "Share Feedback",
   "desktop.menu.reportBug": "Report a Bug",
-  "desktop.menu.ariaLabel": "LarpCode menu",
+  "desktop.menu.ariaLabel": "OpenCode menu",
 
   "desktop.cli.installed.title": "CLI Installed",
   "desktop.cli.installed.message": "CLI installed to {{path}}\n\nRestart your terminal to use the 'opencode' command.",
@@ -297,9 +299,9 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.recovery.action.exportLogs": "Export Logs",
   "desktop.recovery.action.keepWaiting": "Keep Waiting",
   "desktop.recovery.action.quit": "Quit",
-  "desktop.recovery.loadFailed": "LarpCode failed to load",
-  "desktop.recovery.terminated": "LarpCode window terminated unexpectedly",
-  "desktop.recovery.unresponsive": "LarpCode is not responding",
+  "desktop.recovery.loadFailed": "OpenCode failed to load",
+  "desktop.recovery.terminated": "OpenCode window terminated unexpectedly",
+  "desktop.recovery.unresponsive": "OpenCode is not responding",
   "desktop.recovery.unresponsive.detail": "You can relaunch the app, open the logs, or keep waiting.",
   "desktop.recovery.loadFailed.detail": "Window: {{window}}\nURL: {{url}}\nError: {{code}} {{description}}",
   "desktop.recovery.terminated.detail": "Window: {{window}}\nReason: {{reason}}\nCode: {{code}}",
@@ -317,11 +319,11 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.contextMenu.spellcheck": "Spellcheck",
   "desktop.contextMenu.spellcheckLanguages": "Spellcheck Languages",
 
+  "desktop.backgroundNotice.message": "OpenCode keeps running in the background",
   "desktop.egress.proxyFailed": "WARP proxy failed: {{error}}. Retry in Network settings or switch to Direct.",
   "desktop.egress.sidecarUnavailable": "The LarpCode server is unavailable, so the WARP proxy cannot be applied.",
   "desktop.egress.dependencyTitle": "Network dependency missing",
   "desktop.egress.dependencyMessage": "{{message}} {{hint}}",
-
   "desktop.update.title": "LarpCode update",
   "desktop.update.message": "Install version {{version}}?",
   "desktop.update.detail": "LarpCode will close and reopen.",
@@ -330,6 +332,12 @@ export const DESKTOP_NATIVE_ENGLISH = {
   "desktop.update.error.noUpdate": "No update is ready.",
   "desktop.update.error.installerMissing": "The installer is missing. Antivirus may have quarantined it.",
   "desktop.update.error.startFailed": "The installer failed to start: {{error}}",
+  "desktop.backgroundNotice.detail":
+    "Your sessions, terminals and MCP servers keep going after you quit. You can change this anytime in Settings > General.",
+  "desktop.backgroundNotice.quit": "Quit",
+  "desktop.backgroundNotice.openSettings": "Open Settings",
+  "desktop.localNetworkUsage":
+    "OpenCode connects to devices on your local network for SSH servers you add, commands you run in its terminals, and sites you open in the browser pane.",
 } as const
 
 export type DesktopNativeKey = keyof typeof DESKTOP_NATIVE_ENGLISH

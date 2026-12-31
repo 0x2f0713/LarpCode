@@ -24,24 +24,16 @@
   color: var(--v2-icon-icon-base);
 }
 
-.settings-search-field {
-  display: flex;
-  width: 100%;
-  min-width: 0;
+/* The tabs below inset their icons 6px. The other 2px goes after the icon, so the text still lines up with theirs. */
+.settings-search [data-slot="text-input-v2-leading-icon"] {
+  padding-inline: 6px 2px;
 }
 
 .settings-search [data-component="text-input-v2"] {
   width: 100%;
-  height: 36px;
   flex-shrink: 0;
-  padding-inline-end: 12px;
-  border-radius: 6px;
   background: transparent;
   box-shadow: none;
-}
-
-.settings-search [data-slot="text-input-v2-leading-icon"] {
-  padding-inline-start: 12px;
 }
 
 .settings-search [data-component="text-input-v2"]:is(:hover, :focus-within):not([data-disabled]),

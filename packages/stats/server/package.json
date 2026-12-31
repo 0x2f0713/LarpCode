@@ -1,7 +1,21 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
+<<<<<<< HEAD:packages/stats/server/package.json
   "name": "@opencode/stats-server",
   "version": "2.2.5",
+||||||| parent of 406fd32698 (docs: add the v2.3.1 and v2.3.2 changelog entries to dev (#65701)):packages/data/server/package.json
+  "name": "@opencode/data-server",
+  "version": "2.3.0",
+=======
+  "name": "@opencode/data-server",
+<<<<<<< HEAD:packages/stats/server/package.json
+  "version": "2.3.2",
+>>>>>>> 406fd32698 (docs: add the v2.3.1 and v2.3.2 changelog entries to dev (#65701)):packages/data/server/package.json
+||||||| parent of d6379ff0e1 (release: v2.4.0 (#65753)):packages/data/server/package.json
+  "version": "2.3.2",
+=======
+  "version": "2.4.0",
+>>>>>>> d6379ff0e1 (release: v2.4.0 (#65753)):packages/data/server/package.json
   "private": true,
   "type": "module",
   "license": "MIT",

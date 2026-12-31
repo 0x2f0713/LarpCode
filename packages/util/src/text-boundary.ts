@@ -3,8 +3,8 @@ export * as TextBoundary from "./text-boundary.js"
 /**
  * Clip text to a budget without ending or starting on half a character. `head` and `tail` count UTF-16 code units,
  * like `.length`. The result can be shorter than the budget by the part of the character at the cut, and
- * `head("\u{1F600}", 1)` is empty. Boundaries are code points, not graphemes, and malformed input is kept as it is
- * everywhere except at the cut.
+ * `head("😀", 1)` is empty. Boundaries are code points, not graphemes, and malformed input is kept as it is everywhere
+ * except at the cut.
  */
 
 /** The first `limit` code units of `text`, without a high surrogate whose pair the limit cut off. */

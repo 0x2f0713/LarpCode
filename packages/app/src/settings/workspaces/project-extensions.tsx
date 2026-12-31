@@ -140,7 +140,6 @@ const SharedSection: Component<{
           <span class="settings-models-group-chevron">
             <Icon
               name="fill-triangle-down"
-              size="small"
               classList={{ "project-settings-shared-chevron": true, open: open() }}
             />
           </span>
@@ -510,7 +509,7 @@ export const ProjectSettingsExtensions: Component<{
                 kind="skills"
                 empty={projectSkills().length === 0}
                 action={
-                  <ExternalLink class="settings-extension-link" href="https://github.com/Tazmyan/LarpCode#readme">
+                  <ExternalLink class="settings-extension-link" href="https://opencode.ai/docs/skills">
                     {language.t("settings.extensions.addSkills")}
                   </ExternalLink>
                 }

@@ -14,7 +14,7 @@ function file() {
 
 export type Egress = "direct" | "warp" | "tor"
 export type WarpProtocol = "wireguard" | "masque"
-export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol"
+export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol" | "goFallback"
 export type Source = "env" | "file" | "default"
 
 export const DEFAULT_AUTO_JB_CATALOG_URL =
@@ -44,6 +44,7 @@ export type Stored = {
   streamFirstByteTimeoutMs?: number
   streamIdleTimeoutMs?: number
   toolWaitTimeoutMs?: number
+  goFallback?: boolean
 }
 
 export type Resolved = {
@@ -65,6 +66,7 @@ export type Resolved = {
   streamFirstByteTimeoutMs: number
   streamIdleTimeoutMs: number
   toolWaitTimeoutMs: number
+  goFallback: boolean
 }
 
 export type Patch = Partial<Resolved>
@@ -88,6 +90,7 @@ export const Defaults: Resolved = {
   streamFirstByteTimeoutMs: 90_000,
   streamIdleTimeoutMs: 120_000,
   toolWaitTimeoutMs: 600_000,
+  goFallback: true,
 }
 
 /**
@@ -373,6 +376,7 @@ export function resolved(): Resolved {
       envNumber("LARPCODE_TOOL_WAIT_TIMEOUT_MS") ??
       storedNumber(state.toolWaitTimeoutMs) ??
       Defaults.toolWaitTimeoutMs,
+    goFallback: envBool("LARPCODE_GO_FALLBACK") ?? storedBool(state.goFallback) ?? Defaults.goFallback,
   }
 }
 
@@ -398,6 +402,7 @@ export function sources(): Record<Key, Source> {
     forceTor: egressSource,
     egress: egressSource,
     warpProtocol: warpProtocolSource,
+    goFallback: source("LARPCODE_GO_FALLBACK", state.goFallback),
   }
 }
 
@@ -423,6 +428,7 @@ export function set(patch: Patch): Resolved {
     streamFirstByteTimeoutMs: storedNumber(current.streamFirstByteTimeoutMs),
     streamIdleTimeoutMs: storedNumber(current.streamIdleTimeoutMs),
     toolWaitTimeoutMs: storedNumber(current.toolWaitTimeoutMs),
+    goFallback: storedBool(current.goFallback),
   }
   if (patch.autoRotate !== undefined) next.autoRotate = Boolean(patch.autoRotate)
   if (patch.autoReset !== undefined) next.autoReset = Boolean(patch.autoReset)
@@ -482,6 +488,7 @@ export function set(patch: Patch): Resolved {
     if (!Number.isFinite(value) || value < 1) throw new Error(`${key} must be at least 1`)
     next[key] = Math.floor(value)
   }
+  if (patch.goFallback !== undefined) next.goFallback = Boolean(patch.goFallback)
   write(next)
   return resolved()
 }
