@@ -446,15 +446,20 @@ export async function runRequestParity(options: { fixturePath?: string } = {}): 
       queryEqual: stockNormalized.query === larpcodeNormalized.query,
       bodyEqual: stableStringify(stockNormalized.body) === stableStringify(larpcodeNormalized.body),
       semanticHeadersEqual: stableStringify(stockSemantic) === stableStringify(larpcodeSemantic),
+      // Identity headers are allowlisted to vary, but each side must send a
+      // stable, non-empty identity (usually user-agent only after the upstream
+      // sync dropped x-opencode-client/project/session headers). Requiring
+      // exactly IDENTITY_HEADER_NAMES would fail on presence alone, so check
+      // shape instead: at least one allowlisted header, all values non-empty,
+      // and no identity header outside the allowlist on either side.
       identityHeadersValid:
-        Object.keys(stockNormalized.identityHeaders).length === IDENTITY_HEADER_NAMES.length &&
-        Object.keys(larpcodeNormalized.identityHeaders).length === IDENTITY_HEADER_NAMES.length &&
-        IDENTITY_HEADER_NAMES.every(
-          (name) =>
-            typeof stockNormalized.identityHeaders[name] === "string" &&
-            stockNormalized.identityHeaders[name].length > 0 &&
-            typeof larpcodeNormalized.identityHeaders[name] === "string" &&
-            larpcodeNormalized.identityHeaders[name].length > 0,
+        Object.keys(stockNormalized.identityHeaders).length > 0 &&
+        Object.keys(larpcodeNormalized.identityHeaders).length > 0 &&
+        Object.keys(stockNormalized.identityHeaders).every(
+          (name) => IDENTITY_HEADERS.has(name) && stockNormalized.identityHeaders[name]!.length > 0,
+        ) &&
+        Object.keys(larpcodeNormalized.identityHeaders).every(
+          (name) => IDENTITY_HEADERS.has(name) && larpcodeNormalized.identityHeaders[name]!.length > 0,
         ),
     }
     const ok =

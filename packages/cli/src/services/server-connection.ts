@@ -26,7 +26,8 @@ export type Resolved = {
 
 export const resolve = Effect.fn("cli.server-connection.resolve")(function* (args: Args = {}) {
   const serverFlag = yield* Effect.serviceOption(Server).pipe(Effect.map(Option.flatten))
-  const standaloneFlag = yield* Effect.serviceOption(Standalone)  const server = args.server ?? Option.getOrUndefined(serverFlag)
+  const standaloneFlag = yield* Effect.serviceOption(Standalone)
+  const server = args.server ?? Option.getOrUndefined(serverFlag)
   const standalone = args.standalone ?? Option.getOrElse(standaloneFlag, () => false)
   if (server !== undefined && standalone)
     return yield* Effect.fail(new Error("--server and --standalone cannot be combined"))

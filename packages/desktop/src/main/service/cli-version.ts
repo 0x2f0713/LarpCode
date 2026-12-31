@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto"
+
 export function parseCliVersion(output: string) {
   const marker = output.lastIndexOf(" v")
   const version = marker === -1 ? output : output.slice(marker + 2)
@@ -28,6 +30,15 @@ export function shouldRetryEnsure(version: string | undefined, message: string) 
     message === "Background service failed to start" ||
     message === "Timed out waiting for the background service to start"
   )
+}
+
+/** Stable identity for a bundled executable; a rebuilt binary gets a new stage file. */
+export function binaryIdentity(input: { readonly size: number; readonly mtimeMs: number }) {
+  return createHash("sha256").update(`${input.size}:${Math.trunc(input.mtimeMs)}`).digest("hex").slice(0, 12)
+}
+
+export function stagedBinaryName(identity: string, platform = process.platform) {
+  return platform === "win32" ? `opencode-cli-${identity}.exe` : `opencode-cli-${identity}`
 }
 
 export function stageName(version: string, arch = process.arch) {

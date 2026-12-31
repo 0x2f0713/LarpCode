@@ -13,6 +13,31 @@ const testOnboarding = process.env.OPENCODE_TEST_ONBOARDING === "1"
 
 const jsCallStackFeature = "DocumentPolicyIncludeJSCallStacksInCrashReports"
 
+// Marks the sidecar's XDG roots. The shell environment merge normally drops
+// XDG_STATE_HOME so the app follows the user's shell, but LarpCode keeps its
+// data, config, cache and service registration under a root it controls.
+export const XDG_ROOT_ENV = "LARPCODE_DESKTOP_XDG_ROOT"
+
+// Shared mode: keep the desktop sidecar on the same data, config, cache and
+// state roots as the standalone `larpcode` CLI, so sessions, providers,
+// settings and the background service are the same on both.
+export const SHARED_XDG_ROOT = "shared"
+
+export function applyXdgRoots(root: string) {
+  process.env[XDG_ROOT_ENV] = root
+  if (root === SHARED_XDG_ROOT) {
+    process.env.XDG_DATA_HOME ||= path.join(homedir(), ".local", "share")
+    process.env.XDG_CONFIG_HOME ||= path.join(homedir(), ".config")
+    process.env.XDG_CACHE_HOME ||= path.join(homedir(), ".cache")
+    process.env.XDG_STATE_HOME ||= path.join(homedir(), ".local", "state")
+    return
+  }
+  process.env.XDG_DATA_HOME = path.join(root, "data")
+  process.env.XDG_CONFIG_HOME = path.join(root, "config")
+  process.env.XDG_CACHE_HOME = path.join(root, "cache")
+  process.env.XDG_STATE_HOME = path.join(root, "state")
+}
+
 // Runs synchronously from the entry module, before Chromium is ready: command-line switches only
 // take effect before ready, the single-instance lock is scoped to userData, and the early window
 // needs userData to find the persisted window list and state.
@@ -66,6 +91,15 @@ export function configureApplication() {
     app.setPath("sessionData", path.join(testRoot, "session"))
 
     if (testOnboarding) app.setPath("documents", path.join(testRoot, "documents"))
+  } else {
+    // Share the CLI sidecar's config, data, cache and state roots with the
+    // standalone `larpcode` CLI so sessions, providers, settings and the
+    // background service are shared. This is Linux/macOS only: the Windows
+    // standalone CLI uses %APPDATA%\ai.larpcode.desktop\xdg (the same root
+    // the desktop used before sharing), so applying shared roots on win32
+    // would move the sidecar to a fresh database and orphan existing data.
+    // Electron's own window state stays under userData in all cases.
+    applyXdgRoots(process.platform === "win32" ? path.join(app.getPath("userData"), "xdg") : SHARED_XDG_ROOT)
   }
 
   // V8 bytecode for the main bundle survives between launches, like the renderer's code cache.
