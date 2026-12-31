@@ -40,7 +40,7 @@ LarpCode comes in two shapes. Choose one:
 | 🐧 Linux x64 / ARM64             |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm` (see below); CLI: one-line `install-cli.sh`                   |
 | 🏹 Arch Linux / ARM              |     ✅      | ✅  | Desktop: AppImage / `.deb` / `.rpm`; CLI: `install-cli.sh`, or a native pacman package (PKGBUILD) |
 | 🍎 macOS (Apple Silicon / Intel) |     ✅      | ✅  | Desktop: `.app` tarball (see below); CLI: build from source                                       |
-| 🐳 Docker                        |      —      | ✅  | Dockerfile in `packaging/docker`                                                              |
+| 🐳 Docker                        |      —      | ✅  | `install-docker.sh` one-liner (host `larpcode` command runs LarpCode in Docker) or `docker build` + `docker run` ([Docker](#-docker-linux-x64--arm64)); Tor, curl-impersonate, and WARP helpers preinstalled |
 
 Desktop builds for Linux and macOS are produced by the
 [Desktop workflow](./.github/workflows/desktop.yml) as unsigned artifacts for
@@ -130,35 +130,209 @@ curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-
 
 ### 🐳 Docker (Linux x64 / ARM64)
 
-Build the CLI image from the [Dockerfile](./packaging/docker/Dockerfile) in
-this repository:
+The Docker image comes with **everything preinstalled** so LarpCode does not
+need to download or install helpers at startup:
+
+- **Tor** 16.0.1 (Tor Expert Bundle, including its `libevent-2.1.so.7`,
+  `libssl.so.3`, and `libcrypto.so.3` shared libraries, `geoip`/`geoip6`, and
+  the `lyrebird` and `conjure-client` pluggable transports for bridges such as
+  obfs4, Snowflake, meek, WebTunnel, and Conjure) plus system `libevent`/`libssl`.
+- **curl-impersonate** 2.3.2 (plus `curl_chrome*`, `curl_firefox*`, `curl_safari*`,
+  and other browser profile wrappers).
+- **WARP helpers**: `wireproxy` 1.1.3, `wgcf` 2.3.1 (WireGuard), and `usque` 5.0.0
+  (MASQUE).
+- **CLI tools**: `git`, `curl`, `ripgrep` (`rg`) 16.0.0, `openssh-client`,
+  `ca-certificates`, `procps`, and `tini` (PID 1 signal handling/zombie reaping).
+
+All third-party archives are pinned to the versions and SHA-256 hashes in
+[`larpcode-egress-manifest.ts`](./packages/util/src/larpcode-egress-manifest.ts)
+and [`release.ts`](./packages/core/src/ripgrep/release.ts), and verified during
+the build. The CLI itself is installed with the official `install-cli.sh`
+installer (also SHA-256 verified against `cli.json`).
+
+#### One-command Docker installer (`install-docker.sh`) — recommended
+
+Runs on **Linux (x86_64 / arm64)** with Docker Engine already installed and
+running. It never uses `sudo` automatically, never installs packages on the host,
+and on the host it only needs `bash` and `docker` (`curl` is only used to
+download the script itself):
 
 ```bash
-docker build -t larpcode packaging/docker
+curl -fsSL https://raw.githubusercontent.com/lalaio1/LarpCode/main/install-docker.sh | bash -s -- --yes --no-start
 ```
 
-Run the TUI on a project folder, keeping sessions, settings, and providers in
-a named volume:
+Or download/run the local script (interactive, asks before editing `PATH`):
 
 ```bash
-docker run -it --rm \
-  -v "$PWD:/workspace" \
-  -v larpcode-data:/root/.local/share/opencode \
-  larpcode
+bash install-docker.sh
 ```
 
-The image is based on `debian:bookworm-slim`, installs `curl`,
-`ca-certificates`, and `git`, and uses the same `install-cli.sh` release
-installer as the Linux CLI. The `larpcode` command is the image entrypoint, so
-arguments pass straight through (for example
-`docker run --rm larpcode --version`). Rebuild with
-`docker build --no-cache -t larpcode packaging/docker` to pick up a new latest
-release.
+What it does:
+
+1. Verifies your OS/architecture and that `docker info` works (if Docker is
+   missing, stopped, or permission-denied, it prints the exact fix and stops —
+   it never runs `sudo`).
+2. Builds `larpcode:latest` with all the preinstalled helpers above (or reuses
+   the existing image; pass `--rebuild` for `docker build --no-cache`).
+3. Installs the host command **`~/.local/bin/larpcode`** and adds
+   `~/.local/bin` to `PATH` in `~/.bashrc` and `~/.profile` (plus `~/.zshrc` when
+   present or when `zsh` is the login shell) inside marked blocks (a pre-existing
+   non-Docker `~/.local/bin/larpcode` is backed up to `larpcode.bak.<timestamp>`
+   first).
+4. Creates a persistent container named `larpcode` (labelled `larpcode.docker=true`)
+   that mounts `$HOME` at the same path and keeps data/settings in the named
+   volumes `larpcode-data`, `larpcode-config`, `larpcode-state`, `larpcode-cache`.
+
+Options: `-y`/`--yes` (non-interactive), `--no-path` (build image only, don't
+install `~/.local/bin/larpcode` or touch shell files), `--with-path`, `--rebuild` /
+`--no-cache`, `--no-build`, `--no-start` (don't open the TUI right away),
+`--cli-version 1.1.2` (pin CLI release), `--branch` / `--repo` (build from another
+branch/repo), `--image` / `--container` (custom names), `--uninstall` (removes
+wrapper, `PATH` blocks, and the managed container — keeps data volumes).
+Run `./install-docker.sh --help` for the full list.
+
+> Use `--no-start` when piping to `bash` in a non-interactive shell/CI. When run
+> in a real terminal without `--no-start`, the script opens the LarpCode TUI at
+> the end using `/dev/tty` (so the `curl | bash` pipe never feeds the TUI).
+
+##### Using `larpcode` from outside Docker (no need to enter the container first)
+
+After opening a new terminal (or running `export PATH="$HOME/.local/bin:$PATH"` in
+the current one), **`larpcode` works like a normal command on your host**: it
+starts/uses the Docker container and runs LarpCode inside it in your current
+directory:
+
+```bash
+larpcode                       # open the LarpCode TUI in the current folder (inside Docker)
+larpcode --version             # any CLI arguments pass straight through to LarpCode in Docker
+larpcode doctor                # check Tor / curl-impersonate / WARP inside the container
+larpcode doctor --json         # JSON output works (stdout is not polluted with banners)
+larpcode docker --help         # help for the host wrapper / container management
+```
+
+To manage the container from the host:
+
+```bash
+larpcode docker start          # start the persistent container in the background (builds image if missing)
+larpcode docker stop           # stop the container (data and sessions stay in named volumes)
+larpcode docker restart        # restart it
+larpcode docker status         # container status, image and versions of Tor / curl-impersonate / rg
+larpcode docker shell          # open a bash shell inside the running container
+larpcode docker logs -f        # follow container logs
+larpcode docker update         # rebuild image (--no-cache) and recreate the managed container (keeps volumes)
+larpcode docker build --no-cache  # rebuild image only
+```
+
+**How to return to the container / back into LarpCode** with this setup:
+
+- After exiting the TUI, just run **`larpcode`** again — the container is still
+  there (or gets started automatically) and your sessions/settings are kept in
+  the `larpcode-*` volumes.
+- If you stopped the container: `larpcode docker start` then `larpcode` (or
+  `docker start -ai larpcode` only applies to a manually created `docker run -it`
+  container — see below).
+- For a shell inside the running container: `larpcode docker shell` (or
+  `docker exec -it larpcode bash`).
+
+`larpcode docker update` only recreates containers that carry the
+`larpcode.docker=true` label (the ones created by `install-docker.sh` / the
+wrapper). If a container named `larpcode` already exists from the manual
+`docker run -it --name larpcode ...` command below, `larpcode` uses it via
+`docker exec` and never deletes or replaces it; to recreate it yourself after
+rebuilding the image, use `docker rm -f larpcode` and `docker run ...` again.
+
+To uninstall the wrapper cleanly (keeping sessions/settings volumes):
+`./install-docker.sh --uninstall` (or
+`curl -fsSL https://raw.githubusercontent.com/lalaio1/LarpCode/main/install-docker.sh | bash -s -- --uninstall`).
+
+#### Manual Docker: one-command install (build + first run)
+
+Run this single command from the folder you want to open in LarpCode (`$PWD`):
+
+```bash
+docker build -t larpcode https://github.com/lalaio1/LarpCode.git#main && docker run -it --name larpcode -v "$PWD:/workspace" -v larpcode-data:/root/.local/share/opencode -v larpcode-config:/root/.config/opencode larpcode
+```
+
+Or build from a local clone (either path works — root `Dockerfile` and
+[`packaging/docker/Dockerfile`](./packaging/docker/Dockerfile) are identical):
+
+```bash
+git clone https://github.com/lalaio1/LarpCode.git
+cd LarpCode
+docker build -t larpcode .   # or: docker build -t larpcode packaging/docker
+docker run -it --name larpcode -v "$PWD:/workspace" -v larpcode-data:/root/.local/share/opencode -v larpcode-config:/root/.config/opencode larpcode
+```
+
+Because the container is created with `--name larpcode` and **without**
+`--rm`, it stays on your machine after you exit and can be restarted with all
+its sessions, settings, providers, and mounted project intact. (If you used
+`install-docker.sh` above, use the `larpcode` and `larpcode docker ...` commands
+instead — they already manage a persistent `larpcode` container for you.)
+
+#### How to return to the container
+
+- **If you installed with `install-docker.sh`** — run `larpcode` (it starts the
+  container if needed and opens LarpCode via `docker exec`), or manage it with
+  `larpcode docker start|stop|restart|status|shell|logs|update`.
+
+- **If you exited LarpCode in the manual container (container stopped)** — start
+  the same container again and attach to its terminal:
+
+  ```bash
+  docker start -ai larpcode
+  ```
+
+- **If the container is still running in the background** (you closed the
+  terminal or detached with `Ctrl+P` then `Ctrl+Q`) — reattach to it:
+
+  ```bash
+  docker attach larpcode
+  ```
+
+  To detach again **without** stopping LarpCode, press `Ctrl+P` then `Ctrl+Q`.
+  (If your terminal looks blank after reattaching, press `Ctrl+L` to redraw.)
+
+- **From another terminal while it is running** — open an extra LarpCode TUI or
+  a shell inside the running container:
+
+  ```bash
+  docker exec -it larpcode larpcode          # another LarpCode session
+  docker exec -it larpcode bash              # shell inside the container
+  docker exec -it larpcode larpcode doctor    # verify Tor / WARP / curl-impersonate
+  ```
+
+#### Stop, update, and other useful commands
+
+```bash
+docker stop larpcode          # stop the container (keeps data and volumes)
+docker start larpcode         # start it again in the background
+docker rm -f larpcode         # delete the container (named volumes keep data)
+
+# Rebuild to pick up a newer LarpCode release, then recreate the container:
+docker build --no-cache -t larpcode https://github.com/lalaio1/LarpCode.git#main
+docker rm -f larpcode
+docker run -it --name larpcode -v "$PWD:/workspace" -v larpcode-data:/root/.local/share/opencode -v larpcode-config:/root/.config/opencode larpcode
+```
+
+The image is based on `debian:bookworm-slim`. The `larpcode` command is the
+image entrypoint, so arguments pass straight through for one-off commands
+without a named container:
+
+```bash
+docker run --rm larpcode --version
+docker run --rm larpcode doctor --json
+```
 
 > [!TIP]
-> Add `-v larpcode-config:/root/.config/opencode` to keep global configuration
-> between runs, or `--build-arg LARPCODE_VERSION=1.2.0` to pin a specific
-> release.
+> - Add `--build-arg LARPCODE_VERSION=1.1.2` to `docker build` to pin a specific
+>   CLI release (default: latest upstream `Tazmyan/LarpCode` release, since
+>   forks do not publish release binaries).
+> - Mount extra project folders by adding more `-v "/path/on/host:/workspace/sub"` flags.
+> - Preinstalled helpers are exposed via `LARPCODE_TOR_BIN`,
+>   `LARPCODE_CURL_IMPERSONATE`, `LARPCODE_WIREPROXY_BIN`, `LARPCODE_WGCF_BIN`,
+>   and `LARPCODE_USQUE_BIN`, and are also linked on `PATH` (`tor`,
+>   `curl-impersonate`, `wireproxy`, `wgcf`, `usque`, `rg`), so mounting volumes
+>   over `/root/.local/share/opencode` never triggers a runtime download.
 
 ### 💻 CLI only (Windows)
 
