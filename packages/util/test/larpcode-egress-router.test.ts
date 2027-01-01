@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import {
   EgressNotReadyError,
   getEgressSnapshot,
+  recordTunnelOutcome,
   resetEgressSnapshot,
+  resetHybridMetrics,
+  selectHybridTunnel,
   setEgressSnapshot,
   type EgressSnapshot,
 } from "../src/larpcode-egress-state.js"
@@ -473,5 +476,70 @@ describe("egress snapshot seeding", () => {
     })
     expect(seedEgressSnapshot("direct")).toEqual({ mode: "direct", phase: "off" })
     expect(setEgressSnapshot(warpReady).mode).toBe("warp")
+  })
+})
+
+describe("hybrid dual WARP/Tor routing", () => {
+  const hybridBoth: EgressSnapshot = {
+    mode: "hybrid",
+    phase: "ready",
+    exitIp: "203.0.113.10",
+    warp: { httpUrl: warpUrl, socksUrl: warpSocks, healthPort: 41003, exitIp: "203.0.113.10" },
+    tor: { socksUrl: torSocks, httpUrl: torHttp, httpPort: 42003, controlPort: 42002, exitIp: "198.51.100.20" },
+  }
+
+  beforeEach(() => resetHybridMetrics())
+
+  test("prefers WARP by default when both are healthy and keeps non-opencode hosts on WARP", () => {
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", hybridBoth)).toMatchObject({
+      route: "warp",
+      reason: "selected",
+      needsTunnel: true,
+    })
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", hybridBoth)).toMatchObject({
+      route: "warp",
+      reason: "selected",
+      needsTunnel: true,
+    })
+  })
+
+  test("fails over to Tor for opencode.ai when WARP is blocked (429/403) and keeps non-opencode on WARP", () => {
+    const now = Date.now()
+    recordTunnelOutcome("warp", "opencode.ai", { status: 429, durationMs: 120 }, now)
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 100)).toBe("tor")
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1/chat/completions", hybridBoth)).toMatchObject({
+      route: "tor",
+      reason: "selected",
+    })
+    expect(decideRoute("hybrid", "https://api.kilo.ai/v1/chat", hybridBoth)).toMatchObject({
+      route: "warp",
+      reason: "selected",
+    })
+  })
+
+  test("routes to whichever unblocked tunnel is fastest by EWMA latency", () => {
+    const now = 20_000
+    recordTunnelOutcome("warp", "opencode.ai", { status: 200, durationMs: 900 }, now)
+    recordTunnelOutcome("tor", "opencode.ai", { status: 200, durationMs: 250 }, now)
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 50)).toBe("tor")
+
+    // WARP recovers and becomes faster than Tor again
+    for (let i = 0; i < 6; i++) {
+      recordTunnelOutcome("warp", "opencode.ai", { status: 200, durationMs: 80 }, now + 100 + i)
+    }
+    expect(selectHybridTunnel("opencode.ai", { warp: true, tor: true }, now + 200)).toBe("warp")
+  })
+
+  test("falls back to whichever single tunnel is ready in hybrid mode", () => {
+    const torOnly: EgressSnapshot = { mode: "hybrid", phase: "ready", tor: hybridBoth.tor }
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1", torOnly)).toMatchObject({
+      route: "tor",
+      reason: "selected",
+    })
+    const notReady: EgressSnapshot = { mode: "hybrid", phase: "starting" }
+    expect(decideRoute("hybrid", "https://opencode.ai/zen/v1", notReady)).toMatchObject({
+      route: "warp",
+      reason: "not-ready",
+    })
   })
 })

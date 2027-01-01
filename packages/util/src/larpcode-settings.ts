@@ -12,7 +12,7 @@ function file() {
   return path.join(roots("opencode").data, "larpcode-settings.json")
 }
 
-export type Egress = "direct" | "warp" | "tor"
+export type Egress = "direct" | "warp" | "tor" | "hybrid"
 export type WarpProtocol = "wireguard" | "masque"
 export type Key = "autoRotate" | "autoReset" | "forceTor" | "egress" | "warpProtocol"
 export type Source = "env" | "file" | "default"
@@ -226,7 +226,7 @@ function envNumber(name: string): number | undefined {
 }
 
 function isEgress(value: unknown): value is Egress {
-  return value === "direct" || value === "warp" || value === "tor"
+  return value === "direct" || value === "warp" || value === "tor" || value === "hybrid"
 }
 
 function envEgress(name: string): Egress | undefined {

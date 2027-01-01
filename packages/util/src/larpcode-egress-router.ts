@@ -5,6 +5,7 @@ import {
   logEgressDecision,
   rawFetch,
   safeEndpoint,
+  selectHybridTunnel,
   setEgressSnapshot,
   setRawFetch,
   type EgressMode,
@@ -171,6 +172,15 @@ export function decideRoute(
   if (isPrivateHost(host)) return { route: "direct", reason: "private", host, needsTunnel: false }
   if (matchesNoProxy(host, port, options.noProxy ?? process.env.NO_PROXY ?? process.env.no_proxy)) {
     return { route: "direct", reason: "no_proxy", host, needsTunnel: false }
+  }
+
+  if (mode === "hybrid") {
+    const ready = isSnapshotReady(snapshot, "hybrid")
+    const warpReady = ready && Boolean(snapshot.warp?.httpUrl)
+    const torReady = ready && Boolean(snapshot.tor?.httpUrl) && isOpencodeHost(host)
+    if (!warpReady && !torReady) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
+    const chosen = selectHybridTunnel(host, { warp: warpReady, tor: torReady })
+    return { route: chosen, reason: "selected", host, needsTunnel: true }
   }
 
   if (mode === "tor") {

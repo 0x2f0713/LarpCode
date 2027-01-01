@@ -125,8 +125,24 @@ function pickSettings(raw: Record<string, unknown>): SettingsSnapshot {
     if (value >= 1 && value <= 10_000) out.autoRotateMaxPerHour = value
   }
   if (typeof raw.forceTor === "boolean") out.forceTor = raw.forceTor
-  if (raw.egress === "direct" || raw.egress === "warp" || raw.egress === "tor") out.egress = raw.egress
+  if (raw.egress === "direct" || raw.egress === "warp" || raw.egress === "tor" || raw.egress === "hybrid")
+    out.egress = raw.egress
   if (typeof raw.resumeAfterRotation === "boolean") out.resumeAfterRotation = raw.resumeAfterRotation
+  if (typeof raw.autoReset === "boolean") out.autoReset = raw.autoReset
+  if (raw.warpProtocol === "masque" || raw.warpProtocol === "wireguard") out.warpProtocol = raw.warpProtocol
+  if (Array.isArray(raw.warpEndpoints)) {
+    const { endpoints, errors } = LarpcodeSettings.normalizeWarpEndpoints(
+      raw.warpEndpoints.filter((item): item is string => typeof item === "string"),
+    )
+    if (errors.length === 0 && endpoints.length > 0) out.warpEndpoints = endpoints
+  }
+  if (typeof raw.goFallback === "boolean") out.goFallback = raw.goFallback
+  for (const key of ["streamFirstByteTimeoutMs", "streamIdleTimeoutMs", "toolWaitTimeoutMs"] as const) {
+    const value = raw[key]
+    if (typeof value === "number" && Number.isFinite(value) && value >= 1 && value <= 3_600_000)
+      out[key] = Math.floor(value)
+  }
+>>>>>>> 666ae10a (feat(egress): add hybrid dual WARP/Tor adaptive routing mode)
   if (typeof raw.egressIdentity === "boolean") out.egressIdentity = raw.egressIdentity
   if (typeof raw.autoJbCatalogUrl === "string" && raw.autoJbCatalogUrl.length <= 500) {
     out.autoJbCatalogUrl = raw.autoJbCatalogUrl

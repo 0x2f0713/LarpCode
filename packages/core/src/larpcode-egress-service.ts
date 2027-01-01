@@ -344,7 +344,7 @@ function cancelledOperation(mode: EgressMode): EgressOperationResult {
 }
 
 function badge(mode: EgressMode): string {
-  return mode === "warp" ? "WARP" : mode === "tor" ? "Tor" : "Direct"
+  return mode === "warp" ? "WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid" : "Direct"
 }
 
 /** Snapshot fields that must survive mode switches, stops, and failures. */
@@ -724,6 +724,80 @@ async function applyModeLocked(
       return failedOperation("warp", "startup", errorMessage(error), carried)
     }
   }
+  if (mode === "hybrid") {
+    const protocol = LarpcodeSettings.resolved().warpProtocol
+    setEgressSnapshot({
+      mode: "hybrid",
+      phase: "starting",
+      step: "Starting Hybrid (WARP + Tor)",
+      error: undefined,
+      installing: undefined,
+      ...carried,
+    })
+    const errors: string[] = []
+    try {
+      const setup = protocol === "masque" ? operations.setupMasque : operations.setupWarp
+      const warpRes = await setup({
+        owner: egressOwner(),
+        log: (line) => writeDiag(line),
+      })
+      if (warpRes.ok) {
+        activeWarp = warpRes.tunnel
+        activeWarpProtocol = protocol
+      } else {
+        activeWarp = undefined
+        errors.push(`WARP: ${warpRes.error}`)
+      }
+    } catch (error) {
+      activeWarp = undefined
+      errors.push(`WARP: ${errorMessage(error)}`)
+    }
+    if (isCancelled(token)) return cancelledOperation("hybrid")
+    try {
+      const torRes = await operations.setupTor({
+        owner: egressOwner(),
+        log: (line) => writeDiag(line),
+      })
+      if (torRes.ok) {
+        activeTor = torRes.tunnel
+      } else {
+        activeTor = undefined
+        errors.push(`Tor: ${torRes.error}`)
+      }
+    } catch (error) {
+      activeTor = undefined
+      errors.push(`Tor: ${errorMessage(error)}`)
+    }
+    if (isCancelled(token)) return cancelledOperation("hybrid")
+    if (!activeWarp && !activeTor) {
+      return failedOperation("hybrid", "startup", errors.join("; ") || "Both WARP and Tor failed to start", carried)
+    }
+    setEgressSnapshot({
+      mode: "hybrid",
+      phase: "ready",
+      ...(activeWarp ? { warp: activeWarp } : {}),
+      ...(activeTor
+        ? {
+            tor: {
+              socksUrl: activeTor.socksUrl,
+              httpUrl: activeTor.httpUrl,
+              httpPort: activeTor.httpPort,
+              controlPort: activeTor.controlPort,
+              exitIp: activeTor.exitIp,
+            },
+          }
+        : {}),
+      exitIp: activeWarp?.exitIp ?? activeTor?.exitIp,
+      verifiedAt: Date.now(),
+      step: undefined,
+      error: errors.length > 0 ? errors.join("; ") : undefined,
+      retryable: undefined,
+      installing: undefined,
+      ...carried,
+    })
+    return { ok: true, state: getEgressState() }
+  }
+
   setEgressSnapshot({
     mode: "tor",
     phase: "starting",
@@ -913,7 +987,7 @@ function snapshotPort(url: string | undefined): number | undefined {
 }
 
 function watchdogTunnelFromSnapshot(snapshot: EgressSnapshot): WatchdogTunnel | undefined {
-  if (snapshot.mode === "warp") {
+  if (snapshot.mode === "warp" || (snapshot.mode === "hybrid" && (activeWarp || snapshot.warp?.httpUrl))) {
     const httpUrl = activeWarp?.httpUrl ?? snapshot.warp?.httpUrl
     if (!httpUrl) return undefined
     const socksUrl = activeWarp?.socksUrl ?? snapshot.warp?.socksUrl
@@ -925,7 +999,7 @@ function watchdogTunnelFromSnapshot(snapshot: EgressSnapshot): WatchdogTunnel | 
       socksPort: activeWarp?.socksPort ?? snapshotPort(socksUrl),
     }
   }
-  if (snapshot.mode === "tor") {
+  if (snapshot.mode === "tor" || snapshot.mode === "hybrid") {
     const tor = activeTor ?? parseTorFromSnapshot(snapshot)
     if (!tor) return undefined
     return { mode: "tor", tunnelSeq: tunnelRequests, socksPort: tor.socksPort }
