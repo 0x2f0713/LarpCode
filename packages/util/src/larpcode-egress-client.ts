@@ -117,7 +117,11 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
     return failClosed("egress descriptor was not valid JSON")
   }
   const record = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined
-  if (!record || record.ok !== true || (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor")) {
+  if (
+    !record ||
+    record.ok !== true ||
+    (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor" && record.mode !== "hybrid")
+  ) {
     return failClosed("egress descriptor was malformed")
   }
   const descriptor: EgressClientDescriptor = {

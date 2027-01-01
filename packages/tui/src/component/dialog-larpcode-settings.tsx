@@ -41,13 +41,15 @@ const sourceNote = (source: LarpcodeSettingSource | undefined) =>
   source === "env" ? " The environment overrides the saved value." : ""
 
 const egressName = (mode: LarpcodeEgress) =>
-  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : "Direct"
+  mode === "warp" ? "Cloudflare WARP" : mode === "tor" ? "Tor" : mode === "hybrid" ? "Hybrid (WARP/Tor)" : "Direct"
 
 const warpProtocolLabel = (protocol: LarpcodeWarpProtocol) =>
   protocol === "wireguard" ? "WireGuard" : "MASQUE"
 
 const rotationModeLabel = (mode: string | undefined) =>
-  mode === "warp" || mode === "tor" || mode === "direct" ? egressName(mode) : (mode ?? "egress")
+  mode === "warp" || mode === "tor" || mode === "hybrid" || mode === "direct"
+    ? egressName(mode)
+    : (mode ?? "egress")
 
 const egressScope = (mode: LarpcodeEgress) =>
   mode === "direct"
@@ -486,7 +488,13 @@ export function DialogLarpcodeSettings() {
         return void (await larpcode.update({ fingerprintRotation: current.settings.fingerprintRotation === false }))
       if (value === "egress") {
         const next =
-          current.settings.egress === "direct" ? "warp" : current.settings.egress === "warp" ? "tor" : "direct"
+          current.settings.egress === "direct"
+            ? "warp"
+            : current.settings.egress === "warp"
+              ? "tor"
+              : current.settings.egress === "tor"
+                ? "hybrid"
+                : "direct"
         try {
           await larpcode.update({ egress: next })
         } catch (error) {

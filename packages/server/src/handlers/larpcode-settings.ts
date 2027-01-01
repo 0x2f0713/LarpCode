@@ -117,7 +117,12 @@ export const LarpcodeSettingsLayer = HttpRouter.use((router) =>
           patch.autoJbCatalogUrl = trimmed
         }
         if ("egress" in input) {
-          if (input.egress !== "direct" && input.egress !== "warp" && input.egress !== "tor")
+          if (
+            input.egress !== "direct" &&
+            input.egress !== "warp" &&
+            input.egress !== "tor" &&
+            input.egress !== "hybrid"
+          )
             return HttpServerResponse.jsonUnsafe(
               { ok: false, error: "egress must be direct, warp, or tor" },
               { status: 400 },

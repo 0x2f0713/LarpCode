@@ -6,6 +6,7 @@ import {
   logEgressDecision,
   rawFetch,
   safeEndpoint,
+  selectHybridTunnel,
   setEgressSnapshot,
   setRawFetch,
   type EgressMode,
@@ -173,6 +174,15 @@ export function decideRoute(
   // would send provider traffic straight out on the user's own IP while the
   // UI claims WARP/Tor is active. Only loopback/private destinations stay
   // direct; users who want host-level proxy bypasses select Direct.
+
+  if (mode === "hybrid") {
+    const ready = isSnapshotReady(snapshot, "hybrid")
+    const warpReady = ready && Boolean(snapshot.warp?.httpUrl)
+    const torReady = ready && Boolean(snapshot.tor?.httpUrl) && isOpencodeHost(host)
+    if (!warpReady && !torReady) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
+    const chosen = selectHybridTunnel(host, { warp: warpReady, tor: torReady })
+    return { route: chosen, reason: "selected", host, needsTunnel: true }
+  }
 
   if (mode === "tor") {
     if (!isOpencodeHost(host)) return { route: "direct", reason: "not-tor-host", host, needsTunnel: false }
