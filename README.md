@@ -131,7 +131,14 @@ curl -fsSL https://github.com/Tazmyan/LarpCode/releases/latest/download/install-
 ### 🐳 Docker (Linux x64 / ARM64)
 
 Build the CLI image from the [Dockerfile](./packaging/docker/Dockerfile) in
-this repository:
+this repository, or use the host-side `install-docker.sh` helper which builds
+the image and creates a persistent `larpcode` command in `~/.local/bin`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tazmyan/LarpCode/main/install-docker.sh | bash -s -- --yes --no-start
+```
+
+Then build/run manually if preferred:
 
 ```bash
 docker build -t larpcode packaging/docker
