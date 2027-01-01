@@ -10,12 +10,12 @@
 #   ./install-docker.sh [--yes] [--no-path|--with-path] [--rebuild] [--no-start]
 #
 # Uso via curl (não precisa clonar o repositório):
-#   curl -fsSL https://raw.githubusercontent.com/lalaio1/LarpCode/main/install-docker.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/lalaio1/LarpCode/main/install-docker.sh | bash -s -- --yes
+#   curl -fsSL https://raw.githubusercontent.com/Tazmyan/LarpCode/main/install-docker.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/Tazmyan/LarpCode/main/install-docker.sh | bash -s -- --yes
 set -euo pipefail
 
 INSTALLER_VERSION="1.0.0"
-REPO_URL_DEFAULT="https://github.com/lalaio1/LarpCode.git"
+REPO_URL_DEFAULT="https://github.com/Tazmyan/LarpCode.git"
 BRANCH_DEFAULT="main"
 IMAGE_DEFAULT="larpcode:latest"
 CONTAINER_DEFAULT="larpcode"
@@ -36,7 +36,7 @@ banner() {
          ^^^^      ^^^
 
   LarpCode — Docker sob controle (CLI + Tor + curl-impersonate)
-  Repositório: https://github.com/lalaio1/LarpCode
+  Repositório: https://github.com/Tazmyan/LarpCode
   powered by: https://github.com/lalaio1/dockpilot
 
 EOF
@@ -49,7 +49,7 @@ Instalador do LarpCode em Docker para Linux (user-local, sem sudo automático).
 
 Uso:
   ./install-docker.sh [opções]
-  curl -fsSL https://raw.githubusercontent.com/lalaio1/LarpCode/main/install-docker.sh | bash -s -- [opções]
+  curl -fsSL https://raw.githubusercontent.com/Tazmyan/LarpCode/main/install-docker.sh | bash -s -- [opções]
 
 Opções:
   -y, --yes               Modo não interativo; aceita os padrões (instala comando no PATH)
@@ -59,10 +59,10 @@ Opções:
                           Reconstrói a imagem do zero (docker build --no-cache)
       --no-build          Não constrói a imagem agora (exige que ela já exista)
       --no-start          Não abre a TUI do LarpCode automaticamente no final
-      --cli-version VER   Fixa a versão do CLI do LarpCode na imagem (ex.: 1.1.2).
+      --cli-version VER   Fixa a versão do CLI do LarpCode na imagem (ex.: 1.2.0).
                           Padrão: latest release upstream (Tazmyan/LarpCode).
       --branch BRANCH     Branch do repositório usada no docker build (padrão: main)
-      --repo URL          URL do repositório git (padrão: https://github.com/lalaio1/LarpCode.git)
+      --repo URL          URL do repositório git (padrão: https://github.com/Tazmyan/LarpCode.git)
       --image NOME        Nome da imagem Docker (padrão: larpcode:latest)
       --container NOME    Nome do container persistente (padrão: larpcode)
       --bin-dir DIR       Pasta do comando no host (padrão: ~/.local/bin; env LARPCODE_BIN_DIR)
@@ -562,7 +562,7 @@ WRAPPER_VERSION="1.0.0"
 # Configuração padrão (sobrescrita por ~/.config/larpcode-docker/config e por env).
 LARPCODE_DOCKER_IMAGE_DEFAULT="larpcode:latest"
 LARPCODE_DOCKER_CONTAINER_DEFAULT="larpcode"
-LARPCODE_DOCKER_REPO_DEFAULT="https://github.com/lalaio1/LarpCode.git"
+LARPCODE_DOCKER_REPO_DEFAULT="https://github.com/Tazmyan/LarpCode.git"
 LARPCODE_DOCKER_BRANCH_DEFAULT="main"
 LARPCODE_DOCKER_CLI_VERSION_DEFAULT=""
 
@@ -608,7 +608,7 @@ banner() {
          ^^^^      ^^^
 
   LarpCode — Docker sob controle (comando host: larpcode)
-  Repositório: https://github.com/lalaio1/LarpCode
+  Repositório: https://github.com/Tazmyan/LarpCode
   powered by: https://github.com/lalaio1/dockpilot
 
 EOF

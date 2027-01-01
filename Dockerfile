@@ -28,7 +28,7 @@
 #   docker run -it --rm -v "$PWD:/workspace" \
 #     -v larpcode-data:/root/.local/share/opencode larpcode
 #
-# Pass --build-arg LARPCODE_VERSION=1.1.2 to pin a CLI release.
+# Pass --build-arg LARPCODE_VERSION=1.2.0 to pin a CLI release.
 
 # syntax=docker/dockerfile:1
 
