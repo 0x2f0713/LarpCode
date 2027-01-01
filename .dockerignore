@@ -1,0 +1,3 @@
+# The Dockerfiles stage and download all build inputs themselves and do not
+# COPY from the repository context. Keep `docker build .` fast and small.
+*
