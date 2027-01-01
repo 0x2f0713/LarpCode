@@ -8,10 +8,12 @@ import { roots } from "#global-roots"
 // restart. Missing file means the defaults below.
 const FILE = path.join(roots("opencode").data, "larpcode-settings.json")
 
-export type Egress = "direct" | "warp" | "tor"
+export type Egress = "direct" | "warp" | "tor" | "tailscale"
 export type WarpProtocol = "wireguard" | "masque"
 export type Key = "autoRotate" | "forceTor" | "egress" | "warpProtocol"
 export type Source = "env" | "file" | "default"
+
+const DEFAULT_TAILSCALE_SOCKET = "/run/user/1001/course-exporter-tailscale/tailscaled.sock"
 
 export const DEFAULT_AUTO_JB_CATALOG_URL =
   "https://raw.githubusercontent.com/Tazmyan/LarpCode/main/auto-jb/catalog.json"
@@ -21,6 +23,7 @@ export type Stored = {
   autoRotateMaxPerHour?: number
   forceTor?: boolean
   egress?: Egress
+  tailscaleSocket?: string
   warpProtocol?: WarpProtocol
   resumeAfterRotation?: boolean
   egressIdentity?: boolean
@@ -40,7 +43,7 @@ export type Resolved = {
   autoJbCatalogTtlHours: number
 }
 
-export type Patch = Partial<Resolved>
+export type Patch = Partial<Resolved> & { tailscaleSocket?: string }
 
 export const Defaults: Resolved = {
   autoRotate: true,
@@ -88,7 +91,7 @@ function envNumber(name: string): number | undefined {
 }
 
 function isEgress(value: unknown): value is Egress {
-  return value === "direct" || value === "warp" || value === "tor"
+  return value === "direct" || value === "warp" || value === "tor" || value === "tailscale"
 }
 
 function envEgress(name: string): Egress | undefined {
@@ -138,6 +141,16 @@ function validCatalogUrl(value: string): boolean {
   } catch {
     return false
   }
+}
+
+export function defaultTailscaleSocket(): string {
+  return DEFAULT_TAILSCALE_SOCKET
+}
+
+export function tailscaleSocket(): string {
+  const env = envString("LARPCODE_TAILSCALE_SOCKET")?.trim()
+  const stored = storedString(read().tailscaleSocket)?.trim()
+  return env || stored || defaultTailscaleSocket()
 }
 
 export function resolved(): Resolved {
@@ -216,6 +229,7 @@ export function set(patch: Patch): Resolved {
     autoRotateMaxPerHour: storedNumber(current.autoRotateMaxPerHour),
     forceTor: storedBool(current.forceTor),
     egress: storedEgress(current.egress),
+    tailscaleSocket: storedString(current.tailscaleSocket),
     warpProtocol: storedWarpProtocol(current.warpProtocol),
     resumeAfterRotation: storedBool(current.resumeAfterRotation),
     egressIdentity: storedBool(current.egressIdentity),
@@ -235,8 +249,13 @@ export function set(patch: Patch): Resolved {
     if (!Number.isFinite(value) || value < 1) throw new Error("autoJbCatalogTtlHours must be at least 1")
     next.autoJbCatalogTtlHours = Math.floor(value)
   }
+  if (patch.tailscaleSocket !== undefined) {
+    const value = String(patch.tailscaleSocket).trim()
+    if (value === "") delete next.tailscaleSocket
+    else next.tailscaleSocket = value
+  }
   if (patch.egress !== undefined) {
-    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, or tor")
+    if (!isEgress(patch.egress)) throw new Error("egress must be direct, warp, tor, or tailscale")
     next.egress = patch.egress
     next.forceTor = patch.egress === "tor"
   } else if (patch.forceTor !== undefined) {

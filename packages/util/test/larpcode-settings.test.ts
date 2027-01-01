@@ -8,6 +8,7 @@ const envKeys = [
   "XDG_DATA_HOME",
   "LARPCODE_EGRESS",
   "LARPCODE_FORCE_TOR",
+  "LARPCODE_TAILSCALE_SOCKET",
   "LARPCODE_WARP_PROTOCOL",
   "LARPCODE_AUTO_ROTATE",
   "LARPCODE_AUTO_ROTATE_MAX_PER_HOUR",
@@ -186,8 +187,31 @@ describe("LarpCode settings", () => {
     expect(settings.sources().warpProtocol).toBe("env")
   })
 
+  test("persists and validates tailscale egress and its LocalAPI socket", () => {
+    expect(settings.defaultTailscaleSocket()).toBe("/run/user/1001/course-exporter-tailscale/tailscaled.sock")
+    expect(settings.tailscaleSocket()).toBe("/run/user/1001/course-exporter-tailscale/tailscaled.sock")
+
+    writeSettings({ egress: "tailscale" })
+    expect(settings.resolved()).toMatchObject({ egress: "tailscale", forceTor: false })
+    expect(settings.sources().egress).toBe("file")
+
+    expect(settings.set({ egress: "tailscale", tailscaleSocket: "/tmp/custom-tailscale.sock" })).toMatchObject({
+      egress: "tailscale",
+      forceTor: false,
+    })
+    expect(settings.tailscaleSocket()).toBe("/tmp/custom-tailscale.sock")
+    expect(readSettings()).toEqual({ egress: "tailscale", forceTor: false, tailscaleSocket: "/tmp/custom-tailscale.sock" })
+
+    process.env.LARPCODE_TAILSCALE_SOCKET = "/run/user/1001/env-tailscale.sock"
+    expect(settings.tailscaleSocket()).toBe("/run/user/1001/env-tailscale.sock")
+    process.env.LARPCODE_EGRESS = "tailscale"
+    expect(settings.resolved().egress).toBe("tailscale")
+  })
+
   test("rejects invalid writes and persists valid values with the cap floored", () => {
-    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow("egress must be direct, warp, or tor")
+    expect(() => settings.set({ egress: "bogus" as "warp" })).toThrow(
+      "egress must be direct, warp, tor, or tailscale",
+    )
     expect(() => settings.set({ autoRotateMaxPerHour: 0 })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.NaN })).toThrow("at least 1")
     expect(() => settings.set({ autoRotateMaxPerHour: Number.POSITIVE_INFINITY })).toThrow("at least 1")

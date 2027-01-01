@@ -26,6 +26,7 @@ const warpUrl = "http://user:pass@127.0.0.1:41001"
 const warpSocks = "socks5://suser:spass@127.0.0.1:41002"
 const torSocks = "socks5h://127.0.0.1:42001"
 const torHttp = "http://127.0.0.1:42003"
+const tailscaleHttp = "http://127.0.0.1:43003"
 
 const warpReady: EgressSnapshot = {
   mode: "warp",
@@ -42,6 +43,13 @@ const torReady: EgressSnapshot = {
   tor: { socksUrl: torSocks, httpUrl: torHttp, httpPort: 42003, controlPort: 42002, exitIp: "198.51.100.8" },
 }
 const torStarting: EgressSnapshot = { mode: "tor", phase: "starting", step: "Starting Tor" }
+const tailscaleReady: EgressSnapshot = {
+  mode: "tailscale",
+  phase: "active",
+  exitIp: "198.51.100.40",
+  tailscale: { httpUrl: tailscaleHttp, exitNode: "FPT-S335", exitIp: "198.51.100.40" },
+}
+const tailscaleStarting: EgressSnapshot = { mode: "tailscale", phase: "starting", step: "Starting Tailscale" }
 const direct: EgressSnapshot = { mode: "direct", phase: "off" }
 
 const noProxyBefore = process.env.NO_PROXY
@@ -142,6 +150,38 @@ describe("egress routing decision table", () => {
     expect(decideRoute("warp", "https://api.kilo.ai/v1", warpReady)).toMatchObject({
       route: "direct",
       reason: "no_proxy",
+    })
+  })
+
+  test("Tailscale carries external hosts and keeps loopback, private, LAN, and NO_PROXY direct", () => {
+    expect(decideRoute("tailscale", "https://api.kilo.ai/api/gateway", tailscaleReady)).toEqual({
+      route: "tailscale",
+      reason: "selected",
+      host: "api.kilo.ai",
+      needsTunnel: true,
+    })
+    expect(decideRoute("tailscale", "https://api.opencode.ai/v1", tailscaleReady)).toMatchObject({
+      route: "tailscale",
+      reason: "selected",
+      needsTunnel: true,
+    })
+    for (const target of ["http://127.0.0.1:4096/", "http://192.168.1.2/", "http://service.internal/"]) {
+      expect(decideRoute("tailscale", target, tailscaleReady), target).toMatchObject({
+        route: "direct",
+        needsTunnel: false,
+      })
+    }
+    expect(
+      decideRoute("tailscale", "https://api.kilo.ai/v1", tailscaleReady, { noProxy: "api.kilo.ai" }),
+    ).toMatchObject({ route: "direct", reason: "no_proxy", needsTunnel: false })
+    expect(decideRoute("tailscale", "https://api.kilo.ai/v1", tailscaleStarting)).toMatchObject({
+      route: "tailscale",
+      reason: "not-ready",
+      needsTunnel: true,
+    })
+    expect(decideRoute("tailscale", "https://api.kilo.ai/v1", warpReady)).toMatchObject({
+      route: "tailscale",
+      reason: "not-ready",
     })
   })
 
@@ -360,6 +400,15 @@ describe("transport selection and routing guards", () => {
       onRoute: (decision) => routes.push(`${decision.route}:${decision.reason}`),
     })
     expect(calls.at(-1)?.init).toMatchObject({ proxy: false })
+
+    await routeFetch("https://api.kilo.ai/v1", undefined, {
+      baseFetch: base,
+      snapshot: tailscaleReady,
+      allowImpersonate: false,
+      onRoute: (decision) => routes.push(`${decision.route}:${decision.reason}`),
+    })
+    expect(calls.at(-1)?.init).toMatchObject({ proxy: tailscaleHttp })
+
     expect(routes).toEqual([
       "direct:selected",
       "warp:selected",
@@ -367,6 +416,7 @@ describe("transport selection and routing guards", () => {
       "direct:no_proxy",
       "tor:tor-host",
       "direct:not-tor-host",
+      "tailscale:selected",
     ])
   })
 
@@ -399,6 +449,15 @@ describe("transport selection and routing guards", () => {
       }),
     ).rejects.toThrow("Plain HTTP URLs cannot use WARP")
     expect(dispatched).toBe(0)
+
+    await expect(
+      routeFetch("http://api.kilo.ai/v1", undefined, {
+        baseFetch: base,
+        snapshot: tailscaleReady,
+        allowImpersonate: false,
+      }),
+    ).rejects.toThrow("Plain HTTP URLs cannot use Tailscale")
+    expect(dispatched).toBe(0)
   })
 
   test("opaque custom fetch is rejected under tunnels while routed fetch is allowed", () => {
@@ -410,6 +469,7 @@ describe("transport selection and routing guards", () => {
     expect(() => assertCustomFetchUsable(opaque, direct)).not.toThrow()
     expect(() => assertCustomFetchUsable(opaque, warpReady)).toThrow("cannot use WARP")
     expect(() => assertCustomFetchUsable(opaque, torReady)).toThrow("cannot use Tor")
+    expect(() => assertCustomFetchUsable(opaque, tailscaleReady)).toThrow("cannot use Tailscale")
     expect(() => assertCustomFetchUsable(routed, warpReady)).not.toThrow()
   })
 
@@ -470,6 +530,12 @@ describe("egress snapshot seeding", () => {
       phase: "starting",
       step: "Starting Tor",
       error: "Waiting for Tor to become ready",
+    })
+    expect(seedEgressSnapshot("tailscale")).toMatchObject({
+      mode: "tailscale",
+      phase: "starting",
+      step: "Starting Tailscale",
+      error: "Waiting for Tailscale to become ready",
     })
     expect(seedEgressSnapshot("direct")).toEqual({ mode: "direct", phase: "off" })
     expect(setEgressSnapshot(warpReady).mode).toBe("warp")

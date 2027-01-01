@@ -69,6 +69,18 @@ const warpSnapshot: EgressSnapshot = {
   tor: { socksUrl: "socks5://127.0.0.1:42001", httpUrl: "http://127.0.0.1:42003", controlPort: 42002 },
 }
 
+const tailscaleSnapshot: EgressSnapshot = {
+  mode: "tailscale",
+  phase: "ready",
+  exitIp: "198.51.100.40",
+  verifiedAt: 3_000,
+  tailscale: {
+    httpUrl: "http://127.0.0.1:44003",
+    exitNode: "FPT-S335",
+    exitIp: "198.51.100.40",
+  },
+}
+
 const torSnapshot: EgressSnapshot = {
   mode: "tor",
   phase: "active",
@@ -138,6 +150,16 @@ describe("egress snapshot registry", () => {
     expect(publicEgressState({ ...warpSnapshot, phase: "starting" }).warp?.ready).toBe(false)
     expect(publicEgressState({ ...warpSnapshot, phase: "failed" }).warp?.ready).toBe(false)
     expect(publicEgressState({ ...warpSnapshot, phase: "active" }).warp?.ready).toBe(true)
+
+    const tailscale = publicEgressState(tailscaleSnapshot)
+    expect(tailscale.tailscale).toEqual({
+      host: "127.0.0.1",
+      httpPort: 44003,
+      exitNode: "FPT-S335",
+      ready: true,
+    })
+    expect(tailscale.warp).toBeUndefined()
+    expect(tailscale.tor).toBeUndefined()
   })
 
   test("client descriptor exposes proxy credentials only for the selected ready tunnel", () => {
@@ -159,6 +181,16 @@ describe("egress snapshot registry", () => {
       httpPort: 43003,
       controlPort: 43002,
     })
+
+    const tailscale = clientDescriptor(tailscaleSnapshot)
+    expect(tailscale.ready).toBe(true)
+    expect(tailscale.warp).toBeUndefined()
+    expect(tailscale.tor).toBeUndefined()
+    expect(tailscale.tailscale).toEqual({
+      httpUrl: "http://127.0.0.1:44003",
+      exitNode: "FPT-S335",
+    })
+    expect(tailscale.exitIp).toBe("198.51.100.40")
 
     expect(clientDescriptor({ ...warpSnapshot, phase: "starting" }).ready).toBe(false)
     expect(clientDescriptor({ ...warpSnapshot, phase: "rotating" }).ready).toBe(false)
@@ -221,6 +253,16 @@ describe("egress snapshot registry", () => {
 
     const bare = new EgressNotReadyError({ mode: "warp", phase: "starting" })
     expect(bare.message).toBe("WARP is not ready. Open Network settings or switch to Direct.")
+
+    const tailscale = new EgressNotReadyError({
+      mode: "tailscale",
+      phase: "failed",
+      step: "exhausted",
+      error: "All exit-node IPs have reached the free usage limit",
+    })
+    expect(tailscale.message).toBe(
+      "Tailscale is not ready: exhausted: All exit-node IPs have reached the free usage limit. Open Network settings or switch to Direct.",
+    )
   })
 })
 

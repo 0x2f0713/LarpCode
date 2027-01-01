@@ -37,7 +37,7 @@ function failClosed(reason: string, mode?: EgressMode): RefreshResult {
     setEgressSnapshot({ mode: "direct", phase: "off" }, false)
     return { ok: false, error: reason }
   }
-  const label = selected === "warp" ? "WARP" : "Tor"
+  const label = selected === "warp" ? "WARP" : selected === "tor" ? "Tor" : "Tailscale"
   setEgressSnapshot(
     {
       mode: selected,
@@ -91,6 +91,13 @@ export function applyClientDescriptor(descriptor: EgressClientDescriptor): void 
             exitIp: descriptor.exitIp,
           }
         : undefined,
+      tailscale: descriptor.tailscale
+        ? {
+            httpUrl: descriptor.tailscale.httpUrl,
+            ...(descriptor.tailscale.exitNode ? { exitNode: descriptor.tailscale.exitNode } : {}),
+            exitIp: descriptor.exitIp,
+          }
+        : undefined,
     },
     false,
   )
@@ -117,7 +124,11 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
     return failClosed("egress descriptor was not valid JSON")
   }
   const record = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined
-  if (!record || record.ok !== true || (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor")) {
+  if (
+    !record ||
+    record.ok !== true ||
+    (record.mode !== "direct" && record.mode !== "warp" && record.mode !== "tor" && record.mode !== "tailscale")
+  ) {
     return failClosed("egress descriptor was malformed")
   }
   const descriptor: EgressClientDescriptor = {
@@ -157,10 +168,21 @@ export async function refreshEgressClient(options: RefreshOptions): Promise<Refr
                 : undefined,
           }
         : undefined,
+    tailscale:
+      record.tailscale && typeof record.tailscale === "object"
+        ? {
+            httpUrl: String((record.tailscale as Record<string, unknown>).httpUrl ?? ""),
+            exitNode:
+              typeof (record.tailscale as Record<string, unknown>).exitNode === "string"
+                ? ((record.tailscale as Record<string, unknown>).exitNode as string)
+                : undefined,
+          }
+        : undefined,
   }
   if (
     (descriptor.mode === "warp" && descriptor.ready && !descriptor.warp?.httpUrl) ||
-    (descriptor.mode === "tor" && descriptor.ready && (!descriptor.tor?.socksUrl || !descriptor.tor?.httpUrl))
+    (descriptor.mode === "tor" && descriptor.ready && (!descriptor.tor?.socksUrl || !descriptor.tor?.httpUrl)) ||
+    (descriptor.mode === "tailscale" && descriptor.ready && !descriptor.tailscale?.httpUrl)
   ) {
     return failClosed("egress descriptor was missing its proxy endpoint", descriptor.mode)
   }

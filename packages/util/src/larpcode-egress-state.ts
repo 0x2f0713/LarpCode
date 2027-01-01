@@ -8,7 +8,7 @@ import { dirname, join } from "node:path"
 import { roots } from "#global-roots"
 import { canonicalEgressIdentity } from "./larpcode-egress-identity.js"
 
-export type EgressMode = "direct" | "warp" | "tor"
+export type EgressMode = "direct" | "warp" | "tor" | "tailscale"
 export type EgressPhase = "off" | "starting" | "ready" | "active" | "rotating" | "failed" | "stopping"
 export type RouteReason =
   | "selected"
@@ -36,6 +36,12 @@ export type TorEndpoint = {
   readonly httpUrl: string
   readonly httpPort?: number
   readonly controlPort?: number
+  readonly exitIp?: string
+}
+
+export type TailscaleEndpoint = {
+  readonly httpUrl: string
+  readonly exitNode?: string
   readonly exitIp?: string
 }
 
@@ -126,6 +132,7 @@ export type EgressSnapshot = {
   readonly installing?: Installing
   readonly warp?: WarpEndpoint
   readonly tor?: TorEndpoint
+  readonly tailscale?: TailscaleEndpoint
 }
 
 export type PublicEgressState = {
@@ -152,6 +159,12 @@ export type PublicEgressState = {
     readonly controlPort?: number
     readonly ready: boolean
   }
+  readonly tailscale?: {
+    readonly host: string
+    readonly httpPort?: number
+    readonly exitNode?: string
+    readonly ready: boolean
+  }
 }
 
 export class EgressNotReadyError extends Error {
@@ -161,7 +174,14 @@ export class EgressNotReadyError extends Error {
   readonly retryable: boolean
 
   constructor(snapshot: EgressSnapshot, detail?: string) {
-    const label = snapshot.mode === "warp" ? "WARP" : snapshot.mode === "tor" ? "Tor" : "Egress"
+    const label =
+      snapshot.mode === "warp"
+        ? "WARP"
+        : snapshot.mode === "tor"
+          ? "Tor"
+          : snapshot.mode === "tailscale"
+            ? "Tailscale"
+            : "Egress"
     const parts: string[] = []
     if (snapshot.step) parts.push(snapshot.step)
     if (snapshot.error && snapshot.error !== snapshot.step) parts.push(snapshot.error)
@@ -367,6 +387,10 @@ export type EgressClientDescriptor = {
     readonly httpPort?: number
     readonly controlPort?: number
   }
+  readonly tailscale?: {
+    readonly httpUrl: string
+    readonly exitNode?: string
+  }
   readonly lastRequest?: LastRequest
 }
 
@@ -395,6 +419,13 @@ export function clientDescriptor(value: EgressSnapshot = snapshot): EgressClient
             httpUrl: value.tor.httpUrl,
             httpPort: value.tor.httpPort,
             controlPort: value.tor.controlPort,
+          }
+        : undefined,
+    tailscale:
+      value.tailscale && value.mode === "tailscale"
+        ? {
+            httpUrl: value.tailscale.httpUrl,
+            ...(value.tailscale.exitNode ? { exitNode: value.tailscale.exitNode } : {}),
           }
         : undefined,
   }
@@ -454,6 +485,7 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
   const warp = parseProxyUrl(value.warp?.httpUrl) ?? parseProxyUrl(value.warp?.socksUrl)
   const torHttp = parseProxyUrl(value.tor?.httpUrl)
   const torSocks = parseProxyUrl(value.tor?.socksUrl)
+  const tailscaleHttp = parseProxyUrl(value.tailscale?.httpUrl)
   return {
     mode: value.mode,
     phase: value.phase,
@@ -484,6 +516,14 @@ export function publicEgressState(value: EgressSnapshot = snapshot): PublicEgres
           socksPort: torSocks?.port,
           httpPort: torHttp?.port,
           controlPort: value.tor.controlPort,
+          ready: value.phase === "ready" || value.phase === "active",
+        }
+      : undefined,
+    tailscale: value.tailscale
+      ? {
+          host: tailscaleHttp?.host ?? "127.0.0.1",
+          httpPort: tailscaleHttp?.port,
+          ...(value.tailscale.exitNode ? { exitNode: value.tailscale.exitNode } : {}),
           ready: value.phase === "ready" || value.phase === "active",
         }
       : undefined,

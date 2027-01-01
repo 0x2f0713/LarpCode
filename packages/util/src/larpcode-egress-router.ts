@@ -179,9 +179,10 @@ export function decideRoute(
     return { route: "tor", reason: "tor-host", host, needsTunnel: true }
   }
 
-  // WARP carries every request that would otherwise leave on the user's own IP.
-  if (!isSnapshotReady(snapshot, "warp")) return { route: "warp", reason: "not-ready", host, needsTunnel: true }
-  return { route: "warp", reason: "selected", host, needsTunnel: true }
+  // WARP and Tailscale carry every request that would otherwise leave on the
+  // user's own IP.
+  if (!isSnapshotReady(snapshot, mode)) return { route: mode, reason: "not-ready", host, needsTunnel: true }
+  return { route: mode, reason: "selected", host, needsTunnel: true }
 }
 
 export type TunnelTransport = "bun-proxy" | "curl-impersonate"
@@ -198,10 +199,15 @@ export function selectTransport(
   return "bun-proxy"
 }
 
-function tunnelProxyUrl(route: "warp" | "tor", snapshot: EgressSnapshot): string {
+function tunnelProxyUrl(route: "warp" | "tor" | "tailscale", snapshot: EgressSnapshot): string {
   if (route === "warp") {
     const url = snapshot.warp?.httpUrl
     if (!url) throw new EgressNotReadyError(snapshot, "WARP proxy endpoint is missing")
+    return url
+  }
+  if (route === "tailscale") {
+    const url = snapshot.tailscale?.httpUrl
+    if (!url) throw new EgressNotReadyError(snapshot, "Tailscale HTTP bridge endpoint is missing")
     return url
   }
   // Bun/Electron fetch only speak HTTP proxies; Tor's SOCKS listener is reached
@@ -237,7 +243,9 @@ async function sendRouted(
       ? safeEndpoint(snapshot.warp?.httpUrl)
       : decision.route === "tor"
         ? safeEndpoint(snapshot.tor?.httpUrl)
-        : undefined
+        : decision.route === "tailscale"
+          ? safeEndpoint(snapshot.tailscale?.httpUrl)
+          : undefined
   logEgressDecision(decision.host, decision, endpoint)
 
   const directMode = snapshot.mode === "direct" && decision.route === "direct"
@@ -250,6 +258,11 @@ async function sendRouted(
   if (decision.route === "warp" && parsed?.url.protocol === "http:") {
     throw new Error(
       "Plain HTTP URLs cannot use WARP: wireproxy's HTTP listener only carries HTTPS CONNECT. Use an HTTPS URL or switch to Direct.",
+    )
+  }
+  if (decision.route === "tailscale" && parsed?.url.protocol === "http:") {
+    throw new Error(
+      "Plain HTTP URLs cannot use Tailscale: its loopback proxy only carries HTTPS CONNECT. Use an HTTPS URL or switch to Direct.",
     )
   }
 
@@ -313,7 +326,8 @@ export function isRoutedFetch(fetcher: unknown): boolean {
 export function assertCustomFetchUsable(customFetch: unknown, snapshot: EgressSnapshot = getEgressSnapshot()): void {
   if (snapshot.mode === "direct") return
   if (isRoutedFetch(customFetch)) return
-  const label = snapshot.mode === "warp" ? "WARP" : "Tor"
+  const label =
+    snapshot.mode === "warp" ? "WARP" : snapshot.mode === "tor" ? "Tor" : "Tailscale"
   throw new Error(
     `This provider's custom fetch cannot use ${label}. Switch to Direct or remove the custom fetch.`,
   )
@@ -348,8 +362,16 @@ export async function routeCertifiedFetch(
     return response
   }
   if (!supportsCertifiedProxy()) {
+    const label =
+      decision.route === "direct"
+        ? "the selected tunnel"
+        : decision.route === "warp"
+          ? "WARP"
+          : decision.route === "tor"
+            ? "Tor"
+            : "Tailscale"
     throw new Error(
-      `Client TLS certificates cannot be combined with ${decision.route === "direct" ? "the selected tunnel" : decision.route === "warp" ? "WARP" : "Tor"} on this runtime. Switch to Direct or remove the client certificate.`,
+      `Client TLS certificates cannot be combined with ${label} on this runtime. Switch to Direct or remove the client certificate.`,
     )
   }
   let transport: RouteTransport = "native"
@@ -428,7 +450,7 @@ export function seedEgressSnapshot(mode: EgressMode): EgressSnapshot {
     if (current.mode === "direct" && current.phase === "off") return current
     return setEgressSnapshot({ mode: "direct", phase: "off" })
   }
-  const label = mode === "warp" ? "WARP" : "Tor"
+  const label = mode === "warp" ? "WARP" : mode === "tor" ? "Tor" : "Tailscale"
   return setEgressSnapshot({
     mode,
     phase: "starting",
